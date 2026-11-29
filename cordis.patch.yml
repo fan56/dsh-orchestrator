@@ -1,0 +1,6 @@
+# dsh-orchestrator bundle patch: mounts the Host plugin under a stable id.
+# The row injects the host's `llm` service before the plugin's apply() runs.
+- insert:
+    - id: dsh-orchestrator
+      name: '@aiwayds/dsh-orchestrator'
+      inject: [llm]
