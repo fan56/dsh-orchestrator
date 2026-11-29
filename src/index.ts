@@ -50,11 +50,13 @@ class OrchestratorAdapter extends LlmAdapter {
   }
 
   override stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-    const provider = this.config.planner.provider.get()
-    const model = this.config.planner.model.get()
-    // Self-call guard: forwarding to the virtual route again would recurse.
-    if (options.provider === provider && options.model === model) {
-      throw new Error(`dsh-orchestrator: refusing to stream back into ${provider}/${model}`)
+    // Self-call guard: the passthrough target must not be the virtual route
+    // itself (would recurse), and must be configured (empty → NO_ADAPTER).
+    if (provider === ROUTE) {
+      throw new Error(`dsh-orchestrator: passthrough target is the virtual route itself (${ROUTE}/${model})`)
+    }
+    if (!provider || !model) {
+      throw new Error('dsh-orchestrator: planner provider/model not configured (run /orchestrator config)')
     }
     return this.ctx.llm.stream({ ...options, provider, model })
   }

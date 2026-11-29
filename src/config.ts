@@ -23,12 +23,13 @@ export interface Config {
     model: Volatile<string>
     effort: Volatile<string>
   }
-  maxPlannerSteps: Volatile<number>
+  /** Master switch; off = plugin inert (no role switching). */
+  enabled: Volatile<boolean>
+  /** Every N executor steps, hand control to the planner for a progress review. */
   executorStepCap: Volatile<number>
+  /** Consecutive executor tool failures (isError or bash `[exit code: N≠0]`) before returning to the planner. */
   toolFailThreshold: Volatile<number>
   maxReviewRounds: Volatile<number>
-  /** ⑤ user interjection mid-execution hands control back to the planner. */
-  allowInterjection: Volatile<boolean>
 }
 
 export const Config = z.object({
@@ -42,9 +43,8 @@ export const Config = z.object({
     model: z.string().default('').volatile(),
     effort: z.string().default('').volatile(),
   }),
-  maxPlannerSteps: z.number().default(8).volatile(),
+  enabled: z.boolean().default(false).volatile(),
   executorStepCap: z.number().default(30).volatile(),
   toolFailThreshold: z.number().default(2).volatile(),
   maxReviewRounds: z.number().default(2).volatile(),
-  allowInterjection: z.boolean().default(true).volatile(),
 })
