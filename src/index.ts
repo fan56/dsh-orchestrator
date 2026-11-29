@@ -500,7 +500,9 @@ export default class Orchestrator extends Service {
   /** `/orchestrator on|off|status|config`; `config` opens the ticket-010 wizard. */
   private async command(agent: Agent, input: string, signal: AbortSignal | undefined): Promise<CommandResult> {
     const session = agent.session
-    const [verb = ''] = input.split(/\s+/)
+    // Some clients pass the whole line back as the argument (`/orchestrator`
+    // arrives as `" /orchestrator"`): strip an optional command token first.
+    const [verb = ''] = input.trim().replace(/^\/?orchestrator\b/i, '').trim().split(/\s+/).filter(Boolean)
     if (verb === 'config') return this.wizard(agent, signal)
     if (verb === 'status' || verb === '') {
       const state = this.state(session)
