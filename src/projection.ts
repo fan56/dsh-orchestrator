@@ -37,7 +37,11 @@ const NON_FAILURE_ERRORS: ReadonlySet<string> = new Set([
   'FS_SANDBOX_DENIED',
   'ASK_CANCELLED',
   'ABORTED',
+  'ABORTED_BEFORE_DISPATCH',
+  'TOOL_OUTCOME_UNKNOWN',
+  'TOOL_NOT_STARTED',
   'CANCELLED',
+  'AbortError',
 ])
 
 /** Both bash exit-code texts the tools emit for a non-zero exit. */
@@ -77,10 +81,11 @@ export function isExecutorFailure(event: SessionEvent & { type: 'tool/result' },
     return true
   }
   if (!bashCallIds.includes(message.source.callId)) return false
-  for (const match of resultText(message.content).matchAll(EXIT_TEXT)) {
-    if (Number(match[1]) !== 0) return true
-  }
-  return false
+  // Only the LAST marker counts: bash appends `[exit code: N]` as a trailer, and
+  // a command whose output merely quotes such a marker must not count as failed.
+  const matches = [...resultText(message.content).matchAll(EXIT_TEXT)]
+  const last = matches.at(-1)
+  return last !== undefined && Number(last[1]) !== 0
 }
 
 /** Next `reviewRound` for a handoff from `state`: +1 once a plan already exists. */
@@ -110,7 +115,22 @@ export const roleProjectionDefinition = {
     // `roleUnitStateSchema` on restore and by `roleEvent` on write.
     const record = roleDataOf(event)
     if (record !== undefined) {
-      return { ...state, ...record, consecutiveFailures: 0, executorSteps: 0, bashCallIds: [] }
+      // Whole-value replace: build the state from the record alone, so an
+      // absent optional field (`planTruncated`) is cleared instead of leaking
+      // from the previous plan, and the log counters restart at zero.
+      return {
+        role: record.role,
+        reason: record.reason,
+        plan: record.plan,
+        ...(record.planTruncated === undefined ? {} : { planTruncated: record.planTruncated }),
+        notes: record.notes,
+        reviewRound: record.reviewRound,
+        prev: record.prev,
+        selection: record.selection,
+        consecutiveFailures: 0,
+        executorSteps: 0,
+        bashCallIds: [],
+      }
     }
     switch (event.type) {
       case 'step/start':
@@ -120,11 +140,13 @@ export const roleProjectionDefinition = {
         if (state.role !== 'executor' || event.data.name !== 'bash') return state
         return { ...state, bashCallIds: [...state.bashCallIds, event.data.callId] }
       case 'tool/result': {
-        if (state.role !== 'executor') return state
+        // A pruner/compaction replacement is not a fresh outcome: ignore it
+        // entirely instead of resetting the counter (agy review #6.1).
+        if (event.surfaceOp !== 'append' || state.role !== 'executor') return state
         if (isExecutorFailure(event, state.bashCallIds)) {
           return { ...state, consecutiveFailures: state.consecutiveFailures + 1 }
         }
-        return { ...state, consecutiveFailures: 0 }
+        return state.consecutiveFailures === 0 ? state : { ...state, consecutiveFailures: 0 }
       }
       default:
         return state
@@ -132,10 +154,29 @@ export const roleProjectionDefinition = {
   },
 } satisfies ProjectionDefinition<'orchestrator', RoleUnitState>
 
-/** The role payload of a `plugin:dsh-orchestrator/role` record, or undefined. */
+/** Wire schema of one role record payload (an owner-validated plugin record). */
+export const roleEventSchema = z.object({
+  role: z.enum(['planner', 'executor']).nullable(),
+  reason: z.enum(['activate', 'off', 'handoff', 'review', 'progress', 'tool-failures', 'user', 'model-changed']),
+  plan: z.string().nullable(),
+  planTruncated: z.boolean().optional(),
+  notes: z.string().nullable(),
+  reviewRound: z.number().int().nonnegative(),
+  prev: z.enum(['planner', 'executor']).nullable(),
+  selection: selectionSchema.nullable(),
+})
+
+/**
+ * The role payload of a `plugin:dsh-orchestrator/role` record, or undefined.
+ * Plugin records are skipped by readers that do not know the type, so a
+ * restored record may carry any JSON: validate before use and ignore the bad
+ * ones instead of folding garbage into the projection.
+ */
 export function roleDataOf(event: SessionEvent): RoleEvent | undefined {
   if ((event.type as string) !== ROLE_RECORD) return undefined
-  return event.data as unknown as RoleEvent
+  if (event.ignorable !== true) return undefined
+  const parsed = roleEventSchema.safeParse(event.data)
+  return parsed.success ? parsed.data as RoleEvent : undefined
 }
 
 /** Build the event for a role transition. */

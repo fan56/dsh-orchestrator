@@ -180,8 +180,16 @@ export function opsFromAnswers(current: WizardValues, routeAnswers: AskUserQuest
     if (routePick !== '') {
       const parsed = parseRoutePick(routePick)
       if ('error' in parsed) return { error: `${role} provider：${parsed.error}` }
-      provider = parsed.provider
-      model = parsed.model ?? model
+      if (parsed.provider === 'dsh-orchestrator') return { error: `${role} provider 不能是插件自己的虚拟路由 dsh-orchestrator` }
+      if (parsed.model !== undefined) {
+        provider = parsed.provider
+        model = parsed.model
+      } else if (parsed.provider !== provider) {
+        // A new provider with the old model id is a combination that does not
+        // exist: require the model from panel 2.
+        provider = parsed.provider
+        model = ''
+      }
     }
     const modelPick = pick(byId(modelAnswers, `${role}-model`))
     if (modelPick !== '') model = modelPick
@@ -196,6 +204,16 @@ export function opsFromAnswers(current: WizardValues, routeAnswers: AskUserQuest
     if (typeof n === 'object') return { error: `${id}：${n.error}` }
     next[key] = n
     summary.push(`${key} = ${n}`)
+  }
+  for (const role of ['planner', 'executor'] as const) {
+    if (next[role].provider === '' || next[role].model === '') {
+      return { error: `${role} 还需要 provider 和 model（当前 ${routeText(next[role])}）` }
+    }
+  }
+  if (next.planner.provider === next.executor.provider
+    && next.planner.model === next.executor.model
+    && next.planner.effort === next.executor.effort) {
+    return { error: 'planner 与 executor 是同一个模型 + 同一个 effort，orchestrator 不会激活；请给 executor 换一个模型或 effort' }
   }
   const ops: SettingsOp[] = [
     { op: 'set', path: ['planner', 'provider'], value: next.planner.provider },

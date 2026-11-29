@@ -20,7 +20,7 @@ const result = (callId: string, patch: { isError?: boolean, error?: { name: stri
   ...(patch.error === undefined ? {} : { error: patch.error }),
 }, patch.op === 'replace' ? { op: 'replace', startSeq: 1, endSeq: 2 } : 'append')
 
-const roleEv = (patch: Partial<RoleEvent>): SessionEvent => ev(ROLE_RECORD, { role: 'planner', reason: 'activate', plan: null, notes: null, reviewRound: 0, prev: null, selection: PLANNER, ...patch })
+const roleEv = (patch: Partial<RoleEvent>): SessionEvent => ({ ...ev(ROLE_RECORD, { role: 'planner', reason: 'activate', plan: null, notes: null, reviewRound: 0, prev: null, selection: PLANNER, ...patch }), ignorable: true as const })
 
 function fold(events: SessionEvent[], init = roleProjectionDefinition.init({} as never, 0 as never)): RoleUnitState {
   return events.reduce((state, event) => roleProjectionDefinition.apply(state, event), init)
@@ -112,4 +112,20 @@ test('the role record lives in the plugin: namespace and carries ignorable, so a
   const record = { ...roleEv({ role: 'planner', reason: 'activate', plan: null, notes: null, reviewRound: 0, prev: null, selection: PLANNER }), ignorable: true as const }
   assert.equal(roleDataOf(record)?.role, 'planner')
   assert.equal(roleDataOf(ev('step/start', { turn: 1, step: 1 })), undefined)
+})
+
+test('a record without the ignorable marker or with a bad payload is ignored', () => {
+  const base = roleEv({ role: 'planner', reason: 'activate', plan: null, notes: null, reviewRound: 0, prev: null, selection: PLANNER })
+  const unmarked = { ...base } as Record<string, unknown>
+  delete unmarked['ignorable']
+  assert.equal(roleDataOf(unmarked as unknown as SessionEvent), undefined)
+  assert.equal(roleDataOf(ev(ROLE_RECORD, { role: 'nonsense' }) as SessionEvent), undefined)
+})
+
+test('planTruncated does not survive a plan reset (whole-value replace)', () => {
+  const s0 = roleProjectionDefinition.init({} as never, 0 as never)
+  const s1 = fold([roleEv({ role: 'executor', reason: 'handoff', plan: '# p', planTruncated: true, notes: null, reviewRound: 0, prev: 'planner', selection: EXECUTOR })], s0)
+  assert.equal(s1.planTruncated, true)
+  const s2 = fold([roleEv({ role: 'planner', reason: 'user', plan: null, notes: null, reviewRound: 0, prev: 'executor', selection: PLANNER })], s1)
+  assert.equal(s2.planTruncated, undefined)
 })

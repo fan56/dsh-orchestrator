@@ -122,3 +122,23 @@ test('interrupted executor leaves a hint; executor notes render outside <plan> w
   assert.match(e, /<\/plan>\n\n## Review notes from the planner\n<review_notes>\nfix the test\n<\/review_notes>/)
   assert.doesNotMatch(executorSection('# P', null, false), /review_notes/)
 })
+
+test('a new provider without a model clears the stale model, and a self-reference is rejected', () => {
+  const cleared = opsFromAnswers(current,
+    [answer('planner-route', [], 'xiaomi-token-plan-cn'), answer('executor-route', ['zai-coding-cn'])],
+    [answer('planner-model'), answer('planner-effort'), answer('executor-model'), answer('executor-effort'), answer('step-cap'), answer('fail-threshold'), answer('review-rounds')])
+  assert.ok('error' in cleared, 'an empty model after a provider switch must be an error, not a stale pairing')
+  assert.ok('error' in opsFromAnswers(current, [answer('planner-route', [], 'dsh-orchestrator/x'), answer('executor-route')], []))
+})
+
+test('the same model+effort pair on both roles is rejected (nothing to orchestrate)', () => {
+  const r = opsFromAnswers(current,
+    [answer('planner-route', ['opencode-go']), answer('executor-route', ['opencode-go'])],
+    [answer('planner-model', [], 'hy4-flash-free'), answer('planner-effort', ['high']), answer('executor-model', [], 'hy4-flash-free'), answer('executor-effort', ['high']), answer('step-cap'), answer('fail-threshold'), answer('review-rounds')])
+  assert.ok('error' in r)
+  // …while the same model with a different effort is fine
+  const ok = opsFromAnswers(current,
+    [answer('planner-route', ['opencode-go']), answer('executor-route', ['opencode-go'])],
+    [answer('planner-model', [], 'hy4-flash-free'), answer('planner-effort', ['high']), answer('executor-model', [], 'hy4-flash-free'), answer('executor-effort', ['low']), answer('step-cap'), answer('fail-threshold'), answer('review-rounds')])
+  assert.ok(!('error' in ok))
+})
