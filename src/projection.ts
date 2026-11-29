@@ -1,0 +1,149 @@
+/**
+ * Pure fold of the `orchestrator` projection. No runtime dsh imports so the
+ * unit tests (`src/test/`) run against the compiled output with `node --test`.
+ */
+import { z } from 'zod'
+import type { ZodType } from 'zod'
+import type { SessionEvent, SessionHeader, SessionLogOffset } from '@deepseek-ai/dsh-session'
+import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
+import type { Role, RoleEvent, RoleSelection, RoleUnitState } from './types.js'
+
+const selectionSchema = z.object({
+  provider: z.string(),
+  model: z.string(),
+  reasoningEffort: z.string().optional(),
+})
+
+/** Wire schema of the projection state (checkpoint validation). */
+export const roleUnitStateSchema = z.object({
+  role: z.enum(['planner', 'executor']).nullable(),
+  reason: z.enum(['activate', 'off', 'handoff', 'review', 'progress', 'tool-failures', 'user', 'model-changed']),
+  plan: z.string().nullable(),
+  planTruncated: z.boolean().optional(),
+  notes: z.string().nullable(),
+  reviewRound: z.number().int().nonnegative(),
+  prev: z.enum(['planner', 'executor']).nullable(),
+  selection: selectionSchema.nullable(),
+  consecutiveFailures: z.number().int().nonnegative(),
+  executorSteps: z.number().int().nonnegative(),
+  bashCallIds: z.array(z.string()),
+}) as unknown as ZodType<RoleUnitState>
+
+/** Errors that are the user's or the harness's decision, not an executor failure. */
+const NON_FAILURE_ERRORS: ReadonlySet<string> = new Set([
+  'UserQuestionError',
+  'ApprovalError',
+  'FS_SANDBOX_DENIED',
+  'ASK_CANCELLED',
+  'ABORTED',
+  'CANCELLED',
+])
+
+/** Both bash exit-code texts the tools emit for a non-zero exit. */
+const EXIT_TEXT = /\[(?:exit code|Command finished with exit code):?\s*(-?\d+)\]/g
+
+/** True when the model selects `left` and `right` as the same route + effort. */
+export function sameSelection(left: RoleSelection | null | undefined, right: RoleSelection | null | undefined): boolean {
+  if (left === undefined || right === undefined) return left === right
+  if (left === null || right === null) return left === right
+  return left.provider === right.provider
+    && left.model === right.model
+    && (left.reasoningEffort ?? '') === (right.reasoningEffort ?? '')
+}
+
+/** Text of a tool result, for exit-code matching. */
+function resultText(content: unknown): string {
+  if (!Array.isArray(content)) return ''
+  let text = ''
+  for (const block of content) {
+    if (typeof block === 'object' && block !== null && (block as { type?: unknown }).type === 'text') {
+      text += `${(block as { text?: unknown }).text ?? ''}\n`
+    }
+  }
+  return text
+}
+
+/**
+ * Whether a `tool/result` event counts as an executor failure: `isError`
+ * outside the non-failure set, or a bash result whose text carries a non-zero
+ * exit code. Pruner replacement ops are ignored (only `append` counts).
+ */
+export function isExecutorFailure(event: SessionEvent & { type: 'tool/result' }, bashCallIds: readonly string[]): boolean {
+  if (event.surfaceOp !== 'append') return false
+  const { message, error } = event.data
+  if (message.isError === true) {
+    if (error !== undefined && (NON_FAILURE_ERRORS.has(error.name) || NON_FAILURE_ERRORS.has(error.code))) return false
+    return true
+  }
+  if (!bashCallIds.includes(message.source.callId)) return false
+  for (const match of resultText(message.content).matchAll(EXIT_TEXT)) {
+    if (Number(match[1]) !== 0) return true
+  }
+  return false
+}
+
+/** Next `reviewRound` for a handoff from `state`: +1 once a plan already exists. */
+export function nextReviewRound(state: RoleUnitState): number {
+  return state.plan !== null ? state.reviewRound + 1 : 0
+}
+
+export const roleProjectionDefinition = {
+  key: 'orchestrator',
+  stateVersion: 1,
+  stateSchema: roleUnitStateSchema,
+  init: (_header: SessionHeader, _inheritedEventCount: SessionLogOffset): RoleUnitState => ({
+    role: null,
+    reason: 'off',
+    plan: null,
+    notes: null,
+    reviewRound: 0,
+    prev: null,
+    selection: null,
+    consecutiveFailures: 0,
+    executorSteps: 0,
+    bashCallIds: [],
+  }),
+  apply: (state: RoleUnitState, event: SessionEvent): RoleUnitState => {
+    switch (event.type) {
+      case 'orchestrator/role':
+        return { ...state, ...event.data, consecutiveFailures: 0, executorSteps: 0, bashCallIds: [] }
+      case 'step/start':
+        if (state.role !== 'executor') return state
+        return { ...state, executorSteps: state.executorSteps + 1, bashCallIds: [] }
+      case 'tool/call':
+        if (state.role !== 'executor' || event.data.name !== 'bash') return state
+        return { ...state, bashCallIds: [...state.bashCallIds, event.data.callId] }
+      case 'tool/result': {
+        if (state.role !== 'executor') return state
+        if (isExecutorFailure(event, state.bashCallIds)) {
+          return { ...state, consecutiveFailures: state.consecutiveFailures + 1 }
+        }
+        return { ...state, consecutiveFailures: 0 }
+      }
+      default:
+        return state
+    }
+  },
+} satisfies ProjectionDefinition<'orchestrator', RoleUnitState>
+
+/** Build the event for a role transition. */
+export function roleEvent(
+  state: RoleUnitState,
+  role: Role | null,
+  reason: RoleEvent['reason'],
+  patch: Partial<Pick<RoleEvent, 'plan' | 'planTruncated' | 'notes' | 'selection'>> = {},
+): RoleEvent {
+  const plan = patch.plan === undefined ? state.plan : patch.plan
+  const planTruncated = patch.planTruncated ?? (plan === state.plan ? state.planTruncated : undefined)
+  const reset = reason === 'user' || reason === 'activate' || reason === 'off' || reason === 'model-changed'
+  return {
+    role,
+    reason,
+    plan,
+    ...(planTruncated === undefined ? {} : { planTruncated }),
+    notes: patch.notes === undefined ? (plan === state.plan ? state.notes : null) : patch.notes,
+    reviewRound: reset ? 0 : reason === 'handoff' ? nextReviewRound(state) : state.reviewRound,
+    prev: state.role,
+    selection: patch.selection === undefined ? state.selection : patch.selection,
+  }
+}

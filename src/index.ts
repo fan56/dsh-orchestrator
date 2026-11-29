@@ -1,34 +1,84 @@
 /**
- * dsh-orchestrator — Host plugin, scaffold stage.
+ * dsh-orchestrator — loop-layer role switching (wayfinder tickets 003 / 004 v2 / 009).
  *
- * Registers a virtual LLM route `dsh-orchestrator` so it appears in the model
- * picker. `stream()` is currently a pure passthrough to the configured planner
- * route; the planner -> executor -> review loop described in docs/research/ is
- * deliberately NOT implemented yet.
+ * A `orchestrator/role` log event + session projection records the current
+ * role (planner | executor | inactive). The plugin switches the agent's model
+ * at the step boundary (`agent/pre-step`), enforces the planner's read-only
+ * rule at `tools/pre-execute`, renders the role prompt as a system-prompt
+ * section, and returns control to the planner on `agent/turn-stopping`.
  *
- * The guard in `stream()` refuses a call whose provider/model already equals
- * the passthrough target, so a misconfigured route cannot recurse into itself.
+ * The virtual route `dsh-orchestrator` is only a trigger: when a step is
+ * about to run on it, the shim rewrites the selection to the real planner
+ * model and activates the loop. The passthrough adapter below is a safety
+ * fallback for the case the shim never sees the step.
  */
-import type { Context } from '@deepseek-ai/cordis'
-import { LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { Context, Service } from '@deepseek-ai/cordis'
+import { LlmAdapter, ReasoningEffortId, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type {
   GenerateOptions,
   LlmModelInfo,
   LlmProviderInfo,
   LlmResolvedModelInfo,
   StreamChunk,
+  UserMessage,
 } from '@deepseek-ai/dsh-llm'
+import type { Agent, ModelSelection, PreStepDecision } from '@deepseek-ai/dsh-agent'
+import type { Session } from '@deepseek-ai/dsh-session'
+import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import type { CommandDefinitionId } from '@deepseek-ai/dsh-commands'
 import { Config } from './config.js'
 import type { Config as OrchestratorConfig } from './config.js'
+import { nextReviewRound, roleEvent, roleProjectionDefinition, sameSelection } from './projection.js'
+import { PLAN_MAX_CHARS, PLANNER_ALLOWED_TOOLS } from './types.js'
+import type { Role, RoleEvent, RoleSelection, RoleUnitState } from './types.js'
+import { NOTICES, executorSection, plannerSection } from './prompts.js'
 
 export { Config } from './config.js'
 export type { Config as OrchestratorConfig } from './config.js'
+export type * from './types.js'
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'dsh-orchestrator': { kind: 'dsh-orchestrator' } & ContextFormed
+  }
+}
+import type { ContextFormed } from '@deepseek-ai/dsh-llm'
 
 export const name = 'dsh-orchestrator'
-export const inject = ['llm']
+export const ROUTE = 'dsh-orchestrator'
+export const HANDOFF = 'orchestrator_handoff'
 
-const ROUTE = 'dsh-orchestrator'
+const HANDOFF_DESCRIPTION
+  = 'Planner only. Hand the plan to the executor model, which carries it out from the next step. '
+  + 'Call it once per plan. After the executor returns (review), call it again with the same plan '
+  + 'and `notes` describing what to fix; otherwise answer the user.'
 
+/** A configured route with a non-empty provider and model, or `undefined`. */
+function routeOf(route: { provider: { get(): string }, model: { get(): string }, effort: { get(): string } }): RoleSelection | undefined {
+  const provider = route.provider.get()
+  const model = route.model.get()
+  if (provider === '' || model === '') return undefined
+  const effort = route.effort.get()
+  return { provider, model, ...(effort === '' ? {} : { reasoningEffort: ReasoningEffortId(effort) }) }
+}
+
+function notice(text: string): UserMessage {
+  return createUserMessage({
+    content: [{ type: 'text', text }],
+    source: { kind: 'dsh-orchestrator', form: 'notice', summary: text },
+  })
+}
+
+function withNotice(decision: PreStepDecision, text: string): PreStepDecision {
+  return decision.kind === 'enter' ? { ...decision, messages: [...decision.messages, notice(text)] } : decision
+}
+
+function depthOf(session: Session): number {
+  return session.header.delegationDepth ?? 0
+}
+
+/** Passthrough safety fallback; the shim normally rewrites the route before a request reaches it. */
 class OrchestratorAdapter extends LlmAdapter {
   constructor(
     private readonly ctx: Context,
@@ -42,7 +92,9 @@ class OrchestratorAdapter extends LlmAdapter {
   }
 
   override listModels(_provider: string): Promise<readonly LlmModelInfo[]> {
-    return Promise.resolve([{ provider: ROUTE, id: 'orchestrator', name: 'Orchestrator' }])
+    return Promise.resolve(this.config.enabled.get()
+      ? [{ provider: ROUTE, id: 'orchestrator', name: 'Orchestrator' }]
+      : [])
   }
 
   override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
@@ -50,21 +102,287 @@ class OrchestratorAdapter extends LlmAdapter {
   }
 
   override stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-    const provider = this.config.planner.provider.get()
-    const model = this.config.planner.model.get()
-    // Self-call guard: the passthrough target must not be the virtual route
-    // itself (would recurse), and must be configured (empty → NO_ADAPTER).
-    if (provider === ROUTE) {
-      throw new Error(`dsh-orchestrator: passthrough target is the virtual route itself (${ROUTE}/${model})`)
+    const planner = routeOf(this.config.planner)
+    if (planner === undefined || planner.provider === ROUTE) {
+      throw new Error('dsh-orchestrator: planner route not configured (run /orchestrator config)')
     }
-    if (!provider || !model) {
-      throw new Error('dsh-orchestrator: planner provider/model not configured (run /orchestrator config)')
-    }
-    return this.ctx.llm.stream({ ...options, provider, model })
+    return this.ctx.llm.stream({ ...options, provider: planner.provider, model: planner.model })
   }
 }
 
-export function apply(ctx: Context, config: OrchestratorConfig = Config({})): void {
-  // registerAdapter's disposer is owned by this plugin's fiber via ctx.effect.
-  ctx.llm.registerAdapter([ROUTE], new OrchestratorAdapter(ctx, config))
+/**
+ * `ctx.orchestrator`: owns the role projection, the step-boundary role switch,
+ * the role prompt section, the handoff tool and the `/orchestrator on|off|status`
+ * commands. Prompt assembly reads the projection; await plugin activation
+ * before running an agent.
+ */
+export default class Orchestrator extends Service {
+  static inject = ['llm', 'tools', 'systemPrompt', 'sessionProjections', 'agents']
+
+  private readonly config: OrchestratorConfig
+  private handle: ProjectionHandle<RoleUnitState> | undefined
+  /** `/orchestrator on` issued during an open turn: activate at the next accepted pre-step. */
+  private readonly pendingActivate = new WeakSet<Session>()
+  /** `/orchestrator off` issued during an open turn: deactivate at the next accepted pre-step. */
+  private readonly pendingOff = new WeakSet<Session>()
+
+  constructor(ctx: Context, config: OrchestratorConfig = Config({})) {
+    super(ctx, 'orchestrator')
+    this.config = config
+  }
+
+  protected async [Service.init](): Promise<void> {
+    const ctx = this.ctx
+    this.handle = await ctx.sessionProjections.register(roleProjectionDefinition)
+
+    ctx.systemPrompt.section({
+      name: 'orchestrator:role',
+      order: ctx.systemPrompt.getSectionOrder('PLAN_POLICY') + 10,
+      text: (context) => {
+        if (context.agent === undefined) return ''
+        const state = this.state(context.agent.session)
+        if (state.role === 'planner') return plannerSection(state.plan, this.config.maxReviewRounds.get())
+        if (state.role === 'executor' && state.plan !== null) {
+          const notes = state.notes === null ? '' : `\n\n## Review notes from the planner\n${state.notes}`
+          return executorSection(state.plan + notes)
+        }
+        return ''
+      },
+    })
+
+    ctx.on('agent/pre-step', async (
+      { agent, messages, signal },
+      next,
+    ): Promise<PreStepDecision> => {
+      const decision = await next()
+      if (decision.kind === 'reject' || signal.aborted) return decision
+      const session = agent.session
+      if (depthOf(session) !== 0) return decision
+      try {
+        return this.atStepStart(agent, messages, decision)
+      } catch (error: unknown) {
+        ctx.logger.warn('dsh-orchestrator: step-boundary check failed: %o', error)
+        return decision
+      }
+    })
+
+    ctx.on('agent/turn-stopping', ({ agent, signal }) => {
+      if (signal.aborted) return
+      const session = agent.session
+      if (depthOf(session) !== 0) return
+      const state = this.state(session)
+      if (state.role !== 'executor') return
+      try {
+        const planner = routeOf(this.config.planner)
+        if (planner === undefined) return
+        this.transition(session, 'planner', 'review', { selection: planner })
+        agent.model.select(planner)
+        agent.steer(notice(NOTICES.review))
+      } catch (error: unknown) {
+        ctx.logger.warn('dsh-orchestrator: review hand-back failed: %o', error)
+      }
+    })
+
+    ctx.on('tools/pre-execute', async (exec, next) => {
+      const agent = exec.agent
+      if (agent === undefined || depthOf(agent.session) !== 0) return next()
+      if (this.state(agent.session).role !== 'planner' || PLANNER_ALLOWED_TOOLS.has(exec.name)) return next()
+      return {
+        kind: 'deny',
+        reason: `The planner role is read-only: "${exec.name}" is denied. Explore with read/grep/glob, then call ${HANDOFF}(plan) to hand the work to the executor, or answer the user.`,
+      }
+    })
+
+    ctx.tools.register(defineTool({
+      name: HANDOFF,
+      description: HANDOFF_DESCRIPTION,
+      parameters: {
+        plan: { type: 'string', required: true, description: 'The complete plan as markdown, starting with a # heading.' },
+        notes: { type: 'string', description: 'Review notes: what the executor must fix on a send-back. Omit on the first handoff.' },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            reviewRound: { type: 'number', required: true },
+            truncated: { type: 'boolean', required: true },
+          },
+        },
+        render: (_args, { reviewRound, truncated }) => [{
+          type: 'text',
+          text: (reviewRound === 0
+            ? 'Handoff accepted — the executor takes over from the next step.'
+            : `Sent back to the executor (review round ${reviewRound}) — it resumes from the next step.`)
+            + (truncated ? ' The plan was truncated to the length limit.' : ''),
+        }],
+      },
+      execute: async (args, exec) => {
+        const agent = exec.agent
+        if (agent === undefined) throw new Error(`${HANDOFF} needs an agent`)
+        const state = this.state(agent.session)
+        if (state.role !== 'planner') {
+          throw new Error('executor cannot hand off; finish or stop')
+        }
+        const max = this.config.maxReviewRounds.get()
+        if (state.reviewRound >= max) {
+          throw new Error(`review rounds exhausted (${max}); report the outcome to the user`)
+        }
+        const plan = args.plan.trim()
+        if (!/^#\s+\S/.test(plan)) {
+          throw new Error(`${HANDOFF} requires a non-empty markdown plan starting with a # heading`)
+        }
+        const executor = routeOf(this.config.executor)
+        if (executor === undefined) {
+          throw new Error('no executor model configured (run /orchestrator config)')
+        }
+        const truncated = plan.length > PLAN_MAX_CHARS
+        const notes = args.notes?.trim() || null
+        const event = this.transition(agent.session, 'executor', 'handoff', {
+          plan: truncated ? plan.slice(0, PLAN_MAX_CHARS) : plan,
+          planTruncated: truncated,
+          notes,
+          selection: executor,
+        })
+        agent.model.select(executor)
+        return { reviewRound: event.reviewRound, truncated }
+      },
+    }), {
+      when: ({ agent, modelSelection }) => depthOf(agent.session) === 0 && (
+        this.state(agent.session).role === 'planner'
+        || modelSelection.provider === ROUTE
+        || this.pendingActivate.has(agent.session)
+      ),
+    })
+
+    ctx.llm.registerAdapter([ROUTE], new OrchestratorAdapter(ctx, this.config))
+
+    ctx.inject(['commands'], (commandCtx) => {
+      commandCtx.commands.register({
+        definitionId: '@aiwayds/dsh-orchestrator' as CommandDefinitionId,
+        name: 'orchestrator',
+        description: 'Planner → executor loop: on | off | status',
+        input: { hint: '[on|off|status]' },
+        handler: ({ agent, rawInput }) => this.command(agent, rawInput.trim()),
+      })
+    })
+  }
+
+  /** Current role state of a session (projection fold). */
+  state(session: Session): RoleUnitState {
+    if (this.handle === undefined) {
+      throw new Error('dsh-orchestrator is not ready; await plugin activation before running an agent')
+    }
+    return this.handle.stateOf(session)
+  }
+
+  /** Append a role transition; counters reset with the event. */
+  private transition(session: Session, role: Role | null, reason: RoleEvent['reason'], patch: Parameters<typeof roleEvent>[3] = {}): RoleEvent {
+    const event = roleEvent(this.state(session), role, reason, patch)
+    session.append('orchestrator/role', event)
+    return event
+  }
+
+  private hasOpenTurn(session: Session): boolean {
+    return this.ctx.agents.turnBoundaryOf(session).openTurnStartSeq !== null
+  }
+
+  /** All step-boundary rules (004 v2 decision table), in order. */
+  private atStepStart(agent: Agent, messages: readonly UserMessage[], decision: PreStepDecision): PreStepDecision {
+    const session = agent.session
+    const state = this.state(session)
+    const current = agent.model.current()
+
+    if (this.pendingOff.has(session)) {
+      this.pendingOff.delete(session)
+      if (state.role !== null) this.transition(session, null, 'off', { plan: null, selection: null })
+      return decision
+    }
+    if (state.role === null) {
+      if (current?.provider === ROUTE || this.pendingActivate.has(session)) return this.activate(agent, decision)
+      return decision
+    }
+    // Active: a selection the plugin did not make is the user switching models.
+    if (state.selection !== null && !sameSelection(current, state.selection)) {
+      if (current?.provider === ROUTE || this.pendingActivate.has(session)) return this.activate(agent, decision)
+      this.transition(session, null, 'model-changed', { plan: null, selection: null })
+      return withNotice(decision, NOTICES.modelChanged)
+    }
+    if (messages.some(message => message.source.kind === 'user')) {
+      const planner = routeOf(this.config.planner)
+      this.transition(session, 'planner', 'user', { plan: null, notes: null, selection: planner ?? null })
+      if (planner !== undefined) agent.model.select(planner)
+      return decision
+    }
+    if (state.role === 'executor') {
+      const planner = routeOf(this.config.planner)
+      if (planner === undefined) return decision
+      if (state.consecutiveFailures >= this.config.toolFailThreshold.get()) {
+        this.transition(session, 'planner', 'tool-failures', { selection: planner })
+        agent.model.select(planner)
+        return withNotice(decision, NOTICES.failures(state.consecutiveFailures))
+      }
+      if (state.executorSteps >= this.config.executorStepCap.get()) {
+        this.transition(session, 'planner', 'progress', { selection: planner })
+        agent.model.select(planner)
+        return withNotice(decision, NOTICES.progress(state.executorSteps))
+      }
+    }
+    return decision
+  }
+
+  /** Activation from the shim (virtual route selected) or `/orchestrator on`. */
+  private activate(agent: Agent, decision: PreStepDecision): PreStepDecision {
+    const session = agent.session
+    this.pendingActivate.delete(session)
+    const planner = routeOf(this.config.planner)
+    const executor = routeOf(this.config.executor)
+    const current = agent.model.current()
+    // Shim: never let a request run on the virtual route.
+    if (current?.provider === ROUTE && planner !== undefined && planner.provider !== ROUTE) agent.model.select(planner)
+    if (!this.config.enabled.get()) return decision
+    if (planner === undefined || planner.provider === ROUTE) return decision
+    if (executor === undefined) return withNotice(decision, NOTICES.notConfigured)
+    if (sameSelection(planner, executor)) return withNotice(decision, NOTICES.sameModel)
+    this.transition(session, 'planner', 'activate', { plan: null, notes: null, selection: planner })
+    agent.model.select(planner)
+    return decision
+  }
+
+  private command(agent: Agent, input: string): { kind: 'success' | 'error', text: string } {
+    const session = agent.session
+    const [verb] = input.split(/\s+/)
+    if (verb === 'status' || verb === undefined) {
+      const state = this.state(session)
+      if (state.role === null) return { kind: 'success', text: 'Orchestrator is off.' }
+      const round = state.plan === null ? '' : `, review round ${state.reviewRound}/${this.config.maxReviewRounds.get()}`
+      return { kind: 'success', text: `Orchestrator: ${state.role} (${state.reason}${round}), ${state.executorSteps} executor steps, ${state.consecutiveFailures} consecutive failures.` }
+    }
+    if (verb === 'on') {
+      if (!this.config.enabled.get()) return { kind: 'error', text: 'Orchestrator is disabled (config `enabled`).' }
+      const planner = routeOf(this.config.planner)
+      const executor = routeOf(this.config.executor)
+      if (planner === undefined || planner.provider === ROUTE) return { kind: 'error', text: 'No planner model configured (run /orchestrator config).' }
+      if (executor === undefined) return { kind: 'error', text: 'No executor model configured (run /orchestrator config).' }
+      if (sameSelection(planner, executor)) return { kind: 'error', text: 'Planner and executor are the same model; nothing to orchestrate.' }
+      if (this.hasOpenTurn(session)) {
+        this.pendingActivate.add(session)
+        this.pendingOff.delete(session)
+        return { kind: 'success', text: 'Activating the orchestrator from the next step.' }
+      }
+      this.transition(session, 'planner', 'activate', { plan: null, notes: null, selection: planner })
+      agent.model.select(planner)
+      return { kind: 'success', text: 'Orchestrator on — you are the planner. Use /orchestrator off to leave.' }
+    }
+    if (verb === 'off') {
+      if (this.hasOpenTurn(session)) {
+        this.pendingOff.add(session)
+        this.pendingActivate.delete(session)
+        return { kind: 'success', text: 'Deactivating the orchestrator from the next step.' }
+      }
+      if (this.state(session).role !== null) this.transition(session, null, 'off', { plan: null, selection: null })
+      return { kind: 'success', text: 'Orchestrator is off.' }
+    }
+    return { kind: 'error', text: 'Usage: /orchestrator on|off|status' }
+  }
 }
