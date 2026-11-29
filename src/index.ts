@@ -50,6 +50,8 @@ class OrchestratorAdapter extends LlmAdapter {
   }
 
   override stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    const provider = this.config.planner.provider.get()
+    const model = this.config.planner.model.get()
     // Self-call guard: the passthrough target must not be the virtual route
     // itself (would recurse), and must be configured (empty → NO_ADAPTER).
     if (provider === ROUTE) {
