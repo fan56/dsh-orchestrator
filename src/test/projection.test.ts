@@ -1,7 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import { isExecutorFailure, nextReviewRound, roleEvent, roleProjectionDefinition, sameSelection } from '../projection.js'
+import { isExecutorFailure, nextReviewRound, roleDataOf, roleEvent, roleProjectionDefinition, sameSelection } from '../projection.js'
+import { ROLE_RECORD } from '../types.js'
 import type { RoleEvent, RoleUnitState } from '../types.js'
 
 const PLANNER = { provider: 'p', model: 'planner' }
@@ -19,7 +20,7 @@ const result = (callId: string, patch: { isError?: boolean, error?: { name: stri
   ...(patch.error === undefined ? {} : { error: patch.error }),
 }, patch.op === 'replace' ? { op: 'replace', startSeq: 1, endSeq: 2 } : 'append')
 
-const roleEv = (patch: Partial<RoleEvent>): SessionEvent => ev('orchestrator/role', { role: 'planner', reason: 'activate', plan: null, notes: null, reviewRound: 0, prev: null, selection: PLANNER, ...patch })
+const roleEv = (patch: Partial<RoleEvent>): SessionEvent => ev(ROLE_RECORD, { role: 'planner', reason: 'activate', plan: null, notes: null, reviewRound: 0, prev: null, selection: PLANNER, ...patch })
 
 function fold(events: SessionEvent[], init = roleProjectionDefinition.init({} as never, 0 as never)): RoleUnitState {
   return events.reduce((state, event) => roleProjectionDefinition.apply(state, event), init)
@@ -104,4 +105,11 @@ test('sameSelection compares route and effort', () => {
   assert.equal(sameSelection(PLANNER, EXECUTOR), false)
   assert.equal(sameSelection(null, null), true)
   assert.equal(sameSelection(null, undefined), false)
+})
+
+test('the role record lives in the plugin: namespace and carries ignorable, so a log stays readable', () => {
+  assert.equal(ROLE_RECORD, 'plugin:dsh-orchestrator/role')
+  const record = { ...roleEv({ role: 'planner', reason: 'activate', plan: null, notes: null, reviewRound: 0, prev: null, selection: PLANNER }), ignorable: true as const }
+  assert.equal(roleDataOf(record)?.role, 'planner')
+  assert.equal(roleDataOf(ev('step/start', { turn: 1, step: 1 })), undefined)
 })

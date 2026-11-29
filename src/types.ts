@@ -1,5 +1,5 @@
 /**
- * `orchestrator/role` — the logged collaboration state of the planner →
+ * `plugin:dsh-orchestrator/role` — the logged collaboration state of the planner →
  * executor → review loop (spec: wayfinder ticket 004 v2).
  *
  * The event is log-only, non-surface, whole-value replace: the last
@@ -56,13 +56,20 @@ export interface RoleUnitState extends RoleEvent {
   bashCallIds: string[]
 }
 
+/** Record type of the role state event, in the `plugin:` namespace. */
+export const ROLE_RECORD = 'plugin:dsh-orchestrator/role' as const
+
+/**
+ * Out-of-repo plugins must NOT add `SessionEventMap` members: the persistence
+ * read path refuses a log whose event type is outside the harness's generated
+ * catalog unless the event carries `ignorable: true` (dsh-session
+ * known-event-types.ts), so an `orchestrator/role` event made the session
+ * unreadable, web GUI included. Plugin records are the supported seam.
+ */
 declare module '@deepseek-ai/dsh-session/types' {
-  interface SessionEventMap {
-    /**
-     * Orchestrator role from this point on. Log-only, non-surface,
-     * whole-value replace; the last one wins.
-     */
-    'orchestrator/role': RoleEvent
+  interface PluginRecordMap {
+    /** Orchestrator role from this point on; whole-value replace, last wins. */
+    'plugin:dsh-orchestrator/role': RoleEvent
   }
 }
 

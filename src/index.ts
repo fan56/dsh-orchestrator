@@ -23,6 +23,7 @@ import type {
   UserMessage,
 } from '@deepseek-ai/dsh-llm'
 import type { Agent, ModelSelection, PreStepDecision } from '@deepseek-ai/dsh-agent'
+import { appendPluginRecord } from '@deepseek-ai/dsh-session'
 import type { Session } from '@deepseek-ai/dsh-session'
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import { defineTool } from '@deepseek-ai/dsh-tools'
@@ -30,7 +31,7 @@ import type { CommandDefinitionId } from '@deepseek-ai/dsh-commands'
 import { Config } from './config.js'
 import type { Config as OrchestratorConfig } from './config.js'
 import { nextReviewRound, roleEvent, roleProjectionDefinition, sameSelection } from './projection.js'
-import { PLAN_MAX_CHARS, PLANNER_ALLOWED_TOOLS } from './types.js'
+import { PLAN_MAX_CHARS, PLANNER_ALLOWED_TOOLS, ROLE_RECORD } from './types.js'
 import type { Role, RoleEvent, RoleSelection, RoleUnitState } from './types.js'
 import { NOTICES, executorSection, plannerSection } from './prompts.js'
 import type { AskUserQuestionAnswerItem, AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
@@ -362,7 +363,7 @@ export default class Orchestrator extends Service {
   /** Append a role transition; counters reset with the event. */
   private transition(session: Session, role: Role | null, reason: RoleEvent['reason'], patch: Parameters<typeof roleEvent>[3] = {}): RoleEvent {
     const event = roleEvent(this.state(session), role, reason, patch)
-    session.append('orchestrator/role', event)
+    appendPluginRecord(session, ROLE_RECORD, event)
     return event
   }
 

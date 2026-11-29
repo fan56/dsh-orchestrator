@@ -6,6 +6,7 @@ import { z } from 'zod'
 import type { ZodType } from 'zod'
 import type { SessionEvent, SessionHeader, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
+import { ROLE_RECORD } from './types.js'
 import type { Role, RoleEvent, RoleSelection, RoleUnitState } from './types.js'
 
 const selectionSchema = z.object({
@@ -104,9 +105,14 @@ export const roleProjectionDefinition = {
     bashCallIds: [],
   }),
   apply: (state: RoleUnitState, event: SessionEvent): RoleUnitState => {
+    // Plugin records are not `SessionEventMap` members, so the type below is
+    // compared as a plain string; the payload shape is asserted by
+    // `roleUnitStateSchema` on restore and by `roleEvent` on write.
+    const record = roleDataOf(event)
+    if (record !== undefined) {
+      return { ...state, ...record, consecutiveFailures: 0, executorSteps: 0, bashCallIds: [] }
+    }
     switch (event.type) {
-      case 'orchestrator/role':
-        return { ...state, ...event.data, consecutiveFailures: 0, executorSteps: 0, bashCallIds: [] }
       case 'step/start':
         if (state.role !== 'executor') return state
         return { ...state, executorSteps: state.executorSteps + 1, bashCallIds: [] }
@@ -125,6 +131,12 @@ export const roleProjectionDefinition = {
     }
   },
 } satisfies ProjectionDefinition<'orchestrator', RoleUnitState>
+
+/** The role payload of a `plugin:dsh-orchestrator/role` record, or undefined. */
+export function roleDataOf(event: SessionEvent): RoleEvent | undefined {
+  if ((event.type as string) !== ROLE_RECORD) return undefined
+  return event.data as unknown as RoleEvent
+}
 
 /** Build the event for a role transition. */
 export function roleEvent(
