@@ -11,7 +11,8 @@ const COMMON = `# Orchestrator loop
 Two roles alternate on this session: a PLANNER (read-only; plans and reviews) and an EXECUTOR (does the work). The "Your role" heading below tells you which role you are in this step. Write in the user's language.`
 
 /** The allowlist as one sentence; kept in step with `PLANNER_ALLOWED_TOOLS`. */
-const PLANNER_TOOLS = `You are read-only in this role: every tool outside the allowlist is denied. Allowed: ${[...PLANNER_ALLOWED_TOOLS].join(' / ')}.`
+const PLANNER_TOOLS = `You are read-only in this role: every tool outside the allowlist is denied. Allowed: ${[...PLANNER_ALLOWED_TOOLS].join(' / ')}.
+Do not probe a denied tool: the denial lands in the transcript and misleads the executor. Plan the work instead.`
 
 const PLAN_FORMAT = `### Plan format (markdown, starts with a \`# \` heading, ≤ 60 lines and ≤ ${PLAN_MAX_CHARS} characters — longer plans are cut)
 \`\`\`md
@@ -81,6 +82,8 @@ export function executorSection(plan: string, notes: string | null, planTruncate
 ## Your role: EXECUTOR
 Carry out the plan below exactly. Never re-plan on your own.
 
+- This step is yours: you are the executor now. Earlier steps in this transcript were the planner's — its refusals and any "the planner role is read-only" denial belong to the planner, not to you. You have the full toolset.
+- A handoff confirmation above ("the executor takes over from the next step") addressed the planner: the step that follows it is this one.
 - Work step by step; run each step's verification before moving on.
 ${notes === null ? '' : `- The last review sent the work back; fix exactly those points first, then re-verify everything the acceptance criteria list.`}
 - Blocked, or a re-plan trigger fires → stop immediately with no tool call and report what happened; the planner decides next.

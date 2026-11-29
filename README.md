@@ -37,7 +37,7 @@ Equivalent YAML (profile `cordis.patch.yml`):
     maxReviewRounds: 2            # send-backs per plan, then the planner must report
 ```
 
-Planner and executor on the same provider+model+effort means *nothing to orchestrate*: the picker route is rewritten to that model without activating and a notice says so.
+Planner and executor on the same provider+model+effort means *nothing to orchestrate*: the loop does not activate, a notice explains why, and the virtual route keeps forwarding to the planner.
 
 ## Commands
 
@@ -52,10 +52,12 @@ Planner and executor on the same provider+model+effort means *nothing to orchest
 
 - **State**: one `orchestrator/role`-style record per transition — `{ role, reason, plan, notes, reviewRound, prev, selection }`. It is written as a **plugin record** (`plugin:dsh-orchestrator/role`, `ignorable: true`, `appendPluginRecord`). This matters: the harness validates session logs against its own generated event catalog, so an out-of-repo `SessionEventMap` member makes every session that used the loop unreadable ("unknown event type … refusing to interpret the log"); a plugin record is retained, skippable and reloadable.
 - **Projection**: `dsh-session-projection` folds the record plus `step/start` / `tool/call` / `tool/result` into role, plan, review round, executor step count and consecutive failures — compaction-safe, reload-safe, fork-safe (forked sub-agents copy the parent log, so every hook guards `delegationDepth === 0`).
-- **Step boundary** (`agent/pre-step`): picks the role for the step, switches the model with `agent.model.select()` (effective from the next step), and emits the notices — a real user message resets to the planner from any role; tool failures and the step cap return control to the planner.
-- **Review** (`agent/turn-stopping`): when the executor ends its turn, the role flips back to the planner, the planner model is selected and a review notice is steered in.
-- **Picker shim**: the route `dsh-orchestrator/orchestrator` is only a trigger. The loop captures a step's selection *before* `agent/pre-step`, so the first step of the turn that carries the virtual route runs through a passthrough adapter — it forwards to the planner route including its effort — and from the next step on the real route is selected.
-- **Prompts**: one state-aware planner section (first pass / review round `n/max` / interrupted / truncated) and one executor section, rendered as the `orchestrator:role` system-prompt section. The planner's allowlist sentence is generated from the enforced set, so prompt and code cannot drift.
+- **Step boundary** (`agent/pre-step`): picks the role for the step and emits the notices — a real user message resets to the planner from any role; tool failures and the step cap return control to the planner.
+- **Routing** (the virtual route's `LlmAdapter`): the session keeps `dsh-orchestrator/orchestrator` selected for the whole loop, so the badge always reads *Orchestrator*. The adapter forwards every request to the current role's real route (planner effort included) and falls back to the planner for `session-title` / `compaction` requests. Because the role is resolved per request, a handoff or review return needs no `agent.model.select()` — and costs no step of delay.
+- **Capacity**: `resolveModel()` advertises the planner's capabilities, tightened to the smaller context window and output cap of the two routes, so the loop's compaction threshold stays valid whichever role runs.
+- **Review** (`agent/turn-stopping`): when the executor ends its turn, the role flips back to the planner and a review notice is steered in.
+- **Picker shim**: the route `dsh-orchestrator/orchestrator` is what the picker selects (or `/orchestrator on` selects). A session still carrying a real route from an older release is re-anchored to the virtual route at the next step instead of ending the loop; picking any other model by hand deactivates it with a notice.
+- **Prompts**: one state-aware planner section (first pass / review round `n/max` / interrupted / truncated) and one executor section, rendered as the `orchestrator:role` system-prompt section. The planner's allowlist sentence is generated from the enforced set, so prompt and code cannot drift. The executor section states that earlier "planner is read-only" denials belong to the planner — a shared transcript otherwise makes the executor stop before its first tool call.
 
 ## Limits
 

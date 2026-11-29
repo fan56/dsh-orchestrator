@@ -2,15 +2,16 @@
  * dsh-orchestrator — loop-layer role switching (wayfinder tickets 003 / 004 v2 / 009).
  *
  * A `orchestrator/role` log event + session projection records the current
- * role (planner | executor | inactive). The plugin switches the agent's model
- * at the step boundary (`agent/pre-step`), enforces the planner's read-only
- * rule at `tools/pre-execute`, renders the role prompt as a system-prompt
- * section, and returns control to the planner on `agent/turn-stopping`.
+ * role (planner | executor | inactive). The plugin switches the role at the
+ * step boundary (`agent/pre-step`), enforces the planner's read-only rule at
+ * `tools/pre-execute`, renders the role prompt as a system-prompt section, and
+ * returns control to the planner on `agent/turn-stopping`.
  *
- * The virtual route `dsh-orchestrator` is only a trigger: when a step is
- * about to run on it, the shim rewrites the selection to the real planner
- * model and activates the loop. The passthrough adapter below is a safety
- * fallback for the case the shim never sees the step.
+ * The virtual route `dsh-orchestrator` stays selected for the whole loop: the
+ * model badge reads "Orchestrator" and the adapter below routes every request
+ * to the role's real route (planner / executor). Role switches therefore never
+ * touch the session's model selection, which also removes the one-step delay
+ * an in-`pre-step` selection change used to cost.
  */
 import { Context, Service } from '@deepseek-ai/cordis'
 import { LlmAdapter, ReasoningEffortId, createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -89,19 +90,61 @@ function depthOf(session: Session): number {
 }
 
 /**
- * Passthrough for the one step the shim cannot reach: the loop captures the
- * step's selection before `agent/pre-step` runs (`agent-loop agent.ts:294`),
- * so a route picked in the picker serves its first step here. The request is
- * forwarded to the planner route with the planner's effort; later steps run
- * on the real route directly. The session title request follows the same
- * path.
+ * The loop's own selection: it stays selected while the loop is active, so the
+ * badge reads "Orchestrator" for every step. The adapter below is what routes
+ * each request to the role's real model.
+ */
+const VIRTUAL: RoleSelection = { provider: ROUTE, model: 'orchestrator' }
+
+/** Auxiliary requests keep the planner route: larger window, strongest model. */
+const PLANNER_PURPOSES: ReadonlySet<string> = new Set(['session-title', 'compaction'])
+
+/** Tighter context/output capacity across both roles (absent = the other decides). */
+function tighterCapacity(
+  planner: LlmResolvedModelInfo,
+  executor: LlmResolvedModelInfo | undefined,
+): Pick<LlmResolvedModelInfo, 'context' | 'defaultMaxTokens'> {
+  if (executor === undefined) return {}
+  const windows = [planner.context?.contextWindow, executor.context?.contextWindow]
+    .filter((n): n is number => typeof n === 'number')
+  const caps = [planner.defaultMaxTokens, executor.defaultMaxTokens]
+    .filter((n): n is number => typeof n === 'number')
+  return {
+    ...(windows.length === 0 ? {} : { context: { contextWindow: Math.min(...windows) } }),
+    ...(caps.length === 0 ? {} : { defaultMaxTokens: Math.min(...caps) }),
+  }
+}
+
+/**
+ * Routes the virtual route's requests to the current role's real model. One
+ * selection serves the whole loop, so role switching is a lookup here rather
+ * than an `agent.model.select()` that would flip the badge on every step.
  */
 class OrchestratorAdapter extends LlmAdapter {
+  /** Role of each live session; requests without one fall back to the planner. */
+  private readonly roles = new Map<string, Role>()
+
   constructor(
     private readonly ctx: Context,
     private readonly config: OrchestratorConfig,
   ) {
     super()
+  }
+
+  /** Record the role this session's requests run as (called at every transition). */
+  setRole(session: Session, role: Role | null): void {
+    const id = String(session.header.id)
+    if (role === null) this.roles.delete(id)
+    else this.roles.set(id, role)
+  }
+
+  /** Route one request: the role's model for conversation, the planner for auxiliary calls. */
+  private routeFor(sessionId: string | undefined, purpose: string | undefined): RoleSelection | undefined {
+    const planner = routeOf(this.config.planner)
+    if (purpose !== undefined && PLANNER_PURPOSES.has(purpose)) return planner
+    const executor = routeOf(this.config.executor)
+    const role = sessionId === undefined ? undefined : this.roles.get(sessionId)
+    return role === 'executor' && executor !== undefined ? executor : planner
   }
 
   override providerInfo(provider: string): LlmProviderInfo {
@@ -120,7 +163,12 @@ class OrchestratorAdapter extends LlmAdapter {
       try {
         // Keep the real planner's capabilities (context, modalities, tool support);
         // only the display identity is the virtual route's.
-        return { ...await this.ctx.llm.resolveModelInfo(planner.provider, planner.model), provider, id: model, name: 'Orchestrator' }
+        const info = await this.ctx.llm.resolveModelInfo(planner.provider, planner.model)
+        const executor = routeOf(this.config.executor)
+        const other = executor === undefined
+          ? undefined
+          : await this.ctx.llm.resolveModelInfo(executor.provider, executor.model).catch(() => undefined)
+        return { ...info, ...tighterCapacity(info, other), provider, id: model, name: 'Orchestrator' }
       } catch {
         // fall through to the minimal identity
       }
@@ -129,11 +177,14 @@ class OrchestratorAdapter extends LlmAdapter {
   }
 
   override stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-    const planner = routeOf(this.config.planner)
-    if (planner === undefined || planner.provider === ROUTE) {
+    const route = this.routeFor(
+      options.sessionId === undefined ? undefined : String(options.sessionId),
+      options.purpose,
+    )
+    if (route === undefined || route.provider === ROUTE) {
       throw new Error('dsh-orchestrator: planner route not configured (run /orchestrator config)')
     }
-    return this.ctx.llm.stream({ ...options, provider: planner.provider, model: planner.model, reasoningEffort: planner.reasoningEffort })
+    return this.ctx.llm.stream({ ...options, provider: route.provider, model: route.model, reasoningEffort: route.reasoningEffort })
   }
 }
 
@@ -155,6 +206,8 @@ export default class Orchestrator extends Service {
   static Config = Config
 
   private readonly config: OrchestratorConfig
+  /** Serves every request of the virtual route; owns the session → role table. */
+  private readonly adapter: OrchestratorAdapter
   private handle: ProjectionHandle<RoleUnitState> | undefined
   /** `/orchestrator on` issued during an open turn: activate at the next accepted pre-step. */
   private readonly pendingActivate = new WeakSet<Session>()
@@ -172,6 +225,12 @@ export default class Orchestrator extends Service {
   constructor(ctx: Context, config: OrchestratorConfig = Config({})) {
     super(ctx, 'orchestrator')
     this.config = config
+    this.adapter = new OrchestratorAdapter(ctx, config)
+  }
+
+  /** Keep the virtual route selected: it is the loop's badge and the adapter's entry. */
+  private ensureVirtual(agent: Agent): void {
+    if (agent.model.current()?.provider !== ROUTE) agent.model.select(VIRTUAL)
   }
 
   protected async [Service.init](): Promise<void> {
@@ -229,11 +288,11 @@ export default class Orchestrator extends Service {
         // A steer already queued by an earlier listener belongs to the executor.
         if (agent.inbox.nextStep.length > 0) return
         // The user switched models by hand: let the pre-step's model-changed rule close the loop.
-        if (state.selection !== null && !sameSelection(agent.model.current(), state.selection)) return
+        if (agent.model.current()?.provider !== ROUTE) return
         const planner = routeOf(this.config.planner)
         if (planner === undefined) return
         this.transition(session, 'planner', 'review', { selection: planner })
-        agent.model.select(planner)
+        this.adapter.setRole(session, 'planner')
         agent.steer(notice(NOTICES.review))
       } catch (error: unknown) {
         ctx.logger.warn('dsh-orchestrator: review hand-back failed: %o', error)
@@ -275,8 +334,8 @@ export default class Orchestrator extends Service {
         render: (_args, { reviewRound, truncated }) => [{
           type: 'text',
           text: (reviewRound === 0
-            ? 'Handoff accepted — the executor takes over from the next step.'
-            : `Sent back to the executor (review round ${reviewRound}) — it resumes from the next step.`)
+            ? 'Handoff accepted — the next step runs as the executor and carries out the plan.'
+            : `Sent back to the executor (review round ${reviewRound}) — the next step resumes the plan.`)
             + (truncated ? ' The plan was truncated to the length limit.' : ''),
         }],
       },
@@ -307,7 +366,7 @@ export default class Orchestrator extends Service {
           notes,
           selection: executor,
         })
-        agent.model.select(executor)
+        this.adapter.setRole(agent.session, 'executor')
         return { reviewRound: event.reviewRound, truncated }
       },
     }), {
@@ -318,7 +377,7 @@ export default class Orchestrator extends Service {
       ),
     })
 
-    ctx.llm.registerAdapter([ROUTE], new OrchestratorAdapter(ctx, this.config))
+    ctx.llm.registerAdapter([ROUTE], this.adapter)
 
     ctx.inject(['commands'], (commandCtx) => {
       commandCtx.commands.register({
@@ -421,13 +480,13 @@ export default class Orchestrator extends Service {
     const session = agent.session
     const state = this.state(session)
     const current = agent.model.current()
-    // The step runs with the model and prompt captured before this hook: record
-    // that role for the in-step policy checks.
+    // The step runs with the prompt assembled before this hook: record the role
+    // it runs as for the in-step policy checks.
     this.stepRole.set(session, state.role)
 
     if (this.pendingOff.has(session)) {
       this.pendingOff.delete(session)
-      if (state.role !== null) this.transition(session, null, 'off', { plan: null, selection: null })
+      if (state.role !== null) this.off(session)
       return decision
     }
     if (state.role === null) {
@@ -437,41 +496,46 @@ export default class Orchestrator extends Service {
     // `/on` while already active: nothing to activate, drop the flag so it
     // cannot resurrect the loop later (agy review #4.1).
     if (this.pendingActivate.has(session)) this.pendingActivate.delete(session)
-    // Active: a selection the plugin did not make is the user switching models.
-    if (state.selection !== null && !sameSelection(current, state.selection)) {
-      if (current?.provider === ROUTE || this.pendingActivate.has(session)) return this.activate(agent, decision)
-      this.transition(session, null, 'model-changed', { plan: null, selection: null })
-      return withNotice(decision, NOTICES.modelChanged)
+    // The loop keeps the virtual route selected, so any other selection is the
+    // user picking a model by hand — except the real route an older release
+    // wrote into the selection, which is re-anchored instead of ending the loop.
+    if (current?.provider !== ROUTE) {
+      if (state.selection !== null && sameSelection(current, state.selection)) {
+        this.ensureVirtual(agent)
+      } else {
+        this.off(session)
+        return withNotice(decision, NOTICES.modelChanged)
+      }
     }
     if (messages.some(message => message.source.kind === 'user')) {
       const planner = routeOf(this.config.planner)
       // Without a planner route the loop cannot continue: leave it inactive
       // rather than parking the session in a read-only role forever.
       if (planner === undefined) {
-        this.transition(session, null, 'off', { plan: null, notes: null, selection: null })
+        this.off(session)
         return decision
       }
       this.transition(session, 'planner', 'user', { plan: null, notes: null, selection: planner })
-      agent.model.select(planner)
+      this.adapter.setRole(session, 'planner')
+      this.ensureVirtual(agent)
       return decision
     }
     if (state.role === 'executor') {
       const planner = routeOf(this.config.planner)
       if (planner === undefined) return decision
-      // The current step still runs on the executor (its model and prompt were
-      // captured before this hook); `steer` puts the review request into the
-      // step that actually runs on the planner.
+      // The next step's request reads the role in the adapter, so a hand back
+      // needs no model change — only the role and the review message.
       const failures = limit(this.config.toolFailThreshold.get(), 1, 20)
       if (state.consecutiveFailures >= failures) {
         this.transition(session, 'planner', 'tool-failures', { selection: planner })
-        agent.model.select(planner)
+        this.adapter.setRole(session, 'planner')
         agent.steer(notice(NOTICES.failures(state.consecutiveFailures)))
         return decision
       }
       const cap = limit(this.config.executorStepCap.get(), 1, 500)
       if (state.executorSteps >= cap) {
         this.transition(session, 'planner', 'progress', { selection: planner })
-        agent.model.select(planner)
+        this.adapter.setRole(session, 'planner')
         agent.steer(notice(NOTICES.progress(state.executorSteps)))
         return decision
       }
@@ -485,16 +549,21 @@ export default class Orchestrator extends Service {
     this.pendingActivate.delete(session)
     const planner = routeOf(this.config.planner)
     const executor = routeOf(this.config.executor)
-    const current = agent.model.current()
-    // Shim: never let a request run on the virtual route.
-    if (current?.provider === ROUTE && planner !== undefined && planner.provider !== ROUTE) agent.model.select(planner)
     if (!this.config.enabled.get()) return decision
     if (planner === undefined || planner.provider === ROUTE) return decision
     if (executor === undefined) return withNotice(decision, NOTICES.notConfigured)
     if (sameSelection(planner, executor)) return withNotice(decision, NOTICES.sameModel)
     this.transition(session, 'planner', 'activate', { plan: null, notes: null, selection: planner })
-    agent.model.select(planner)
+    this.adapter.setRole(session, 'planner')
+    // The loop runs on the virtual route; the adapter picks the role's model.
+    this.ensureVirtual(agent)
     return decision
+  }
+
+  /** Leave the loop; the virtual route stays selected and the adapter keeps serving it. */
+  private off(session: Session): void {
+    this.transition(session, null, 'off', { plan: null, selection: null })
+    this.adapter.setRole(session, null)
   }
 
   /** `/orchestrator on|off|status|config`; `config` opens the ticket-010 wizard. */
@@ -523,7 +592,8 @@ export default class Orchestrator extends Service {
         return { kind: 'success', text: 'Activating the orchestrator from the next step.' }
       }
       this.transition(session, 'planner', 'activate', { plan: null, notes: null, selection: planner })
-      agent.model.select(planner)
+      this.adapter.setRole(session, 'planner')
+      this.ensureVirtual(agent)
       return { kind: 'success', text: 'Orchestrator on — you are the planner. Use /orchestrator off to leave.' }
     }
     if (verb === 'off') {
@@ -532,7 +602,7 @@ export default class Orchestrator extends Service {
         this.pendingOff.add(session)
         return { kind: 'success', text: 'Deactivating the orchestrator from the next step.' }
       }
-      if (this.state(session).role !== null) this.transition(session, null, 'off', { plan: null, selection: null })
+      if (this.state(session).role !== null) this.off(session)
       return { kind: 'success', text: 'Orchestrator is off.' }
     }
     return { kind: 'error', text: 'Usage: /orchestrator on|off|status|config' }
