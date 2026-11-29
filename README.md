@@ -1,70 +1,73 @@
 # @aiwayds/dsh-orchestrator
 
-Scaffold for a DSH **virtual orchestrator LLM provider**: a Host plugin that
-registers the route `dsh-orchestrator` and exposes one selectable model
-`orchestrator / Orchestrator`. At this stage `stream()` is a **passthrough** to
-the configured planner route; the planner → executor → review loop is not
-implemented yet.
+An agy-style **planner → executor → review** loop for DeepSeek Harness, implemented as **role switching at the agent-loop layer** (not a forwarding provider).
 
-## Layout
+- **planner** — read-only (every tool outside a small allowlist is denied at `tools/pre-execute`): explores, writes a plan, reviews the executor's report, then answers the user or sends the work back with notes.
+- **executor** — a second model that carries the plan out, verifies it, and stops with a no-tool-call message; that hands control back to the planner for review.
 
-- `cordis.patch.yml` — bundle patch; inserts the Host row with `inject: [llm]`.
-- `src/config.ts` — static `.volatile()` config schema (planner/executor route +
-  effort, step caps, fail threshold, review rounds, interjection toggle).
-- `src/index.ts` — `LlmAdapter` registration, catalog, model resolution and
-  guarded passthrough stream.
-- `docs/research/` — copied research reports: `agy-orchestrator.md`,
-  `dsh-virtual-provider.md`.
+Activation is always explicit: pick **Orchestrator** in the model picker, or run `/orchestrator on`.
 
-## Build and typecheck
+## Install
 
-```sh
-pnpm install          # .npmrc disables auto-install-peers: only typescript is installed
-pnpm build            # tsc -p tsconfig.json -> lib/
-pnpm typecheck        # tsc --noEmit -p tsconfig.json
+```bash
+dsh plugin --profile <web|desktop> add ~/github/dsh-orchestrator   # link, not a registry install
 ```
 
-`.npmrc` is required because pnpm otherwise auto-installs the optional
-`@deepseek-ai` peers as physical copies, which the link-closure redline forbids.
-After any fresh install, re-create the symlink described below.
+The bundle patch (`cordis.patch.yml`) mounts the Host plugin as `dsh-orchestrator`. Restart the app after a rebuild (`pnpm build`), because Host plugins are not hot-reloaded.
 
-## Host type closure (do not vendor)
+## Configure
 
-`@deepseek-ai/*` are **peer** packages supplied by the running DSH. A physical
-`node_modules/@deepseek-ai` copy would create a second cordis instance and break
-the host's `declare module` augmentations. For local typechecking, symlink the
-scope to the global host closure resolved from the `dsh` bin (as the
-`link-dsh-closure` pattern in sibling plugins does):
-
-```sh
-mkdir -p node_modules
-ln -s "$(dirname "$(dirname "$(realpath "$(which dsh)")")")/node_modules/@deepseek-ai" \
-  node_modules/@deepseek-ai
+```
+/orchestrator config
 ```
 
-On this machine that target is
-`/opt/homebrew/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai`
-(DSH 0.2.2-rc.5). The symlink is untracked (`.gitignore`), and no files were
-installed into or changed under `~/.dsh`.
+Two `ask_user_question` panels — provider per role (live `ctx.llm.listProviders()`), then model + reasoning effort per role (from the chosen provider's catalog and the model's `reasoning.efforts`), plus three thresholds — and one `settings.mutate` into this entry's `config:` section. An empty answer keeps the current value; skipping everything writes nothing. `/orchestrator status` prints the role, the reason and the counters.
 
-## Link-deploy (documented, NOT executed for this ticket)
+Equivalent YAML (profile `cordis.patch.yml`):
 
-The DSH guide `docs/user/develop/basic/publish.md` ("Install into a profile")
-prescribes a pnpm link of the local checkout into a profile:
-
-```sh
-dsh plugin --profile desktop add ~/github/dsh-orchestrator
+```yaml
+- id: dsh-orchestrator
+  name: '@aiwayds/dsh-orchestrator'
+  config:
+    enabled: true                 # master switch; false hides the route + commands' effect
+    planner:  { provider: opencode-go, model: hy4-flash-free, effort: high }
+    executor: { provider: zai-coding-cn, model: glm-5.3-flash, effort: high }
+    executorStepCap: 30           # every N executor steps → progress review
+    toolFailThreshold: 2          # N consecutive executor tool failures → back to the planner
+    maxReviewRounds: 2            # send-backs per plan, then the planner must report
 ```
 
-(From `~/github` the equivalent spelling is
-`dsh plugin --profile desktop add ./dsh-orchestrator`.) This would modify the
-desktop profile and was deliberately not run.
+Planner and executor on the same provider+model+effort means *nothing to orchestrate*: the picker route is rewritten to that model without activating and a notice says so.
 
-## Known limitations
+## Commands
 
-- No orchestration loop, config page, locale/icon assets, or tests yet.
-- Planner/executor provider + model default to `''` and must be configured
-  before the passthrough route is usable; `effort` and the numeric limits are
-  declared for the future loop.
-- Runtime behavior (picker entry, streaming, recursion guard) has not been
-  exercised in a live profile.
+| Command | Effect |
+|---|---|
+| `/orchestrator on` | activate at the next accepted pre-step (queued when a turn is open) |
+| `/orchestrator off` | deactivate; the model is left alone |
+| `/orchestrator status` | role, reason, executor steps, consecutive failures |
+| `/orchestrator config` | the wizard above |
+
+## How it works
+
+- **State**: one `orchestrator/role`-style record per transition — `{ role, reason, plan, notes, reviewRound, prev, selection }`. It is written as a **plugin record** (`plugin:dsh-orchestrator/role`, `ignorable: true`, `appendPluginRecord`). This matters: the harness validates session logs against its own generated event catalog, so an out-of-repo `SessionEventMap` member makes every session that used the loop unreadable ("unknown event type … refusing to interpret the log"); a plugin record is retained, skippable and reloadable.
+- **Projection**: `dsh-session-projection` folds the record plus `step/start` / `tool/call` / `tool/result` into role, plan, review round, executor step count and consecutive failures — compaction-safe, reload-safe, fork-safe (forked sub-agents copy the parent log, so every hook guards `delegationDepth === 0`).
+- **Step boundary** (`agent/pre-step`): picks the role for the step, switches the model with `agent.model.select()` (effective from the next step), and emits the notices — a real user message resets to the planner from any role; tool failures and the step cap return control to the planner.
+- **Review** (`agent/turn-stopping`): when the executor ends its turn, the role flips back to the planner, the planner model is selected and a review notice is steered in.
+- **Picker shim**: the route `dsh-orchestrator/orchestrator` is only a trigger. The loop captures a step's selection *before* `agent/pre-step`, so the first step of the turn that carries the virtual route runs through a passthrough adapter — it forwards to the planner route including its effort — and from the next step on the real route is selected.
+- **Prompts**: one state-aware planner section (first pass / review round `n/max` / interrupted / truncated) and one executor section, rendered as the `orchestrator:role` system-prompt section. The planner's allowlist sentence is generated from the enforced set, so prompt and code cannot drift.
+
+## Limits
+
+- Two roles only; the planner doubles as the reviewer. No parallel executors.
+- MCP tools stay denied in the planner role: dsh does not expose `readOnlyHint` at `tools/pre-execute`, so read-only MCP cannot be distinguished from a side-effecting one.
+- Web settings page: not implemented (`/orchestrator config` is the surface).
+- Desktop/TUI: the plugin works anywhere the Host plugin loads, but each profile needs its own `dsh plugin add` + config entry.
+
+## Tests
+
+```bash
+pnpm test        # build + node --test lib/test/
+```
+
+Covers the projection fold (step counting, failure classification, the review-round bound, same-selection comparison), the config schema contract, the wizard's answers→settings-ops fold, and the prompt shapes.
