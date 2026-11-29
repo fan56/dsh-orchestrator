@@ -36,9 +36,10 @@ export interface RoleEvent {
   /** Review notes the planner attached to the last handoff; `null` when none. */
   notes: string | null
   /**
-   * Handoffs after the first one for the current plan. Reset only by
-   * `user` / `activate` / `off`; progress and tool-failure returns keep it,
-   * which bounds the planner ⇄ executor loop by `maxReviewRounds`.
+   * Handoffs after the first one for the current plan. Reset by every
+   * event that drops the plan (`user` / `activate` / `off` /
+   * `model-changed`); progress and tool-failure returns keep it, which
+   * bounds the planner ⇄ executor loop by `maxReviewRounds`.
    */
   reviewRound: number
   /** Role before this event. */
@@ -68,11 +69,16 @@ declare module '@deepseek-ai/dsh-session/types' {
 /** Plan text longer than this is cut (the executor gets the head). */
 export const PLAN_MAX_CHARS = 8000
 
-/** Names the planner may call while active; every other tool is denied. */
+/**
+ * Names the planner may call while active; every other tool is denied.
+ * Read-only MCP tools cannot join: dsh does not carry `readOnlyHint` on the
+ * tool definition at `tools/pre-execute`, so MCP stays denied as a whole.
+ */
 export const PLANNER_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
   'read',
   'grep',
   'glob',
+  'read_image',
   'web_search',
   'web_fetch',
   'ask_user_question',

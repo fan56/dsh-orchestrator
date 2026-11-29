@@ -33,6 +33,9 @@ import { nextReviewRound, roleEvent, roleProjectionDefinition, sameSelection } f
 import { PLAN_MAX_CHARS, PLANNER_ALLOWED_TOOLS } from './types.js'
 import type { Role, RoleEvent, RoleSelection, RoleUnitState } from './types.js'
 import { NOTICES, executorSection, plannerSection } from './prompts.js'
+import type { AskUserQuestionAnswerItem, AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
+import type { LlmCatalog, WizardValues } from './wizard.js'
+import { modelQuestions, opsFromAnswers, parseRoutePick, pick, routeQuestions } from './wizard.js'
 
 export { Config } from './config.js'
 export type { Config as OrchestratorConfig } from './config.js'
@@ -118,6 +121,14 @@ class OrchestratorAdapter extends LlmAdapter {
  */
 export default class Orchestrator extends Service {
   static inject = ['llm', 'tools', 'systemPrompt', 'sessionProjections', 'agents']
+  /**
+   * cordis reads the schema off the default export (`unwrapExports` prefers
+   * `module.default`), so a module-level `Config` export is never consulted.
+   * Without this the YAML config arrives as a plain object and every
+   * `Volatile.get()` call throws. Keep both: the class static is the one that
+   * counts, the module export stays for direct `Config({})` callers.
+   */
+  static Config = Config
 
   private readonly config: OrchestratorConfig
   private handle: ProjectionHandle<RoleUnitState> | undefined
@@ -141,10 +152,17 @@ export default class Orchestrator extends Service {
       text: (context) => {
         if (context.agent === undefined) return ''
         const state = this.state(context.agent.session)
-        if (state.role === 'planner') return plannerSection(state.plan, this.config.maxReviewRounds.get())
+        if (state.role === 'planner') {
+          return plannerSection({
+            plan: state.plan,
+            reviewRound: state.reviewRound,
+            maxReviewRounds: this.config.maxReviewRounds.get(),
+            interrupted: state.reason === 'user' && state.prev === 'executor',
+            planTruncated: state.planTruncated === true,
+          })
+        }
         if (state.role === 'executor' && state.plan !== null) {
-          const notes = state.notes === null ? '' : `\n\n## Review notes from the planner\n${state.notes}`
-          return executorSection(state.plan + notes)
+          return executorSection(state.plan, state.notes, state.planTruncated === true)
         }
         return ''
       },
@@ -189,7 +207,7 @@ export default class Orchestrator extends Service {
       if (this.state(agent.session).role !== 'planner' || PLANNER_ALLOWED_TOOLS.has(exec.name)) return next()
       return {
         kind: 'deny',
-        reason: `The planner role is read-only: "${exec.name}" is denied. Explore with read/grep/glob, then call ${HANDOFF}(plan) to hand the work to the executor, or answer the user.`,
+        reason: `The planner role is read-only: "${exec.name}" is denied. Allowed: ${[...PLANNER_ALLOWED_TOOLS].join(', ')}. Explore, then call ${HANDOFF}(plan) to hand the work to the executor, or answer the user.`,
       }
     })
 
@@ -261,11 +279,69 @@ export default class Orchestrator extends Service {
       commandCtx.commands.register({
         definitionId: '@aiwayds/dsh-orchestrator' as CommandDefinitionId,
         name: 'orchestrator',
-        description: 'Planner → executor loop: on | off | status',
-        input: { hint: '[on|off|status]' },
-        handler: ({ agent, rawInput }) => this.command(agent, rawInput.trim()),
+        description: 'Planner → executor loop: on | off | status | config',
+        input: { hint: '[on|off|status|config]' },
+        handler: (invocation) => this.command(invocation.agent, invocation.rawInput.trim(), invocation.signal),
       })
     })
+  }
+
+  /**
+   * `/orchestrator config` (ticket 010): two ask_user_question panels, then
+   * one `settings.mutate` into this entry's config section. Without a UI
+   * that provides `userQuestions` the wizard explains and changes nothing.
+   */
+  private async wizard(agent: Agent, signal: AbortSignal | undefined): Promise<CommandResult> {
+    const ask = this.ctx.get('userQuestions')
+    const llm = this.ctx.llm
+    if (ask === undefined) {
+      return { kind: 'error', text: 'This UI has no question panel; set planner / executor in Settings → Plugins → dsh-orchestrator instead.' }
+    }
+    const current: WizardValues = {
+      planner: { provider: this.config.planner.provider.get(), model: this.config.planner.model.get(), effort: this.config.planner.effort.get() },
+      executor: { provider: this.config.executor.provider.get(), model: this.config.executor.model.get(), effort: this.config.executor.effort.get() },
+      executorStepCap: this.config.executorStepCap.get(),
+      toolFailThreshold: this.config.toolFailThreshold.get(),
+      maxReviewRounds: this.config.maxReviewRounds.get(),
+    }
+    const catalog: LlmCatalog = {
+      providers: () => llm.listProviders().map(p => p.id),
+      models: async (provider) => {
+        const models = await Promise.all((await llm.listModels(provider)).map(async (m) => {
+          const info = await llm.resolveModelInfo(provider, m.id).catch(() => undefined)
+          return { id: m.id, name: m.name, efforts: (info?.reasoning?.efforts ?? []).map(e => e.id), defaultEffort: info?.reasoning?.defaultEffort ?? '' }
+        }))
+        return models
+      },
+    }
+    const panel = async (questions: AskUserQuestionItem[]): Promise<AskUserQuestionAnswerItem[]> => {
+      const answer = await ask.ask({ questions, agent, ...(signal === undefined ? {} : { signal }) })
+      return (answer.answers ?? []).map(a => ({ ...a, selected: a.selected ?? [] }))
+    }
+    const askPanel = async (questions: AskUserQuestionItem[]): Promise<AskUserQuestionAnswerItem[] | CommandResult> => {
+      try {
+        const answers = await panel(questions)
+        return answers.every(a => pick(a) === '') ? { kind: 'success', text: 'Orchestrator config unchanged (everything skipped).' } : answers
+      } catch (error: unknown) {
+        if (isAbort(error) || signal?.aborted) return { kind: 'success', text: 'Orchestrator config cancelled; nothing was written.' }
+        throw error
+      }
+    }
+    const first = await askPanel(routeQuestions(catalog, current, 'Orchestrator config (1/2)'))
+    if (!Array.isArray(first)) return first
+    const routes = {
+      planner: parseRoutePick(pick(first.find(a => a.id === 'planner-route')) || `${current.planner.provider}/${current.planner.model}`),
+      executor: parseRoutePick(pick(first.find(a => a.id === 'executor-route')) || `${current.executor.provider}/${current.executor.model}`),
+    }
+    const { questions } = await modelQuestions(catalog, current, routes, 'Orchestrator config (2/2)')
+    const second = await askPanel(questions)
+    if (!Array.isArray(second)) return second
+    const result = opsFromAnswers(current, first, second)
+    if ('error' in result) return { kind: 'error', text: `Orchestrator config not written: ${result.error}` }
+    const settings = this.ctx.get('settings')
+    if (settings === undefined) return { kind: 'error', text: 'Settings service unavailable; config not written.' }
+    await settings.mutate(name, result.ops)
+    return { kind: 'success', text: `Orchestrator config saved (effective from the next step):\n${result.summary.map(l => `  ${l}`).join('\n')}\nNext: /orchestrator on, or pick "Orchestrator" in the model picker.` }
   }
 
   /** Current role state of a session (projection fold). */
@@ -349,9 +425,11 @@ export default class Orchestrator extends Service {
     return decision
   }
 
-  private command(agent: Agent, input: string): { kind: 'success' | 'error', text: string } {
+  /** `/orchestrator on|off|status|config`; `config` opens the ticket-010 wizard. */
+  private async command(agent: Agent, input: string, signal: AbortSignal | undefined): Promise<CommandResult> {
     const session = agent.session
     const [verb] = input.split(/\s+/)
+    if (verb === 'config') return this.wizard(agent, signal)
     if (verb === 'status' || verb === undefined) {
       const state = this.state(session)
       if (state.role === null) return { kind: 'success', text: 'Orchestrator is off.' }
@@ -383,6 +461,12 @@ export default class Orchestrator extends Service {
       if (this.state(session).role !== null) this.transition(session, null, 'off', { plan: null, selection: null })
       return { kind: 'success', text: 'Orchestrator is off.' }
     }
-    return { kind: 'error', text: 'Usage: /orchestrator on|off|status' }
+    return { kind: 'error', text: 'Usage: /orchestrator on|off|status|config' }
   }
+}
+
+type CommandResult = { kind: 'success' | 'error', text: string }
+
+function isAbort(error: unknown): boolean {
+  return error instanceof Error && (error.name === 'AbortError' || error.name === 'CancellationError')
 }
