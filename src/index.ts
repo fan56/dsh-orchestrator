@@ -81,7 +81,14 @@ function depthOf(session: Session): number {
   return session.header.delegationDepth ?? 0
 }
 
-/** Passthrough safety fallback; the shim normally rewrites the route before a request reaches it. */
+/**
+ * Passthrough for the one step the shim cannot reach: the loop captures the
+ * step's selection before `agent/pre-step` runs (`agent-loop agent.ts:294`),
+ * so a route picked in the picker serves its first step here. The request is
+ * forwarded to the planner route with the planner's effort; later steps run
+ * on the real route directly. The session title request follows the same
+ * path.
+ */
 class OrchestratorAdapter extends LlmAdapter {
   constructor(
     private readonly ctx: Context,
@@ -109,7 +116,7 @@ class OrchestratorAdapter extends LlmAdapter {
     if (planner === undefined || planner.provider === ROUTE) {
       throw new Error('dsh-orchestrator: planner route not configured (run /orchestrator config)')
     }
-    return this.ctx.llm.stream({ ...options, provider: planner.provider, model: planner.model })
+    return this.ctx.llm.stream({ ...options, provider: planner.provider, model: planner.model, reasoningEffort: planner.reasoningEffort })
   }
 }
 
