@@ -13,15 +13,24 @@ Activation is always explicit: pick **Orchestrator** in the model picker, or run
 dsh plugin --profile <web|desktop> add ~/github/dsh-orchestrator   # link, not a registry install
 ```
 
-The bundle patch (`cordis.patch.yml`) mounts the Host plugin as `dsh-orchestrator`. Restart the app after a rebuild (`pnpm build`), because Host plugins are not hot-reloaded.
+The bundle patch (`cordis.patch.yml`) mounts the Host plugin as `dsh-orchestrator`. Restart the app after a rebuild (`pnpm build`), because Host plugins are not hot-reloaded. The browser half is fetched on page load, so editing `client/index.js` needs only a page refresh; adding the `dsh.client` manifest itself (first install, or a new `exports` entry) is read at boot and needs the restart.
 
 ## Configure
+
+**Web / Desktop settings page** — **Plugins → Orchestrator → Configure** (the row's *Configure* control). It edits this entry's `config:` live:
+
+- **planner** / **executor**: provider, model (from the live model catalog) and reasoning effort
+- **enable** switch, progress-review interval, failure threshold and plan review rounds
+
+One **Save** sends only the changed leaves as a single revision-fenced mutation. The page validates before writing: both routes are required while enabled, a provider cannot be the plugin's own virtual route, planner and executor cannot be the same model + effort, and the numbers stay in their documented bounds. Every key is `.volatile()`, so an accepted write hot-reloads the plugin without a restart; the model catalog refreshes on `llm/adapters-updated`, `settings/document-updated` and reconnect. The page is a Client half (`exports["./client"]`, `dsh.client.platform: "web"`) registering `plugins.row.config`; it also supplies the row's one-line summary.
+
+**Command wizard** — the same writes from the conversation, for the TUI or when the page is unavailable:
 
 ```
 /orchestrator config
 ```
 
-Two `ask_user_question` panels — provider per role (live `ctx.llm.listProviders()`), then model + reasoning effort per role (from the chosen provider's catalog and the model's `reasoning.efforts`), plus three thresholds — and one `settings.mutate` into this entry's `config:` section. An empty answer keeps the current value; skipping everything writes nothing. `/orchestrator status` prints the role, the reason and the counters.
+Two `ask_user_question` panels — provider per role (live `ctx.llm.listProviders()`), then model + reasoning effort per role (from the chosen provider's catalog and the model's `reasoning.efforts`), plus three thresholds — and one `settings.mutate`. An empty answer keeps the current value; skipping everything writes nothing. `/orchestrator status` prints the role, the reason and the counters.
 
 Equivalent YAML (profile `cordis.patch.yml`):
 
@@ -63,7 +72,7 @@ Planner and executor on the same provider+model+effort means *nothing to orchest
 
 - Two roles only; the planner doubles as the reviewer. No parallel executors.
 - MCP tools stay denied in the planner role: dsh does not expose `readOnlyHint` at `tools/pre-execute`, so read-only MCP cannot be distinguished from a side-effecting one.
-- Web settings page: not implemented (`/orchestrator config` is the surface).
+- No TUI settings page ships with DSH; `/orchestrator config` is the surface there.
 - Desktop/TUI: the plugin works anywhere the Host plugin loads, but each profile needs its own `dsh plugin add` + config entry.
 
 ## Tests
@@ -72,4 +81,4 @@ Planner and executor on the same provider+model+effort means *nothing to orchest
 pnpm test        # build + node --test lib/test/
 ```
 
-Covers the projection fold (step counting, failure classification, the review-round bound, same-selection comparison), the config schema contract, the wizard's answers→settings-ops fold, and the prompt shapes.
+Covers the projection fold (step counting, failure classification, the review-round bound, same-selection comparison), the config schema contract, the wizard's answers→settings-ops fold, the prompt shapes, and the browser half's contract (slot key, locale dictionary parity, draft normalization, validation and diffed settings ops).

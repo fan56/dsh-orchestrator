@@ -1,0 +1,320 @@
+/**
+ * The browser half (client/index.js) is a plain module-loader artifact, not a
+ * TS module: this test evaluates it with a fake `window` and fake React, then pins the contract the Plugins page dispatches on (slot name and
+ * key), the dictionaries it registers, and the pure draft/validation/ops
+ * helpers. Rendering itself is verified on the live GUI.
+ */
+import { readFileSync } from 'node:fs'
+import { describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+
+interface Mod {
+  inject: string[]
+  apply: (ctx: unknown) => void
+  __test: {
+    NS: string
+    ROW_KEY: string
+    VIRTUAL: string
+    normalize: (value: unknown) => Draft
+    routeText: (route: Route, t: Translate) => string
+    sameRoute: (a: Route, b: Route) => boolean
+    routeReady: (route: Route) => boolean
+    validate: (draft: Draft, t: Translate) => string[]
+    diffOps: (accepted: Draft, next: Draft) => { op: string, path: string[], value: unknown }[]
+    effortIds: (model: unknown) => string[]
+    modelOf: (groups: unknown, provider: string, model: string) => unknown
+    dictionaries: Record<string, Record<string, string>>
+  }
+}
+
+interface Route { provider: string, model: string, effort: string }
+interface Draft {
+  enabled: boolean
+  planner: Route
+  executor: Route
+  executorStepCap: number
+  toolFailThreshold: number
+  maxReviewRounds: number
+}
+type Translate = (key: string, params?: Record<string, unknown>) => string
+
+const ROW_KEY = '@aiwayds/dsh-orchestrator#dsh-orchestrator'
+
+/** A fake `t` that returns the key so assertions never depend on copy. */
+const t: Translate = (key) => key
+
+/** Evaluate client/index.js and return its factory module. */
+function loadClient(): { mod: Mod, id: string } {
+  const source = readFileSync(new URL('../../client/index.js', import.meta.url), 'utf8')
+  let captured: { id: string, factory: (require: (id: string) => unknown) => Mod } | undefined
+  const react = {
+    createElement: () => ({}),
+    useEffect: () => {},
+    useState: (initial: unknown) => [typeof initial === 'function' ? (initial as () => unknown)() : initial, () => {}],
+  }
+  const fakeWindow = {
+    __ModuleLoader__: {
+      load: (entry: { id: string, factory: (require: (id: string) => unknown) => Mod }) => { captured = entry },
+    },
+  }
+  // Same realm on purpose: `node:vm` gives cross-realm arrays and objects,
+  // which `deepStrictEqual` refuses even when their contents match.
+  new Function('window', source)(fakeWindow)
+  assert.ok(captured, 'client module must register itself with the module loader')
+  const mod = captured.factory((id: string) => {
+    if (id === 'react') return react
+    throw new Error(`unexpected require(${id})`)
+  })
+  return { mod, id: captured.id }
+}
+
+/** A context whose every effect runs immediately and whose registrations are recorded. */
+function fakeContext() {
+  const registrations: { options: Record<string, unknown>, Component: unknown }[] = []
+  const locales: string[] = []
+  const events: string[] = []
+  const ctx = {
+    locale: {
+      bind: (ns: string) => {
+        assert.equal(ns, 'dshOrchestrator')
+        return t
+      },
+      register: (ns: string) => {
+        locales.push(ns)
+        return () => {}
+      },
+    },
+    remote: {
+      $on: (event: string) => {
+        events.push(event)
+        return () => {}
+      },
+      session: { modelCatalog: async () => ({ ok: true, value: { groups: [], failures: [] } }) },
+    },
+    on: (event: string) => {
+      events.push(event)
+      return () => {}
+    },
+    slots: {
+      inject: (name: string, callback: () => unknown) => {
+        assert.equal(name, 'plugins.row.config')
+        callback()
+        return () => {}
+      },
+      register: (options: Record<string, unknown>, Component: unknown) => {
+        registrations.push({ options, Component })
+        return () => {}
+      },
+    },
+    effect: (fn: () => unknown) => {
+      const disposer = fn()
+      return typeof disposer === 'function' ? disposer : () => {}
+    },
+  }
+  return { ctx, registrations, locales, events }
+}
+
+const route = (provider: string, model: string, effort = ''): Route => ({ provider, model, effort })
+const draft = (over: Partial<Draft> = {}): Draft => ({
+  enabled: true,
+  planner: route('p', 'strong'),
+  executor: route('p', 'cheap', 'low'),
+  executorStepCap: 30,
+  toolFailThreshold: 2,
+  maxReviewRounds: 2,
+  ...over,
+})
+
+const { mod, id } = loadClient()
+const { __test } = mod
+
+describe('client bundle contract', () => {
+  it('loads under the package name so the loader attaches it to the bundle row', () => {
+    assert.equal(id, '@aiwayds/dsh-orchestrator')
+    assert.deepEqual(mod.inject, ['slots', 'locale', 'remote', 'remote.session'])
+  })
+
+  it('registers the row configuration page under the key the Plugins page dispatches', () => {
+    const { ctx, registrations, locales } = fakeContext()
+    mod.apply(ctx)
+    assert.deepEqual(locales, ['dshOrchestrator'])
+    assert.equal(registrations.length, 1)
+    assert.equal(registrations[0]?.options.name, 'plugins.row.config')
+    assert.equal(registrations[0]?.options.key, ROW_KEY)
+    assert.equal(registrations[0]?.options.key, `${'@aiwayds/dsh-orchestrator'}#${'dsh-orchestrator'}`)
+    assert.equal(registrations[0]?.options.locale, 'dshOrchestrator')
+    assert.equal(typeof registrations[0]?.Component, 'function')
+  })
+
+  it('refreshes the model catalog on the Host events that can change routes', () => {
+    const { ctx, events } = fakeContext()
+    mod.apply(ctx)
+    assert.deepEqual(events.sort(), ['connection/reset', 'llm/adapters-updated', 'settings/document-updated'])
+  })
+
+  it('ships the same key set in every locale', () => {
+    const en = Object.keys(__test.dictionaries.en ?? {}).sort()
+    const zh = Object.keys(__test.dictionaries.zh ?? {}).sort()
+    assert.deepEqual(zh, en)
+    for (const key of ['intro', 'plannerTitle', 'executorTitle', 'provider', 'model', 'effort', 'save', 'saved', 'refused', 'errRoutes', 'errSelf', 'errSame', 'errRange', 'stepCapShort', 'failShort', 'roundsShort']) {
+      assert.ok(key in (__test.dictionaries.en ?? {}), `missing en key ${key}`)
+      assert.ok(key in (__test.dictionaries.zh ?? {}), `missing zh key ${key}`)
+    }
+  })
+
+  it('keeps the row key in sync with the bundle patch row id', () => {
+    const patch = readFileSync(new URL('../../cordis.patch.yml', import.meta.url), 'utf8')
+    assert.match(patch, /id: dsh-orchestrator/)
+    assert.equal(__test.ROW_KEY, `@aiwayds/dsh-orchestrator#dsh-orchestrator`)
+  })
+})
+
+describe('draft normalization', () => {
+  it('fills schema defaults for missing wire keys', () => {
+    assert.deepEqual(__test.normalize(undefined), {
+      enabled: false,
+      planner: route('', ''),
+      executor: route('', ''),
+      executorStepCap: 30,
+      toolFailThreshold: 2,
+      maxReviewRounds: 2,
+    })
+  })
+
+  it('reads a stored route and ignores wrong types', () => {
+    const value = __test.normalize({
+      enabled: true,
+      planner: { provider: 'a', model: 'b', effort: 'high' },
+      executor: { provider: 1, model: null },
+      executorStepCap: 42,
+    })
+    assert.equal(value.enabled, true)
+    assert.deepEqual(value.planner, route('a', 'b', 'high'))
+    assert.deepEqual(value.executor, route('', ''))
+    assert.equal(value.executorStepCap, 42)
+  })
+})
+
+describe('diffOps', () => {
+  it('sends nothing when the draft equals the accepted values', () => {
+    assert.deepEqual(__test.diffOps(draft(), draft()), [])
+  })
+
+  it('sends only the leaves that differ, with nested paths', () => {
+    const next = draft({ executor: route('p', 'cheap', 'high'), maxReviewRounds: 3 })
+    assert.deepEqual(__test.diffOps(draft(), next), [
+      { op: 'set', path: ['executor', 'effort'], value: 'high' },
+      { op: 'set', path: ['maxReviewRounds'], value: 3 },
+    ])
+  })
+
+  it('fences the whole route when the provider changes', () => {
+    const next = draft({ planner: route('q', 'strong') })
+    assert.deepEqual(__test.diffOps(draft(), next), [
+      { op: 'set', path: ['planner', 'provider'], value: 'q' },
+    ])
+  })
+})
+
+describe('validation', () => {
+  it('accepts a complete, distinct pair', () => {
+    assert.deepEqual(__test.validate(draft(), t), [])
+  })
+
+  it('allows saving thresholds while the plugin stays disabled and unconfigured', () => {
+    const value = draft({ enabled: false, planner: route('', ''), executor: route('', ''), executorStepCap: 50 })
+    assert.deepEqual(__test.validate(value, t), [])
+  })
+
+  it('requires both routes when enabled', () => {
+    const errors = __test.validate(draft({ executor: route('', '') }), t)
+    assert.equal(errors.length, 1)
+    assert.match(errors[0] ?? '', /errRoutes/)
+  })
+
+  it('requires both routes when a route was touched but the plugin is off', () => {
+    const errors = __test.validate(draft({ enabled: false, executor: route('p', '') }), t)
+    assert.match(errors[0] ?? '', /errRoutes/)
+  })
+
+  it('refuses the plugin own virtual route', () => {
+    const errors = __test.validate(draft({ planner: route('dsh-orchestrator', 'orchestrator') }), t)
+    assert.match(errors[0] ?? '', /errSelf/)
+  })
+
+  it('refuses a collapsed pair', () => {
+    const errors = __test.validate(draft({ executor: route('p', 'strong') }), t)
+    assert.match(errors[0] ?? '', /errSame/)
+  })
+
+  it('bounds every number to the loop clamps', () => {
+    assert.match(__test.validate(draft({ executorStepCap: 4 }), t)[0] ?? '', /errRange/)
+    assert.match(__test.validate(draft({ executorStepCap: 501 }), t)[0] ?? '', /errRange/)
+    assert.match(__test.validate(draft({ toolFailThreshold: 0 }), t)[0] ?? '', /errRange/)
+    assert.match(__test.validate(draft({ toolFailThreshold: 21 }), t)[0] ?? '', /errRange/)
+    assert.match(__test.validate(draft({ maxReviewRounds: 11 }), t)[0] ?? '', /errRange/)
+    assert.match(__test.validate(draft({ maxReviewRounds: '' as unknown as number }), t)[0] ?? '', /errRange/)
+  })
+})
+
+describe('catalog helpers', () => {
+  const groups = [{
+    id: 'p',
+    name: 'P',
+    models: [{ id: 'm', name: 'M', reasoning: { efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }] } }],
+  }]
+
+  it('renders a route or the placeholder', () => {
+    assert.equal(__test.routeText(route('a', 'b'), t), 'a/b')
+    assert.equal(__test.routeText(route('a', 'b', 'high'), t), 'a/b (high)')
+    assert.equal(__test.routeText(route('', 'b'), t), 'notConfigured')
+  })
+
+  it('extracts effort ids, tolerating adapters without metadata', () => {
+    assert.deepEqual(__test.effortIds({ reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] } }), ['low', 'high'])
+    assert.deepEqual(__test.effortIds({ reasoning: { efforts: ['low', ''] } }), ['low'])
+    assert.deepEqual(__test.effortIds({}), [])
+  })
+
+  it('finds the exact model in the catalog', () => {
+    assert.equal((__test.modelOf(groups, 'p', 'm') as { id: string }).id, 'm')
+    assert.equal(__test.modelOf(groups, 'p', 'missing'), undefined)
+    assert.equal(__test.modelOf(undefined, 'p', 'm'), undefined)
+  })
+
+  it('treats a route as ready only with provider, model and no self-reference', () => {
+    assert.equal(__test.routeReady(route('p', 'm')), true)
+    assert.equal(__test.routeReady(route('', 'm')), false)
+    assert.equal(__test.routeReady(route('p', '')), false)
+    assert.equal(__test.routeReady(route('dsh-orchestrator', 'orchestrator')), false)
+  })
+
+  it('collapses only on provider, model and effort together', () => {
+    assert.equal(__test.sameRoute(route('p', 'm'), route('p', 'm')), true)
+    assert.equal(__test.sameRoute(route('p', 'm'), route('p', 'm', 'low')), false)
+  })
+})
+
+describe('summary view', () => {
+  const page = (state: unknown): string => {
+    const { ctx, registrations } = fakeContext()
+    mod.apply(ctx)
+    const Component = registrations[0]?.Component as (props: unknown) => unknown
+    return Component({
+      t,
+      view: 'summary',
+      form: { state: { status: 'ready', value: state, revision: 1, writable: true } },
+    }) as string
+  }
+
+  it('shows the configured route pair', () => {
+    assert.equal(
+      page({ enabled: true, planner: route('p', 'strong'), executor: route('q', 'cheap', 'low') }),
+      'p/strong → q/cheap (low)',
+    )
+  })
+
+  it('says the plugin is unconfigured while it is disabled', () => {
+    assert.equal(page({ enabled: false }), 'summaryUnconfigured')
+  })
+})

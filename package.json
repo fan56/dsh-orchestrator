@@ -1,7 +1,7 @@
 {
   "name": "@aiwayds/dsh-orchestrator",
   "version": "0.1.0",
-  "description": "DSH plugin: agy-style planner → executor → review loop as loop-layer role switching, activated from the model picker or /orchestrator on.",
+  "description": "DSH plugin: agy-style planner \u2192 executor \u2192 review loop as loop-layer role switching, activated from the model picker or /orchestrator on.",
   "private": true,
   "type": "module",
   "main": "./lib/index.js",
@@ -10,11 +10,16 @@
     ".": {
       "types": "./lib/index.d.ts",
       "default": "./lib/index.js"
-    }
+    },
+    "./client": "./client/index.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
   },
   "files": [
     "lib",
     "src",
+    "client",
+    "locale/*.json",
     "cordis.patch.yml",
     "README.md"
   ],
@@ -82,6 +87,15 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-api-remotes"
+      ]
     }
   },
   "license": "Apache-2.0"
