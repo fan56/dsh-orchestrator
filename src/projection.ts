@@ -7,7 +7,7 @@ import type { ZodType } from 'zod'
 import type { SessionEvent, SessionHeader, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
 import { ROLE_RECORD } from './types.js'
-import type { Role, RoleEvent, RoleSelection, RoleUnitState } from './types.js'
+import type { Role, RoleEvent, RoleSelection, RoleTransition, RoleUnitState } from './types.js'
 
 const selectionSchema = z.object({
   provider: z.string(),
@@ -28,6 +28,12 @@ export const roleUnitStateSchema = z.object({
   consecutiveFailures: z.number().int().nonnegative(),
   executorSteps: z.number().int().nonnegative(),
   bashCallIds: z.array(z.string()),
+  switches: z.number().int().nonnegative(),
+  history: z.array(z.object({
+    role: z.enum(['planner', 'executor']).nullable(),
+    reason: z.enum(['activate', 'off', 'handoff', 'review', 'progress', 'tool-failures', 'user', 'model-changed']),
+    at: z.number(),
+  })),
 }) as unknown as ZodType<RoleUnitState>
 
 /** Errors that are the user's or the harness's decision, not an executor failure. */
@@ -95,7 +101,7 @@ export function nextReviewRound(state: RoleUnitState): number {
 
 export const roleProjectionDefinition = {
   key: 'orchestrator',
-  stateVersion: 1,
+  stateVersion: 2,
   stateSchema: roleUnitStateSchema,
   init: (_header: SessionHeader, _inheritedEventCount: SessionLogOffset): RoleUnitState => ({
     role: null,
@@ -108,6 +114,8 @@ export const roleProjectionDefinition = {
     consecutiveFailures: 0,
     executorSteps: 0,
     bashCallIds: [],
+    switches: 0,
+    history: [],
   }),
   apply: (state: RoleUnitState, event: SessionEvent): RoleUnitState => {
     // Plugin records are not `SessionEventMap` members, so the type below is
@@ -118,6 +126,8 @@ export const roleProjectionDefinition = {
       // Whole-value replace: build the state from the record alone, so an
       // absent optional field (`planTruncated`) is cleared instead of leaking
       // from the previous plan, and the log counters restart at zero.
+      const switches = state.switches + (record.prev !== null && record.prev !== record.role ? 1 : 0)
+      const history = [...state.history, { role: record.role, reason: record.reason, at: event.time }].slice(-20)
       return {
         role: record.role,
         reason: record.reason,
@@ -130,6 +140,8 @@ export const roleProjectionDefinition = {
         consecutiveFailures: 0,
         executorSteps: 0,
         bashCallIds: [],
+        switches,
+        history,
       }
     }
     switch (event.type) {

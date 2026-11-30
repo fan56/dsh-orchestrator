@@ -1,0 +1,655 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Orchestrator 状态 Widget · 4 个方案</title>
+<style>
+  :root{
+    --bg:#eef0f4; --stage:#fff; --fx:#1b1c1f; --fx-2:#555b66; --muted:#7c8290; --faint:#a3a8b3;
+    --border:rgba(20,22,26,.10); --border-2:rgba(20,22,26,.16);
+    --panel:#fff; --panel-2:#f6f7f9; --hover:rgba(20,22,26,.05);
+    --accent:#3d63e0; --accent-soft:rgba(61,99,224,.10); --accent-line:rgba(61,99,224,.28);
+    --ok:#1a8f5b; --ok-soft:rgba(26,143,91,.12);
+    --warn:#a86400; --warn-soft:rgba(168,100,0,.12);
+    --err:#c0392b;
+    --chip:#eef1f7; --code:#f2f4f8;
+    --shadow-panel:0 1px 2px rgba(16,20,30,.05),0 6px 20px rgba(16,20,30,.06);
+    --radius:12px;
+  }
+  [data-theme="dark"]{
+    --bg:#0c0e12; --stage:#14161b; --fx:#e9ecf2; --fx-2:#b6bcc8; --muted:#8b92a1; --faint:#6b7280;
+    --border:rgba(255,255,255,.10); --border-2:rgba(255,255,255,.17);
+    --panel:#1a1d23; --panel-2:#20242b; --hover:rgba(255,255,255,.06);
+    --accent:#8aa2ff; --accent-soft:rgba(138,162,255,.12); --accent-line:rgba(138,162,255,.30);
+    --ok:#66d19e; --ok-soft:rgba(102,209,158,.12);
+    --warn:#e8b268; --warn-soft:rgba(232,178,104,.12);
+    --err:#ff8a80;
+    --chip:#232830; --code:#1d2128;
+    --shadow-panel:0 1px 2px rgba(0,0,0,.35),0 10px 30px rgba(0,0,0,.35);
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{
+    margin:0; background:var(--bg); color:var(--fx);
+    font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+    -webkit-font-smoothing:antialiased;
+  }
+  button{font:inherit;color:inherit}
+  .page{max-width:1180px;margin:0 auto;padding:26px 20px 60px}
+
+  /* ---------------- header ---------------- */
+  .head{display:flex;align-items:flex-end;gap:18px;flex-wrap:wrap;margin-bottom:18px}
+  .head h1{margin:0;font-size:19px;font-weight:650;letter-spacing:.2px}
+  .head p{margin:4px 0 0;color:var(--muted);font-size:12.5px}
+  .head .spacer{flex:1}
+  .seg{display:inline-flex;background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:3px;gap:2px;box-shadow:var(--shadow-panel)}
+  .seg button{border:0;background:transparent;padding:6px 12px;border-radius:8px;cursor:pointer;color:var(--fx-2);font-size:13px;white-space:nowrap}
+  .seg button[aria-selected="true"]{background:var(--accent-soft);color:var(--accent);font-weight:600}
+  .seg button:hover:not([aria-selected="true"]){background:var(--hover)}
+  .tools{display:flex;align-items:center;gap:14px;font-size:12.5px;color:var(--muted)}
+  .tools label{display:inline-flex;align-items:center;gap:6px;cursor:pointer;user-select:none}
+  .switch{position:relative;width:34px;height:20px;border-radius:99px;background:var(--border-2);border:0;cursor:pointer;transition:background .15s;flex:none}
+  .switch::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;transition:transform .15s;box-shadow:0 1px 2px rgba(0,0,0,.25)}
+  .switch[aria-checked="true"]{background:var(--accent)}
+  .switch[aria-checked="true"]::after{transform:translateX(14px)}
+  .ghost-btn{border:1px solid var(--border);background:var(--panel);border-radius:8px;padding:5px 10px;cursor:pointer;color:var(--fx-2);font-size:12.5px}
+  .ghost-btn:hover{background:var(--hover)}
+
+  /* ---------------- stage ---------------- */
+  .stage-wrap{display:grid;grid-template-columns:minmax(0,880px) 250px;gap:22px;align-items:start}
+  @media (max-width:1020px){.stage-wrap{grid-template-columns:1fr}}
+  .stage{
+    background:var(--stage);border:1px solid var(--border);border-radius:16px;overflow:hidden;
+    box-shadow:0 18px 50px rgba(12,16,24,.10);display:flex;flex-direction:column;min-height:720px;
+  }
+  .stage-bar{display:flex;align-items:center;gap:8px;padding:9px 14px;border-bottom:1px solid var(--border);color:var(--muted);font-size:12px;background:var(--panel-2)}
+  .stage-bar .dot{width:9px;height:9px;border-radius:50%;background:var(--border-2)}
+  .stage-bar .addr{margin-left:8px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;opacity:.8}
+  .stage-bar .spacer{flex:1}
+
+  .transcript{padding:22px 26px 6px;display:flex;flex-direction:column;gap:16px;flex:1;overflow:hidden}
+  .msg{max-width:80%;font-size:13.5px;line-height:1.65;color:var(--fx)}
+  .msg.user{align-self:flex-end;background:var(--accent-soft);border:1px solid var(--accent-line);border-radius:14px;border-bottom-right-radius:5px;padding:9px 14px;color:var(--fx)}
+  .msg.ai{color:var(--fx-2)}
+  .msg.ai p{margin:0 0 6px}
+  .msg.ai code{background:var(--code);border:1px solid var(--border);border-radius:5px;padding:1px 5px;font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+  .msg .meta{display:block;color:var(--faint);font-size:11px;margin-top:4px}
+  .msg .tool{display:inline-flex;align-items:center;gap:6px;background:var(--panel-2);border:1px solid var(--border);border-radius:7px;padding:4px 9px;font-size:12px;color:var(--fx-2);margin-bottom:6px}
+  .msg .tool b{font-weight:600;color:var(--fx)}
+  .caret{display:inline-block;width:7px;height:14px;background:var(--accent);vertical-align:-2px;animation:blink 1s steps(1) infinite;border-radius:1px}
+  @keyframes blink{50%{opacity:0}}
+
+  /* role-switch nodes (option 3) */
+  #timelineExtra{display:flex;flex-direction:column;gap:12px}
+  .switch-node{display:flex;align-items:flex-start;gap:10px;padding:2px 0 2px 2px;max-width:92%}
+  .switch-node .sn-icon{width:22px;height:22px;border-radius:7px;background:var(--panel-2);border:1px solid var(--border);display:grid;place-items:center;color:var(--accent);flex:none;margin-top:1px}
+  .switch-node .sn-body{min-width:0;flex:1}
+  .switch-node .sn-line{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+  .switch-node .sn-who{font-size:13px;font-weight:600}
+  .switch-node .sn-arrow{color:var(--faint)}
+  .switch-node .sn-kind{font-size:12px;color:var(--fx-2)}
+  .switch-node .sn-time{margin-left:auto;color:var(--faint);font-size:11px;font-variant-numeric:tabular-nums}
+  .switch-node .sn-detail{margin-top:2px;font-size:12px;color:var(--muted)}
+  .switch-node[data-kind="review"] .sn-icon{color:var(--warn)}
+  .switch-node[data-kind="progress"] .sn-icon{color:var(--ok)}
+  .sn-rule{width:1px;height:14px;background:var(--border);margin:0 0 0 13px}
+
+  /* ---------------- composer ---------------- */
+  .composer-area{margin-top:auto;padding:10px 18px 14px;background:linear-gradient(to bottom,transparent,var(--stage) 40%)}
+  .dock{display:flex;flex-direction:column;gap:7px;width:100%;max-width:700px;margin:0 auto 9px}
+  .dock.neighbors-off .neighbor{display:none}
+
+  .dock-card{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow-panel);overflow:hidden}
+  .row-btn{display:flex;align-items:center;gap:8px;width:100%;height:34px;border:0;background:transparent;text-align:left;padding:0 12px;cursor:pointer;color:var(--fx);line-height:20px}
+  .row-btn:hover{background:var(--hover)}
+  .row-btn .lead{display:grid;place-items:center;color:var(--muted);flex:none;width:16px;height:20px}
+  .row-btn .ttl{font-size:13px;font-weight:600;line-height:20px;white-space:nowrap;flex:none}
+  .row-btn .mid{min-width:0;flex:1;color:var(--muted);font-size:12.5px;line-height:20px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .row-btn .tail{width:16px;height:20px;color:var(--faint);display:grid;place-items:center;flex:none;transition:transform .15s}
+  .row-btn[aria-expanded="true"] .tail{transform:rotate(180deg)}
+  .orch-spacer{flex:1;min-width:10px}
+  .stats{display:inline-flex;align-items:center;gap:7px;font-size:12px;line-height:20px;color:var(--muted);white-space:nowrap;flex:none}
+  .stats b{font-weight:600;color:var(--fx-2);font-variant-numeric:tabular-nums}
+  .stats i{font-style:normal;color:var(--border-2)}
+
+  .role-chip{display:inline-flex;align-items:center;gap:5px;height:20px;padding:0 8px;font-size:11.5px;line-height:20px;font-weight:600;border-radius:99px;white-space:nowrap;flex:none}
+  .role-chip[data-role="planner"]{color:var(--accent);background:var(--accent-soft)}
+  .role-chip[data-role="executor"]{color:var(--ok);background:var(--ok-soft)}
+  .role-chip .pulse{display:block;width:5px;height:5px;flex:none;border-radius:50%;background:currentColor;animation:pulse 1.4s ease-in-out infinite}
+  @keyframes pulse{50%{opacity:.35;transform:scale(.8)}}
+
+  .model-tag{display:inline-flex;align-items:center;height:20px;padding:0 6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;line-height:20px;color:var(--fx-2);background:var(--chip);border:1px solid var(--border);border-radius:6px;white-space:nowrap;flex:none}
+  .switch-link{display:inline-flex;align-items:center;height:20px;padding:0 7px;border-radius:99px;border:1px solid var(--accent-line);background:var(--accent-soft);color:var(--accent);font-size:11px;font-weight:600;line-height:20px;cursor:pointer;white-space:nowrap;flex:none}
+  .switch-link:hover{filter:brightness(1.03)}
+  .flow-msg{margin:0 0 0 32px;max-width:86%;font-size:12.5px;line-height:1.6;color:var(--fx-2)}
+  .flow-msg code{font-size:11.5px}
+  .orch-line{user-select:none}
+
+  /* option 1 body */
+  .bar-body{display:none;padding:2px 12px 11px;border-top:1px solid var(--border);margin-top:2px}
+  .bar-body.open{display:block}
+  .blk{margin-top:9px}
+  .blk-label{display:flex;align-items:center;gap:7px;font-size:11.5px;font-weight:600;color:var(--muted);letter-spacing:.2px}
+  .tag{font-weight:500;font-size:10.5px;color:var(--fx-2);background:var(--chip);border:1px solid var(--border);border-radius:5px;padding:0 5px;letter-spacing:0}
+  ol.plan{margin:6px 0 0;padding:0;list-style:none;display:flex;flex-direction:column;gap:3px}
+  ol.plan li{display:flex;gap:9px;font-size:12.5px;color:var(--fx-2);line-height:1.55}
+  ol.plan .n{color:var(--faint);font-variant-numeric:tabular-nums;flex:none;width:14px;text-align:right}
+  ol.plan .state{flex:none;width:6px;height:6px;border-radius:50%;margin-top:7px;background:var(--border-2)}
+  ol.plan li[data-state="done"] .state{background:var(--ok)}
+  ol.plan li[data-state="live"] .state{background:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+  .note{font-size:12.5px;color:var(--fx-2);margin:6px 0 0;padding:7px 10px;background:var(--panel-2);border:1px solid var(--border);border-radius:8px}
+  .note .who{font-weight:600;color:var(--fx);margin-right:6px}
+  .routes{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:9px}
+  @media (max-width:640px){.routes{grid-template-columns:1fr}}
+  .route{border:1px solid var(--border);border-radius:8px;padding:6px 9px;background:var(--panel-2)}
+  .route .r-role{font-size:10.5px;font-weight:650;letter-spacing:.4px;text-transform:uppercase;color:var(--muted)}
+  .route .r-model{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;color:var(--fx);margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+  /* option 2 board */
+  .board-head{display:flex;align-items:center;gap:9px;padding:7px 12px;border-bottom:1px solid var(--border);background:var(--panel-2)}
+  .board-head .ttl{font-size:13px;font-weight:650}
+  .board-head .state{font-size:11.5px;color:var(--ok);display:inline-flex;align-items:center;gap:5px}
+  .board-head .state i{width:6px;height:6px;border-radius:50%;background:currentColor;display:inline-block}
+  .board-head .time{margin-left:auto;font-size:11px;color:var(--faint);font-variant-numeric:tabular-nums}
+  .role-row{display:flex;align-items:center;gap:10px;padding:8px 12px}
+  .role-row + .role-row{border-top:1px solid var(--border)}
+  .role-row .dot{width:8px;height:8px;border-radius:50%;flex:none;background:var(--border-2)}
+  .role-row[data-active="true"] .dot{background:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+  .role-row[data-role="executor"][data-active="true"] .dot{background:var(--ok);box-shadow:0 0 0 3px var(--ok-soft)}
+  .role-row .who{width:74px;flex:none;font-size:12.5px;font-weight:650}
+  .role-row .who span{display:block;font-weight:400;font-size:10.5px;color:var(--faint);letter-spacing:.3px}
+  .role-row .rte{min-width:0;flex:1;display:flex;flex-direction:column;gap:1px}
+  .role-row .rte .m{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;color:var(--fx-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .role-row .rte .s{font-size:11px;color:var(--muted)}
+  .role-row .nums{display:flex;gap:10px;color:var(--muted);font-size:11.5px;flex:none;font-variant-numeric:tabular-nums}
+  .role-row .nums b{color:var(--fx-2);font-weight:650}
+  .role-row .mini{border:1px solid var(--border);background:var(--panel);color:var(--fx-2);border-radius:6px;font-size:11px;padding:2px 7px;cursor:pointer;flex:none}
+  .role-row .mini:hover{background:var(--hover)}
+  .drawer{display:none;padding:0 12px 9px 96px}
+  .drawer.open{display:block}
+  .board-foot{display:flex;align-items:center;gap:6px;padding:5px 12px;border-top:1px solid var(--border);color:var(--faint);font-size:10.5px;background:var(--panel-2);flex-wrap:wrap}
+  .board-foot .fl{color:var(--accent);font-weight:600}
+  .board-foot .fs{color:var(--warn);font-weight:600}
+
+  /* option 3 badge */
+  .dock-mini{display:flex;justify-content:center}
+  .badge{display:inline-flex;align-items:center;gap:7px;border:1px solid var(--accent-line);background:var(--accent-soft);color:var(--accent);border-radius:99px;padding:2px 10px 2px 8px;font-size:11.5px;font-weight:650;cursor:pointer;box-shadow:var(--shadow-panel)}
+  .badge:hover{filter:brightness(1.04)}
+  .badge .pulse{width:5px;height:5px;border-radius:50%;background:currentColor;animation:pulse 1.4s ease-in-out infinite}
+  .badge .cnt{font-weight:500;color:var(--fx-2);background:var(--panel);border:1px solid var(--border);border-radius:99px;padding:0 6px;font-size:10.5px}
+
+  /* neighbors */
+  .neighbor{--nvc:1}
+  .goal-bar{display:flex;align-items:center;gap:9px;padding:6px 12px;background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow-panel);color:var(--fx)}
+  .goal-bar .g{color:var(--muted);display:grid;place-items:center;flex:none}
+  .goal-bar .lbl{font-size:12.5px;font-weight:600;white-space:nowrap}
+  .goal-bar .obj{min-width:0;flex:1;font-size:12.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .goal-bar .acts{display:flex;gap:4px;color:var(--faint)}
+  .goal-bar .acts span{width:22px;height:22px;border-radius:50%;display:grid;place-items:center}
+  .goal-bar .acts span:hover{background:var(--hover)}
+  .sub-card{padding:6px 12px}
+  .sub-card .top{display:flex;align-items:center;gap:8px}
+  .sub-card .top .ttl{font-size:12.5px;font-weight:600}
+  .sub-card .top .cnt{margin-left:auto;font-size:11px;color:var(--muted)}
+  .sub-row{display:flex;align-items:center;gap:8px;margin-top:4px;font-size:12px;color:var(--fx-2)}
+  .sub-row .sd{width:6px;height:6px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px var(--ok-soft);flex:none}
+  .sub-row .nm{font-weight:500;color:var(--fx)}
+  .sub-row .st{margin-left:auto;color:var(--muted);font-size:11px;display:inline-flex;gap:8px}
+
+  .composer{
+    max-width:700px;margin:0 auto;background:var(--panel);border:1px solid var(--border);
+    border-radius:16px;box-shadow:0 8px 26px rgba(12,16,24,.08);padding:10px 12px 8px;
+  }
+  .composer .in{min-height:46px;color:var(--faint);font-size:13.5px;padding:2px 4px}
+  .composer .in .caret{background:var(--faint);animation:none;opacity:.5}
+  .composer .bar-row{display:flex;align-items:center;gap:10px;padding-top:4px}
+  .composer .plus{width:26px;height:26px;border-radius:50%;background:var(--chip);display:grid;place-items:center;color:var(--fx-2);font-size:16px;flex:none}
+  .composer .pill{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--muted);padding:3px 7px;border-radius:6px}
+  .composer .pill:hover{background:var(--hover)}
+  .composer .send{margin-left:auto;width:30px;height:30px;border-radius:50%;background:var(--accent);color:#fff;display:grid;place-items:center;flex:none;font-size:14px}
+  .composer .hint{max-width:700px;margin:8px auto 0;text-align:center;font-size:11px;color:var(--faint)}
+
+  /* right rail notes */
+  .rail{position:sticky;top:20px;display:flex;flex-direction:column;gap:12px}
+  .rail .cardnote{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:12px 13px;box-shadow:var(--shadow-panel)}
+  .rail h3{margin:0 0 6px;font-size:12px;font-weight:650;letter-spacing:.3px;color:var(--muted);text-transform:uppercase}
+  .rail ul{margin:0;padding-left:16px;color:var(--fx-2);font-size:12px;line-height:1.7}
+  .rail li::marker{color:var(--border-2)}
+  .rail .kv{display:flex;justify-content:space-between;gap:10px;font-size:12px;color:var(--fx-2);padding:2px 0}
+  .rail .kv b{font-weight:600;color:var(--fx);font-variant-numeric:tabular-nums}
+  .pill-row{display:flex;flex-wrap:wrap;gap:5px;margin-top:8px}
+  .pill-row .p{font-size:10.5px;border:1px solid var(--border);background:var(--panel-2);border-radius:5px;padding:1px 6px;color:var(--fx-2);font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+  .cost{display:flex;align-items:center;gap:6px;margin-top:10px;font-size:11.5px;color:var(--muted)}
+  .cost b{color:var(--fx);font-weight:650}
+  .cost .bar{flex:1;height:5px;border-radius:99px;background:var(--chip);overflow:hidden}
+  .cost .bar i{display:block;height:100%;background:var(--accent);border-radius:99px}
+  .rec{display:inline-flex;align-items:center;gap:6px;font-size:11px;font-weight:650;color:var(--ok);background:var(--ok-soft);border-radius:99px;padding:2px 8px}
+
+  .view{display:none}
+  .view.active{display:block}
+  @media (max-width:1020px){.rail{position:static}}
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="head">
+    <div>
+      <h1>Orchestrator 状态 Widget · 4 个方案</h1>
+      <p>四个方案共用同一个仿真会话。按 <b>1 / 2 / 3 / 4</b> 切视图，<b>T</b> 切主题；方案 4 是 1 的一行状态 + 3 的时间线。</p>
+    </div>
+    <div class="spacer"></div>
+    <div class="tools">
+      <label title="模拟 composer 上方还叠着 todo / 子智能体时的拥挤程度">
+        <button class="switch" id="neighborsSwitch" role="switch" aria-checked="true" aria-label="显示相邻组件"></button>
+        相邻组件
+      </label>
+      <button class="ghost-btn" id="themeBtn">深色</button>
+    </div>
+  </header>
+
+  <div class="head" style="margin-bottom:14px">
+    <div class="seg" role="tablist" aria-label="方案">
+      <button role="tab" data-view="1" aria-selected="false">方案 1 · 单行状态条</button>
+      <button role="tab" data-view="2" aria-selected="false">方案 2 · 双角色看板</button>
+      <button role="tab" data-view="3" aria-selected="false">方案 3 · 时间线 + 徽章</button>
+      <button role="tab" data-view="4" aria-selected="true">方案 4 · 一行状态 + 时间线</button>
+    </div>
+  </div>
+
+  <div class="stage-wrap">
+    <div class="stage">
+      <div class="stage-bar">
+        <span class="dot"></span><span class="dot"></span><span class="dot"></span>
+        <span class="addr">127.0.0.1:62932 — dsh-orchestrator</span>
+        <span class="spacer"></span>
+        <span>~/github/dsh-orchestrator</span>
+      </div>
+
+      <!-- ============ transcript ============ -->
+      <div class="transcript" id="transcript">
+        <div class="msg user">给编排加一个状态 widget，类似 todo / 子智能体那种，能一眼看到当前是 planner 还是 executor。</div>
+        <div class="msg ai">
+          <span class="tool">⟳ <b>orchestrator</b> · 已激活</span>
+          <p>先确认数据面：<code>src/projection.ts</code> 里的 role 投影目前只有宿主状态，没有 <code>wire</code> 视图，浏览器读不到。补一个裁剪过的 wire 就能做常驻组件。</p>
+          <p>计划先按三步走：补 wire → 注册 dock → 补测试与文档。<span class="caret"></span></p>
+          <span class="meta">通过 orchestrator_handoff 交给 executor</span>
+        </div>
+        <div id="timelineExtra"><!-- option 3 nodes injected here --></div>
+      </div>
+
+      <!-- ============ composer area ============ -->
+      <div class="composer-area">
+        <div class="dock" id="dock">
+          <!-- neighbors: todo -->
+          <div class="dock-card neighbor">
+            <button class="row-btn" aria-expanded="false">
+              <span class="lead"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6h11M9 12h11M9 18h11"/><path d="M4 6l1.2 1.2L7.5 4.7"/><path d="M4 12l1.2 1.2 2.3-2.5"/><path d="M4 18l1.2 1.2 2.3-2.5"/></svg></span>
+              <span class="ttl">待办</span>
+              <span class="mid">1 已完成 · 1 进行中 · 2 待处理</span>
+              <span class="tail"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg></span>
+            </button>
+          </div>
+
+          <!-- ======== VIEW 1 ======== -->
+          <div class="view" data-body="1">
+            <section class="dock-card" id="orchBar">
+              <button class="row-btn" id="barToggle" aria-expanded="true">
+                <span class="lead"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></svg></span>
+                <span class="ttl">Orchestrator</span>
+                <span class="role-chip" data-role="planner"><span class="pulse"></span>Planner · 复核</span>
+                <span class="orch-spacer"></span>
+                <span class="stats">
+                  <span>复核 <b>1</b>/2</span><i>·</i>
+                  <span>执行 <b>7</b> 步</span><i>·</i>
+                  <span>失败 <b>0</b></span>
+                </span>
+                <span class="model-tag">glm-5.4 · xhigh</span>
+                <span class="tail" id="barChev"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></span>
+              </button>
+              <div class="bar-body open" id="barBody">
+                <div class="blk">
+                  <div class="blk-label">计划 · executor 收到的版本 <span class="tag">3 步</span><span class="tag">8000 字符上限</span></div>
+                  <ol class="plan">
+                    <li data-state="done"><span class="n">1</span><span class="state"></span><span>读取 <code>src/projection.ts</code>，确认 role 投影的字段与 stateVersion。</span></li>
+                    <li data-state="live"><span class="n">2</span><span class="state"></span><span>补 <code>wire</code> 视图：role / reason / plan / reviewRound / executorSteps / consecutiveFailures / selection。</span></li>
+                    <li data-state="pending"><span class="n">3</span><span class="state"></span><span>在 <code>conversation.input.dock</code> 注册 <code>orchestrator</code>，补测试与中英文文档。</span></li>
+                  </ol>
+                </div>
+                <div class="blk">
+                  <div class="blk-label">复核备注</div>
+                  <p class="note"><span class="who">planner</span>先补测试再动 projection，避免 stateVersion 回滚时丢 wire 兼容性；失败计数只在 append 结果上累加。</p>
+                </div>
+                <div class="routes">
+                  <div class="route"><div class="r-role">planner</div><div class="r-model">zai / glm-5.4 · xhigh</div></div>
+                  <div class="route"><div class="r-role">executor</div><div class="r-model">zai / glm-4.6 · high</div></div>
+                </div>
+              </div>
+            </section>
+          </div>
+
+          <!-- ======== VIEW 4 ======== -->
+          <div class="view active" data-body="4">
+            <section class="dock-card" id="orchBar4">
+              <div class="row-btn orch-line" id="bar4Toggle" role="button" tabindex="0" aria-expanded="false">
+                <span class="lead"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></svg></span>
+                <span class="ttl">Orchestrator</span>
+                <span class="role-chip" data-role="planner"><span class="pulse"></span>Planner · 复核</span>
+                <span class="orch-spacer"></span>
+                <span class="stats">
+                  <span>复核 <b>1</b>/2</span><i>·</i>
+                  <span>执行 <b>7</b> 步</span><i>·</i>
+                  <span>失败 <b>0</b></span>
+                </span>
+                <span class="model-tag">glm-5.4 · xhigh</span>
+                <button class="switch-link" id="bar4Jump" type="button" title="跳到最近一次角色切换">3 次切换</button>
+                <span class="tail"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></span>
+              </div>
+              <div class="bar-body" id="bar4Body">
+                <div class="blk">
+                  <div class="blk-label">计划 · executor 收到的版本 <span class="tag">3 步</span><span class="tag">8000 字符上限</span></div>
+                  <ol class="plan">
+                    <li data-state="done"><span class="n">1</span><span class="state"></span><span>读取 <code>src/projection.ts</code>，确认 role 投影的字段与 stateVersion。</span></li>
+                    <li data-state="live"><span class="n">2</span><span class="state"></span><span>补 <code>wire</code> 视图：role / reason / plan / reviewRound / executorSteps / consecutiveFailures / selection。</span></li>
+                    <li data-state="pending"><span class="n">3</span><span class="state"></span><span>在 <code>conversation.input.dock</code> 注册 <code>orchestrator</code>，补测试与中英文文档。</span></li>
+                  </ol>
+                </div>
+                <div class="blk">
+                  <div class="blk-label">复核备注</div>
+                  <p class="note"><span class="who">planner</span>先补测试再动 projection，避免 stateVersion 回滚时丢 wire 兼容性；失败计数只在 append 结果上累加。</p>
+                </div>
+                <div class="routes">
+                  <div class="route"><div class="r-role">planner</div><div class="r-model">zai / glm-5.4 · xhigh</div></div>
+                  <div class="route"><div class="r-role">executor</div><div class="r-model">zai / glm-4.6 · high</div></div>
+                </div>
+              </div>
+            </section>
+          </div>
+
+          <!-- ======== VIEW 2 ======== -->
+          <div class="view" data-body="2">
+            <section class="dock-card" id="orchBoard">
+              <div class="board-head">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></svg>
+                <span class="ttl">Orchestrator</span>
+                <span class="state"><i></i>Planner 复核中</span>
+                <span class="time">07:12</span>
+              </div>
+              <div class="role-row" data-role="planner" data-active="true">
+                <span class="dot"></span>
+                <span class="who">Planner<span>只读规划</span></span>
+                <span class="rte"><span class="m">zai / glm-5.4 · xhigh</span><span class="s">复核 1/2 · 计划 3 步 · 待回复</span></span>
+                <span class="nums"><span>notes <b>1</b></span></span>
+                <button class="mini" id="drawerBtn">计划</button>
+              </div>
+              <div class="drawer" id="drawer">
+                <div class="blk" style="margin-top:0">
+                  <ol class="plan">
+                    <li data-state="done"><span class="n">1</span><span class="state"></span><span>读取 projection.ts，确认 role 投影字段。</span></li>
+                    <li data-state="live"><span class="n">2</span><span class="state"></span><span>补 wire 视图并保持引用稳定。</span></li>
+                    <li data-state="pending"><span class="n">3</span><span class="state"></span><span>注册 dock、补测试与文档。</span></li>
+                  </ol>
+                  <p class="note" style="margin-top:8px"><span class="who">notes</span>先补测试再动 projection。</p>
+                </div>
+              </div>
+              <div class="role-row" data-role="executor">
+                <span class="dot"></span>
+                <span class="who">Executor<span>照计划执行</span></span>
+                <span class="rte"><span class="m">zai / glm-4.6 · high</span><span class="s">上一步：7 步 · 连续失败 0</span></span>
+                <span class="nums"><span>步 <b>7</b></span><span>失败 <b>0</b></span></span>
+              </div>
+              <div class="board-foot">
+                <span>最近切换</span>
+                <span class="fl">handoff</span><span>12:03</span>
+                <span style="color:var(--border-2)">·</span>
+                <span class="fs">progress</span><span>12:07</span>
+                <span style="margin-left:auto">wire 多 1 个 lastSwitchAt 字段</span>
+              </div>
+            </section>
+          </div>
+
+          <!-- ======== VIEW 3 ======== -->
+          <div class="view" data-body="3">
+            <div class="dock-mini">
+              <button class="badge" id="badgeBtn">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></svg>
+                Planner
+                <span class="pulse"></span>
+                <span class="cnt">3 次切换</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- neighbors: subagent -->
+          <div class="dock-card neighbor">
+            <div class="sub-card">
+              <div class="top">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="color:var(--muted)"><circle cx="6.5" cy="5" r="2"/><path d="M6.5 7v12"/><path d="M6.5 11c3.5 0 3.5-4.5 7-4.5"/><path d="M6.5 11c3.5 0 3.5 4.5 7 4.5"/><circle cx="16.5" cy="6.5" r="2"/><circle cx="16.5" cy="15.5" r="2"/></svg>
+                <span class="ttl">子智能体</span>
+                <span class="cnt">1 运行中 · 2 总计</span>
+              </div>
+              <div class="sub-row">
+                <span class="sd"></span><span class="nm">reviewer</span>
+                <span>运行中</span>
+                <span class="st"><span>1 轮 4 步</span><span>12s</span></span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="composer">
+          <div class="in">交代下一步…<span class="caret"></span></div>
+          <div class="bar-row">
+            <span class="plus">+</span>
+            <span class="pill">⚙ Orchestrator</span>
+            <span class="pill">默认权限</span>
+            <span class="send">↑</span>
+          </div>
+        </div>
+        <div class="hint">Enter 发送 · Shift+Enter 换行 · 模型徽章始终显示 Orchestrator</div>
+      </div>
+    </div>
+
+    <!-- ============ rail ============ -->
+    <aside class="rail">
+      <div class="cardnote" id="railNote">
+        <div id="railTitle" style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
+          <b style="font-size:13px">方案 1</b><span class="rec" id="railRec">推荐</span>
+        </div>
+        <ul id="railList"></ul>
+        <div class="cost" id="railCost"><span>成本</span><div class="bar"><i style="width:35%"></i></div><b>半天</b></div>
+      </div>
+      <div class="cardnote">
+        <h3>共同地基</h3>
+        <div class="kv"><span>宿主 wire</span><b>新增</b></div>
+        <div class="kv"><span>注册点</span><b>input.dock</b></div>
+        <div class="kv"><span>数据通道</span><b>projection</b></div>
+        <div class="pill-row">
+          <span class="p">role</span><span class="p">reason</span><span class="p">plan</span><span class="p">reviewRound</span>
+          <span class="p">executorSteps</span><span class="p">failures</span><span class="p">selection</span>
+        </div>
+      </div>
+      <div class="cardnote">
+        <h3>为什么先补 wire</h3>
+        <ul>
+          <li>role 投影现在只有宿主状态，客户端读不到。</li>
+          <li>wire 是 host→client 的裁剪快照，事件驱动、零轮询。</li>
+          <li>标 <code>summary:false</code>，避免会话列表每行带 8KB 计划。</li>
+        </ul>
+      </div>
+    </aside>
+  </div>
+</div>
+
+<script>
+  const views = {
+    '1': {
+      title: '方案 1 · 单行状态条',
+      rec: false,
+      bullets: [
+        '折叠一行：角色 chip + 复核轮 / 步数 / 失败 + 当前模型。',
+        '点开看计划正文、复核备注、两条路由。',
+        'role 为 null 时整个组件不渲染，不占位。',
+        '和 Todo / Goal 同一形态，学习成本最低。'
+      ],
+      cost: 35,
+      costLabel: '半天'
+    },
+    '2': {
+      title: '方案 2 · 双角色看板',
+      rec: false,
+      bullets: [
+        'Planner / Executor 两张角色卡常驻，各自带路由、指标。',
+        '计划按角色展开，底部显示最近切换时间线（弱）。',
+        '信息最全，但常驻高度约为方案 1 的三倍。',
+        '需要 wire 多加 lastSwitchAt，窄屏还要降级布局。'
+      ],
+      cost: 70,
+      costLabel: '1 天'
+    },
+    '3': {
+      title: '方案 3 · 时间线 + 徽章',
+      rec: false,
+      bullets: [
+        '每次角色切换进对话流：交接、复核、progress review 可回看。',
+        '常驻只留一个迷你徽章，点击跳到最近一条。',
+        '数据不走 projection，要验证客户端能否收到 plugin record。',
+        '实现最重、可行性风险最高。'
+      ],
+      cost: 90,
+      costLabel: '1–1.5 天'
+    },
+    '4': {
+      title: '方案 4 · 一行状态 + 时间线',
+      rec: true,
+      bullets: [
+        '状态收成一行：角色 chip、复核轮 / 步数 / 失败、当前模型、切换次数。',
+        '角色切换按方案 3 的表述进对话流，交接 / 复核 / progress 都能回看。',
+        '点“3 次切换”跳到最近一条；点标题条展开计划、备注、两条路由。',
+        '常驻只占一行，历史不丢，是 1 + 3 的组合。'
+      ],
+      cost: 60,
+      costLabel: '≈1 天'
+    }
+  };
+
+  const timelineNodes = [
+    { kind: 'handoff', from: 'Planner', to: 'Executor', text: '交接计划（3 步）', time: '12:03', detail: '计划已写入 plan 字段；executor 以 glm-4.6 · high 接手。' },
+    { kind: 'progress', from: 'Executor', to: 'Planner', text: 'progress review（第 1 次）', time: '12:07', detail: '执行 7 步后按 stepCap 回退复核，连续失败 0。' },
+    { kind: 'review', from: 'Planner', to: 'Executor', text: '复核：1 条备注', time: '12:09', detail: '“先补测试再动 projection” —— 随 handoff 回传。' }
+  ];
+
+  function iconCycle () {
+    return '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></svg>'
+  }
+
+  const flowNotes = [
+    'executor 接手：先补 wire 视图，再注册 dock。',
+    '7 步后按 stepCap 回退复核；连续失败 0，planner 正在读执行结果。'
+  ]
+
+  function nodeHtml (n, i) {
+    return `<div class="switch-node" data-kind="${n.kind}" data-node="${i}">
+      <span class="sn-icon">${iconCycle()}</span>
+      <span class="sn-body">
+        <span class="sn-line"><span class="sn-who">${n.from}</span><span class="sn-arrow">→</span><span class="sn-who">${n.to}</span><span class="sn-kind">${n.text}</span><span class="sn-time">${n.time}</span></span>
+        <span class="sn-detail">${n.detail}</span>
+      </span>
+    </div>`
+  }
+
+  function renderTimeline (mode) {
+    const host = document.getElementById('timelineExtra')
+    let html = ''
+    timelineNodes.forEach((n, i) => {
+      html += nodeHtml(n, i)
+      // 方案 4 把切换事件当对话流里的节点，中间夹着 executor 的短句。
+      if (mode === '4' && flowNotes[i] !== undefined) html += `<div class="flow-msg">${flowNotes[i]}</div>`
+    })
+    host.innerHTML = html
+  }
+
+  function setView (id) {
+    document.querySelectorAll('.seg [data-view]').forEach(btn => btn.setAttribute('aria-selected', String(btn.dataset.view === id)))
+    document.querySelectorAll('.view').forEach(view => view.classList.toggle('active', view.dataset.body === id))
+    const meta = views[id]
+    document.getElementById('railTitle').innerHTML = `<b style="font-size:13px">${meta.title}</b>${meta.rec ? '<span class="rec">推荐</span>' : ''}`
+    document.getElementById('railList').innerHTML = meta.bullets.map(b => `<li>${b}</li>`).join('')
+    document.getElementById('railCost').innerHTML = `<span>成本</span><div class="bar"><i style="width:${meta.cost}%"></i></div><b>${meta.costLabel}</b>`
+    const showFlow = id === '3' || id === '4'
+    document.getElementById('timelineExtra').style.display = showFlow ? '' : 'none'
+    if (showFlow) renderTimeline(id)
+    history.replaceState(null, '', '#' + id)
+  }
+
+  document.querySelectorAll('.seg [data-view]').forEach(btn => {
+    btn.addEventListener('click', () => setView(btn.dataset.view))
+  })
+
+  document.getElementById('barToggle').addEventListener('click', () => {
+    const body = document.getElementById('barBody')
+    const open = body.classList.toggle('open')
+    document.getElementById('barToggle').setAttribute('aria-expanded', String(open))
+  })
+
+  const bar4Toggle = document.getElementById('bar4Toggle')
+  const toggleBar4 = () => {
+    const open = document.getElementById('bar4Body').classList.toggle('open')
+    bar4Toggle.setAttribute('aria-expanded', String(open))
+  }
+  bar4Toggle.addEventListener('click', toggleBar4)
+  bar4Toggle.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggleBar4() }
+  })
+
+  const jumpToLatest = () => {
+    const node = document.querySelector('#timelineExtra .switch-node[data-node="2"]')
+    if (node === null) return
+    node.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    node.animate([{ background: 'var(--accent-soft)' }, { background: 'transparent' }], { duration: 900 })
+  }
+  document.getElementById('bar4Jump').addEventListener('click', (event) => {
+    event.stopPropagation()
+    jumpToLatest()
+  })
+
+  document.getElementById('drawerBtn').addEventListener('click', () => {
+    document.getElementById('drawer').classList.toggle('open')
+  })
+
+  document.getElementById('badgeBtn').addEventListener('click', jumpToLatest)
+
+  // neighbor density
+  const ns = document.getElementById('neighborsSwitch')
+  const applyNeighbors = () => {
+    document.getElementById('dock').classList.toggle('neighbors-off', ns.getAttribute('aria-checked') !== 'true')
+  }
+  ns.addEventListener('click', () => {
+    ns.setAttribute('aria-checked', String(ns.getAttribute('aria-checked') !== 'true'))
+    applyNeighbors()
+  })
+
+  // theme
+  const themeBtn = document.getElementById('themeBtn')
+  const applyTheme = (name) => {
+    document.documentElement.dataset.theme = name
+    themeBtn.textContent = name === 'dark' ? '浅色' : '深色'
+    try { localStorage.setItem('orch-widget-theme', name) } catch {}
+  }
+  themeBtn.addEventListener('click', () => {
+    applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark')
+  })
+  try { applyTheme(localStorage.getItem('orch-widget-theme') || 'light') } catch { applyTheme('light') }
+
+  // keyboard
+  document.addEventListener('keydown', (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return
+    if (e.key === '1' || e.key === '2' || e.key === '3' || e.key === '4') setView(e.key)
+    else if (e.key === 't' || e.key === 'T') themeBtn.click()
+  })
+
+  const fromHash = location.hash.replace('#', '')
+  setView(views[fromHash] ? fromHash : '4')
+</script>
+</body>
+</html>

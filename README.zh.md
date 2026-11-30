@@ -72,13 +72,14 @@ planner 和 executor 用同一个 provider+model+effort 意味着**没有可编�
 ## 工作原理
 
 - **状态**：每次角色切换写一条 `orchestrator/role` 形态的 **plugin record**（`plugin:dsh-orchestrator/role`，`ignorable: true`，`appendPluginRecord`）。这一点很关键：harness 用自己生成的 event catalog 校验会话日志，仓库外的 `SessionEventMap` 成员会让用过循环的会话变成不可读（"unknown event type … refusing to interpret the log"）；plugin record 会被保留、可跳过、可重载。
-- **投影**：`dsh-session-projection` 把 record 与 `step/start` / `tool/call` / `tool/result` 折叠成角色、计划、复核轮次、executor 步数和连续失败数——压缩安全、重载安全、fork 安全（fork 的子代理会复制父日志，所以每个 hook 都检查 `delegationDepth === 0`）。
+- **投影**：`dsh-session-projection` 把 record 与 `step/start` / `tool/call` / `tool/result` 折叠成角色、计划、复核轮次、executor 步数、连续失败数，以及 `switches` 和最近 20 条 `history`（状态条与时间线用）——压缩安全、重载安全、fork 安全（fork 的子代理会复制父日志，所以每个 hook 都检查 `delegationDepth === 0`）。投影版本号随之升到 2，旧缓存行按版本失配自动从日志重折。
+- **状态条**（`conversation.input.dock`，id `orchestrator`）：输入框上方常驻一行——角色 chip、复核轮次、executor 步数、失败数、当前模型、切换次数、展开箭头；点开后是计划步骤、复核备注与角色切换时间线。`role === null` 时整条不渲染，未激活的会话完全不受影响。
 - **步边界**（`agent/pre-step`）：为当前步选角色并发出提示——真实用户消息从任何角色重置回 planner；工具失败和步数上限把控制权交回 planner。
 - **路由**（虚拟路由的 `LlmAdapter`）：整个循环期间会话一直选中 `dsh-orchestrator/orchestrator`，所以徽章始终显示 *Orchestrator*。适配器把每个请求转发给当前角色的真实路由（含 planner 的 effort），`session-title` / `compaction` 请求回落到 planner。角色按请求解析，因此交接和复核返回都不需要 `agent.model.select()`，也不浪费一步。
 - **容量**：`resolveModel()` 暴露 planner 的能力，但收紧到两条路由里更小的上下文窗口和输出上限，这样无论当前谁在跑，循环的压缩阈值都成立。
 - **复核**（`agent/turn-stopping`）：executor 结束回合时，角色翻回 planner 并注入一条复核提示。
 - **选择器垫片**：选择器选的是 `dsh-orchestrator/orchestrator` 这条虚拟路由（`/orchestrator on` 也一样）。旧版本留下的真实路由会话会在下一个步被重新锚定到虚拟路由，而不是结束循环；手动选任何其他模型会取消激活并给出提示。
-- **提示词**：一段随状态变化的 planner 段（首轮 / 复核第 `n/max` 轮 / 中断 / 截断）和一段 executor 段，作为 `orchestrator:role` 系统提示分区渲染。planner 的白名单说明由实际强制的工具集生成，提示与代码不会漂移。executor 段会说明先前"planner 只读"的拒绝属于 planner——共享 transcript 否则会让 executor 在第一次工具调用前就停住。
+- **提示词**：一段随状态变化的 planner 段（首轮 / 复核第 `n/max` 轮 / 中断 / 截断）和一段 executor 段，作为 `orchestrator:role` 系统提示分区渲染。planner 的白名单说明由实际强制的工具集生成，提示与代码不会漂移。executor 段会说明先前 "The planner role does not run the work" 的拒绝属于 planner——共享 transcript 否则会让 executor 在第一次工具调用前就停住。
 
 ## 限制
 

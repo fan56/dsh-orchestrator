@@ -78,7 +78,7 @@ Planner and executor on the same provider+model+effort means *nothing to orchest
 - **Capacity**: `resolveModel()` advertises the planner's capabilities, tightened to the smaller context window and output cap of the two routes, so the loop's compaction threshold stays valid whichever role runs.
 - **Review** (`agent/turn-stopping`): when the executor ends its turn, the role flips back to the planner and a review notice is steered in.
 - **Picker shim**: the route `dsh-orchestrator/orchestrator` is what the picker selects (or `/orchestrator on` selects). A session still carrying a real route from an older release is re-anchored to the virtual route at the next step instead of ending the loop; picking any other model by hand deactivates it with a notice.
-- **Prompts**: one state-aware planner section (first pass / review round `n/max` / interrupted / truncated) and one executor section, rendered as the `orchestrator:role` system-prompt section. The planner's allowlist sentence is generated from the enforced set, so prompt and code cannot drift. The executor section states that earlier "planner is read-only" denials belong to the planner — a shared transcript otherwise makes the executor stop before its first tool call.
+- **Prompts**: one state-aware planner section (first pass / review round `n/max` / interrupted / truncated) and one executor section, rendered as the `orchestrator:role` system-prompt section. The planner's allowlist sentence is generated from the enforced set, so prompt and code cannot drift. The executor section states that earlier "The planner role does not run the work" denials belong to the planner — a shared transcript otherwise makes the executor stop before its first tool call.
 
 ## Limits
 

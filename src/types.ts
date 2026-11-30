@@ -48,12 +48,24 @@ export interface RoleEvent {
   selection: RoleSelection | null
 }
 
+/** One folded role transition, kept for the dock's timeline. */
+export interface RoleTransition {
+  role: Role | null
+  reason: RoleReason
+  /** Session-log timestamp (epoch ms). */
+  at: number
+}
+
 /** Projection state: the last event plus log-derived counters. */
 export interface RoleUnitState extends RoleEvent {
   consecutiveFailures: number
   executorSteps: number
   /** `callId`s of bash calls in the current executor step (exit-code text matching). */
   bashCallIds: string[]
+  /** Role changes since activation (planner ⇄ executor), for the status bar. */
+  switches: number
+  /** Last transitions, oldest first, capped by the projection. */
+  history: RoleTransition[]
 }
 
 /** Record type of the role state event, in the `plugin:` namespace. */

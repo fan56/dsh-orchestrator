@@ -108,6 +108,28 @@ window.__ModuleLoader__.load({
         savedWorkspace: '已保存到工作区：{path}',
         workspaceOnlyHint: '这一层只写与全局不同的值；改回与全局一致会自动继承全局。',
         workspaceFallback: '（工作区）',
+        dockTitle: 'Orchestrator',
+        rolePlanner: '规划',
+        roleExecutor: '执行',
+        reviewRound: '复核 {round}',
+        steps: '执行 {steps} 步',
+        failures: '失败 {count}',
+        switches: '{count} 次切换',
+        plan: '计划',
+        notes: '复核备注',
+        timeline: '时间线',
+        current: '当前模型',
+        emptyPlan: '还没有计划',
+        emptyTimeline: '还没有角色切换',
+        truncated: '（计划超出长度限制，尾部已截断）',
+        reasonActivate: '激活',
+        reasonOff: '关闭',
+        reasonHandoff: '交接给执行',
+        reasonReview: '复核 executor',
+        reasonProgress: '进度复核',
+        reasonFailures: '连续失败',
+        reasonUser: '新消息',
+        reasonModel: '手动切换模型',
       },
       en: {
         panelLabel: 'Orchestrator',
@@ -170,6 +192,28 @@ window.__ModuleLoader__.load({
         savedWorkspace: 'Saved to workspace: {path}',
         workspaceOnlyHint: 'This layer stores only values that differ from the global one; matching the global value inherits it again.',
         workspaceFallback: '(workspace)',
+        dockTitle: 'Orchestrator',
+        rolePlanner: 'Plan',
+        roleExecutor: 'Execute',
+        reviewRound: 'Review {round}',
+        steps: '{steps} steps',
+        failures: '{count} failed',
+        switches: '{count} switches',
+        plan: 'Plan',
+        notes: 'Review notes',
+        timeline: 'Timeline',
+        current: 'Current model',
+        emptyPlan: 'No plan yet',
+        emptyTimeline: 'No role switches yet',
+        truncated: '(plan truncated at the length limit)',
+        reasonActivate: 'Activated',
+        reasonOff: 'Off',
+        reasonHandoff: 'Handed to the executor',
+        reasonReview: 'Reviewing the executor',
+        reasonProgress: 'Progress review',
+        reasonFailures: 'Consecutive failures',
+        reasonUser: 'New message',
+        reasonModel: 'Model switched by hand',
       },
     }
 
@@ -983,6 +1027,188 @@ window.__ModuleLoader__.load({
     let workspaceStore = null
 
     /** The browser plugin. */
+    /** ------------------------------------------------------------------ dock */
+
+    /** Parse the numbered steps out of the plan's `## Steps` section. */
+    function planSteps(plan) {
+      if (typeof plan !== 'string' || plan === '') return []
+      const out = []
+      let inSteps = false
+      for (const line of plan.split('\n')) {
+        if (/^##\s+steps\b/i.test(line)) { inSteps = true; continue }
+        if (inSteps && /^##\s/.test(line)) { inSteps = false; continue }
+        if (!inSteps) continue
+        const match = /^\s*(?:\d+\.|[-*+])\s+(.+)$/.exec(line)
+        if (match) out.push(match[1])
+      }
+      return out
+    }
+
+    /** `model · effort`, or '' when the projection carries no route. */
+    function modelLabel(selection) {
+      if (!selection || typeof selection !== 'object') return ''
+      const model = typeof selection.model === 'string' ? selection.model : ''
+      const effort = typeof selection.reasoningEffort === 'string' ? selection.reasoningEffort : ''
+      if (model === '') return ''
+      return effort === '' ? model : `${model} · ${effort}`
+    }
+
+    /** Reason → locale key, for the timeline. */
+    const REASON_KEYS = {
+      activate: 'reasonActivate',
+      off: 'reasonOff',
+      handoff: 'reasonHandoff',
+      review: 'reasonReview',
+      progress: 'reasonProgress',
+      'tool-failures': 'reasonFailures',
+      user: 'reasonUser',
+      'model-changed': 'reasonModel',
+    }
+
+    /** Clock time (host local) of one folded transition. */
+    function clockOf(at) {
+      if (typeof at !== 'number' || !Number.isFinite(at)) return ''
+      const date = new Date(at)
+      const pad = (n) => String(n).padStart(2, '0')
+      return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+    }
+
+    const DOCK_CSS = `
+.dsh-orc-dock{box-sizing:border-box;width:calc(100% - var(--dsh-composer-side-clearance) - var(--dsh-composer-side-clearance) - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset));margin:0 auto;display:flex;flex-direction:column;gap:6px;font-size:12px}
+.dsh-orc-bar{isolation:isolate;box-sizing:border-box;width:100%;max-width:calc(var(--dsh-composer-card-max-width) - 4 * var(--dsh-composer-dock-inset));--dsw-elevation-stroke-color:var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-md);height:32px;box-shadow:var(--dsw-elevation-panel);border:0;align-items:center;gap:8px;margin:0 auto;padding:3px 6px 3px 11px;display:flex;position:relative;cursor:pointer;background:0 0;color:var(--dsw-alias-label-primary);font:inherit;text-align:left}
+.dsh-orc-bar:before{z-index:-1;border-radius:inherit;background:var(--dsw-specific-menu);backdrop-filter:var(--dsw-menu-backdrop-filter);content:"";pointer-events:none;position:absolute;inset:0}
+.dsh-orc-bar:hover:before{background:var(--dsw-alias-interactive-bg-hover)}
+.dsh-orc-bar:focus-visible{outline:2px solid var(--dsw-alias-state-focus-border);outline-offset:2px}
+.dsh-orc-glyph{flex:none;display:inline-flex;color:var(--dsw-alias-label-tertiary)}
+.dsh-orc-title{flex:none;font-size:13px;font-weight:500;line-height:22px}
+.dsh-orc-chip{flex:none;border-radius:999px;padding:1px 8px;font-size:11px;line-height:16px;font-weight:500}
+.dsh-orc-chip[data-role="planner"]{background:color-mix(in srgb,var(--dsw-alias-state-info-primary) 14%,transparent);color:var(--dsw-alias-state-info-primary)}
+.dsh-orc-chip[data-role="executor"]{background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 14%,transparent);color:var(--dsw-alias-state-success-primary)}
+.dsh-orc-metric{flex:none;color:var(--dsw-alias-label-primary-dimmed);font-variant-numeric:tabular-nums;line-height:20px}
+.dsh-orc-metric[data-warn="1"]{color:var(--dsw-alias-state-error-primary)}
+.dsh-orc-model{min-width:0;margin-left:auto;color:var(--dsw-alias-label-tertiary);text-overflow:ellipsis;white-space:nowrap;overflow:hidden;max-width:40%;line-height:20px}
+.dsh-orc-switch{flex:none;color:var(--dsw-alias-label-tertiary);background:0 0;border:0;border-radius:999px;padding:1px 7px;cursor:pointer;font:inherit;font-size:11px}
+.dsh-orc-switch:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-secondary)}
+.dsh-orc-chevron{flex:none;display:inline-flex;color:var(--dsw-alias-label-tertiary);transition:transform .15s ease}
+.dsh-orc-chevron[data-open="1"]{transform:rotate(180deg)}
+.dsh-orc-panel{box-sizing:border-box;width:100%;max-width:calc(var(--dsh-composer-card-max-width) - 4 * var(--dsh-composer-dock-inset));margin:0 auto;border-radius:var(--dsw-radius-md);background:var(--dsw-specific-menu);box-shadow:var(--dsw-elevation-panel);padding:10px 12px;display:flex;flex-direction:column;gap:10px;max-height:38vh;overflow:auto}
+.dsh-orc-section{display:flex;flex-direction:column;gap:4px}
+.dsh-orc-heading{color:var(--dsw-alias-label-tertiary);font-size:11px;font-weight:500;letter-spacing:.02em}
+.dsh-orc-step{display:flex;gap:7px;align-items:baseline;color:var(--dsw-alias-label-primary-dimmed)}
+.dsh-orc-stepNo{flex:none;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums;font-size:11px}
+.dsh-orc-notes{white-space:pre-wrap;color:var(--dsw-alias-label-primary-dimmed);font-size:12px;line-height:18px}
+.dsh-orc-row{display:flex;gap:8px;align-items:baseline;color:var(--dsw-alias-label-primary-dimmed);line-height:18px}
+.dsh-orc-time{flex:none;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums;font-size:11px}
+.dsh-orc-row[data-last="1"] .dsh-orc-why{color:var(--dsw-alias-label-primary)}
+.dsh-orc-why{min-width:0}
+.dsh-orc-empty{color:var(--dsw-alias-label-tertiary)}
+.dsh-orc-route{display:flex;gap:8px;color:var(--dsw-alias-label-tertiary)}
+.dsh-orc-routeValue{color:var(--dsw-alias-label-primary-dimmed)}
+@media (prefers-reduced-motion:reduce){.dsh-orc-chevron{transition:none}}
+`
+
+    /** Inject the dock stylesheet once. */
+    function ensureDockCss() {
+      if (typeof document === 'undefined') return
+      if (document.querySelector('style[data-dsh-orchestrator-dock]') !== null) return
+      const tag = document.createElement('style')
+      tag.setAttribute('data-dsh-orchestrator-dock', '')
+      tag.textContent = DOCK_CSS
+      document.head.appendChild(tag)
+    }
+
+    /** Chevron glyph. */
+    function chevron(open) {
+      return h('span', { className: 'dsh-orc-chevron', ...(open ? { 'data-open': '1' } : {}) },
+        h('svg', { width: 12, height: 12, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2.4, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+          h('path', { d: 'm6 9 6 6 6-6' })))
+    }
+
+    /**
+     * The conversation dock: one status line plus an expandable body.
+     *
+     * Renders nothing while the projection has no role, so an inactive session
+     * looks untouched. The line carries the role chip, the review round, the
+     * executor's step count, failures, the current route, and the switch count;
+     * the body carries the plan's steps, the review notes, and the timeline of
+     * folded transitions (oldest first, the newest highlighted).
+     */
+    function OrchestratorDock(props) {
+      ensureDockCss()
+      const t = (typeof props.t === 'function' ? props.t : (key) => key)
+      const [open, setOpen] = React.useState(false)
+      const raw = props.useProjection('orchestrator')
+      if (!raw || raw.role === null || raw.role === undefined) return null
+      const role = raw.role
+      const steps = planSteps(raw.plan)
+      const model = modelLabel(raw.selection)
+      const switches = Number.isInteger(raw.switches) ? raw.switches : 0
+      const history = Array.isArray(raw.history) ? raw.history : []
+      const roleKey = role === 'executor' ? 'roleExecutor' : 'rolePlanner'
+      const metrics = []
+      if (raw.plan !== null && raw.plan !== undefined) metrics.push({ text: t('reviewRound', { round: String(raw.reviewRound ?? 0) }) })
+      if (Number.isInteger(raw.executorSteps) && raw.executorSteps > 0) metrics.push({ text: t('steps', { steps: String(raw.executorSteps) }) })
+      if (Number.isInteger(raw.consecutiveFailures) && raw.consecutiveFailures > 0) metrics.push({ text: t('failures', { count: String(raw.consecutiveFailures) }), warn: true })
+
+      return h('div', { className: 'dsh-orc-dock', 'data-orchestrator-dock': '' },
+        h('button', {
+          type: 'button',
+          className: 'dsh-orc-bar',
+          'aria-expanded': open ? 'true' : 'false',
+          'aria-label': t('dockTitle'),
+          onClick: () => setOpen((value) => !value),
+        },
+        h('span', { className: 'dsh-orc-glyph' },
+          h('svg', { width: 13, height: 13, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+            h('path', { d: 'm17 2 4 4-4 4' }),
+            h('path', { d: 'M3 11v-1a4 4 0 0 1 4-4h14' }),
+            h('path', { d: 'm7 22-4-4 4-4' }),
+            h('path', { d: 'M21 13v1a4 4 0 0 1-4 4H3' }))),
+        h('span', { className: 'dsh-orc-title' }, t('dockTitle')),
+        h('span', { className: 'dsh-orc-chip', 'data-role': role }, t(roleKey)),
+        ...metrics.map((metric, index) => h('span', { key: `m${index}`, className: 'dsh-orc-metric', ...(metric.warn === true ? { 'data-warn': '1' } : {}) }, metric.text)),
+        h('span', { className: 'dsh-orc-model' }, model),
+        switches > 0
+          ? h('span', {
+              className: 'dsh-orc-switch',
+              role: 'button',
+              tabIndex: 0,
+              title: t('timeline'),
+              onClick: (event) => { event.stopPropagation(); setOpen(true) },
+              onKeyDown: (event) => { if (event.key === 'Enter' || event.key === ' ') { event.stopPropagation(); setOpen(true) } },
+            }, t('switches', { count: String(switches) }))
+          : null,
+        chevron(open)),
+
+        open
+          ? h('div', { className: 'dsh-orc-panel', 'data-orchestrator-panel': '' },
+            h('div', { className: 'dsh-orc-section' },
+              h('span', { className: 'dsh-orc-heading' }, t('plan')),
+              steps.length === 0
+                ? h('span', { className: 'dsh-orc-empty' }, t('emptyPlan'))
+                : steps.map((text, index) => h('div', { key: `s${index}`, className: 'dsh-orc-step' },
+                  h('span', { className: 'dsh-orc-stepNo' }, `${index + 1}.`),
+                  h('span', null, text)))),
+            raw.planTruncated === true ? h('span', { className: 'dsh-orc-empty' }, t('truncated')) : null,
+            raw.notes === null || raw.notes === undefined
+              ? null
+              : h('div', { className: 'dsh-orc-section' },
+                h('span', { className: 'dsh-orc-heading' }, t('notes')),
+                h('div', { className: 'dsh-orc-notes' }, raw.notes)),
+            h('div', { className: 'dsh-orc-section' },
+              h('span', { className: 'dsh-orc-heading' }, t('timeline')),
+              history.length === 0
+                ? h('span', { className: 'dsh-orc-empty' }, t('emptyTimeline'))
+                : history.map((item, index) => h('div', { key: `h${index}`, className: 'dsh-orc-row', ...(index === history.length - 1 ? { 'data-last': '1' } : {}) },
+                  h('span', { className: 'dsh-orc-time' }, clockOf(item.at)),
+                  h('span', { className: 'dsh-orc-chip', 'data-role': item.role ?? 'planner' }, t(REASON_KEYS[item.reason] ?? 'reasonUser'))))),
+            h('div', { className: 'dsh-orc-route' },
+              h('span', null, t('current')),
+              h('span', { className: 'dsh-orc-routeValue' }, model === '' ? t('unavailable') : model)))
+          : null)
+    }
+
+
     function apply(ctx) {
       ctx.effect(() => ctx.locale.register(NS, dictionaries), 'dsh-orchestrator: dictionaries')
 
@@ -1072,13 +1298,23 @@ window.__ModuleLoader__.load({
         label: () => ctx.locale.bind(NS)('panelLabel'),
         locale: NS,
       }, OrchestratorPanelIcon)), 'dsh-orchestrator: sidebar entry')
+
+      // The conversation dock: one status line + an expandable body. Renders
+      // nothing unless the session projects a role, so inactive sessions are
+      // untouched; the dock belongs to the conversation scope, not this panel.
+      ctx.effect(() => ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
+        name: 'conversation.input.dock',
+        id: 'orchestrator',
+        order: 20,
+        locale: NS,
+      }, OrchestratorDock)), 'dsh-orchestrator: orchestrator dock')
     }
 
     return {
       inject: ['slots', 'locale', 'remote', 'remote.session'],
       apply,
       __test: {
-        NS, ROW_KEY, VIRTUAL, LIMITS, dictionaries, normalize, routeText, sameRoute, routeReady, validate, diffOps,
+        NS, ROW_KEY, VIRTUAL, LIMITS, dictionaries, normalize, routeText, sameRoute, routeReady, validate, diffOps, planSteps, modelLabel, REASON_KEYS, clockOf,
         effortIds, modelOf, createCatalog, scopedOf, overridesOf, applied, workspaceOps, leafAt, LEAF_PATHS, GLOBAL_SCOPE,
       },
     }

@@ -31,6 +31,10 @@ interface Mod {
     effortIds: (model: unknown) => string[]
     modelOf: (groups: unknown, provider: string, model: string) => unknown
     dictionaries: Record<string, Record<string, string>>
+    planSteps: (plan: unknown) => string[]
+    modelLabel: (selection: unknown) => string
+    REASON_KEYS: Record<string, string>
+    clockOf: (at: unknown) => string
   }
 }
 
@@ -153,7 +157,7 @@ describe('client bundle contract', () => {
     const { ctx, registrations, locales } = fakeContext()
     mod.apply(ctx)
     assert.deepEqual(locales, ['dshOrchestrator'])
-    assert.equal(registrations.length, 3)
+    assert.equal(registrations.length, 4)
     assert.equal(registrations[0]?.options.name, 'plugins.row.config')
     assert.equal(registrations[0]?.options.key, ROW_KEY)
     assert.equal(registrations[0]?.options.key, `${'@aiwayds/dsh-orchestrator'}#${'dsh-orchestrator'}`)
@@ -319,13 +323,21 @@ describe('sidebar panel', () => {
       injects,
       panel: registrations.find(entry => entry.options.name === 'main'),
       entry: registrations.find(entry => entry.options.name === 'sidebar.panellist'),
+      dock: registrations.find(entry => entry.options.name === 'conversation.input.dock'),
       injected: () => ((registrations.find(entry => entry.options.name === 'main')?.options.inject as () => Record<string, unknown>)()),
     }
   }
 
+  it('adds the conversation dock with a stable id, so one conversation renders one strip', () => {
+    const dock = registered().dock
+    assert.equal(dock?.options.id, 'orchestrator')
+    assert.equal(dock?.options.order, 20)
+    assert.equal(dock?.options.locale, __test.NS)
+  })
+
   it('adds one sidebar entry that opens the main panel of the same id', () => {
     const { injects, panel, entry, injected } = registered()
-    assert.deepEqual(injects.sort(), ['main', 'plugins.row.config', 'sidebar.panellist'])
+    assert.deepEqual(injects.sort(), ['conversation.input.dock', 'main', 'plugins.row.config', 'sidebar.panellist'])
     assert.equal(panel?.options.key, 'orchestrator')
     assert.equal(entry?.options.id, 'orchestrator')
     assert.equal(typeof entry?.Component, 'function')
@@ -429,5 +441,29 @@ describe('per-workspace layer', () => {
     const base = draft()
     const ops = __test.diffOps(base, draft({ executorStepCap: 5 }))
     assert.deepEqual(ops, [{ op: 'set', path: ['executorStepCap'], value: 5 }])
+  })
+})
+
+describe('orchestrator dock helpers', () => {
+  it('reads only the numbered steps from the plan Steps section', () => {
+    const plan = '# T\n## Goal\ntext\n## Steps\n1. do a — verify: x\n2. do b\n\n- aside\n## Acceptance criteria\n- ok'
+    assert.deepEqual(__test.planSteps(plan), ['do a — verify: x', 'do b', 'aside'])
+    assert.deepEqual(__test.planSteps(null), [])
+    assert.deepEqual(__test.planSteps('no steps here'), [])
+  })
+
+  it('labels the route model with its effort and nothing else', () => {
+    assert.equal(__test.modelLabel({ provider: 'p', model: 'm' }), 'm')
+    assert.equal(__test.modelLabel({ provider: 'p', model: 'm', reasoningEffort: 'high' }), 'm · high')
+    assert.equal(__test.modelLabel(null), '')
+    assert.equal(__test.modelLabel({ provider: 'p' }), '')
+  })
+
+  it('clocks a transition and maps every reason to a dictionary key', () => {
+    assert.match(__test.clockOf(Date.now()), /^\d{2}:\d{2}:\d{2}$/)
+    assert.equal(__test.clockOf(undefined), '')
+    for (const reason of ['activate', 'off', 'handoff', 'review', 'progress', 'tool-failures', 'user', 'model-changed']) {
+      assert.ok(__test.REASON_KEYS[reason], reason)
+    }
   })
 })

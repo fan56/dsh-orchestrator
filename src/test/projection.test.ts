@@ -129,3 +129,19 @@ test('planTruncated does not survive a plan reset (whole-value replace)', () => 
   const s2 = fold([roleEv({ role: 'planner', reason: 'user', plan: null, notes: null, reviewRound: 0, prev: 'executor', selection: PLANNER })], s1)
   assert.equal(s2.planTruncated, undefined)
 })
+
+test('switches and the timeline fold from the role records, capped at twenty', () => {
+  let state = roleProjectionDefinition.init({} as never, 0 as never)
+  state = fold([roleEv({ role: 'planner', reason: 'activate', plan: null, notes: null, reviewRound: 0, prev: null, selection: PLANNER })], state)
+  assert.equal(state.switches, 0)
+  state = fold([roleEv({ role: 'executor', reason: 'handoff', plan: '# p', notes: null, reviewRound: 0, prev: 'planner', selection: EXECUTOR })], state)
+  assert.equal(state.switches, 1)
+  state = fold([roleEv({ role: 'planner', reason: 'review', plan: '# p', notes: null, reviewRound: 0, prev: 'executor', selection: PLANNER })], state)
+  assert.equal(state.switches, 2)
+  assert.deepEqual(state.history.map(entry => entry.reason), ['activate', 'handoff', 'review'])
+  for (let index = 0; index < 25; index += 1) {
+    state = fold([roleEv({ role: 'executor', reason: 'handoff', plan: '# p', notes: null, reviewRound: 0, prev: 'planner', selection: EXECUTOR })], state)
+  }
+  assert.equal(state.history.length, 20)
+  assert.equal(state.history.at(-1)?.role, 'executor')
+})
