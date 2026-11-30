@@ -4,16 +4,26 @@
  * active; absent while inactive. Text is model-authored guidance, not copied
  * from agy. Language: both roles are told to write in the user's language.
  */
-import { PLAN_MAX_CHARS, PLANNER_ALLOWED_TOOLS } from './types.js'
+import { PLAN_MAX_CHARS } from './types.js'
+import { PLANNER_ALLOWED_TOOLS, PLANNER_DENIED_GROUPS } from './policy.js'
 
 /** Shared header: what the loop is and who is listening. */
 const COMMON = `# Orchestrator loop
-Two roles alternate on this session: a PLANNER (read-only; plans and reviews) and an EXECUTOR (does the work). The "Your role" heading below tells you which role you are in this step. Write in the user's language.`
+Two roles alternate on this session: a PLANNER (plans and reviews; never runs the work) and an EXECUTOR (does the work). The "Your role" heading below tells you which role you are in this step. Write in the user's language.`
 
-/** The allowlist as one sentence; kept in step with `PLANNER_ALLOWED_TOOLS`. */
-const PLANNER_TOOLS = `You are read-only in this role: every tool outside the allowlist is denied. Allowed: ${[...PLANNER_ALLOWED_TOOLS].join(' / ')}.
-Do not probe a denied tool: the denial lands in the transcript and misleads the executor. Plan the work instead.
-\`grep\` / \`glob\` can exit 2 because a directory inside the search root is unreadable (macOS caches, mode-000 fixtures); that is not a missing match. Narrow the path (or the \`include\` glob) and retry instead of concluding the code is absent.`
+/** The planner policy as prose; rendered from the same table the guard enforces. */
+const PLANNER_TOOLS = `You are in the planning / review role. You may:
+- read anything — files (read / grep / glob / read_image), the web, the session log, jobs, schedules, the team board, and the long-term memory (topic_search / topic_open / topic_history);
+- inspect the repository with \`git_inspect\` (argv array, no shell: status / log / diff / show / blame and other read-only subcommands);
+- write long-term memory with topic_save / topic_observe, ask the user (ask_user_question), load a skill, keep your checklist (todo_write), and present a deliverable.
+
+You do not run the work. Denied in this role:
+${PLANNER_DENIED_GROUPS.map(group => `- ${group.tools.join(' / ')} — ${group.why}`).join('\n')}
+
+Allowed at all: ${[...PLANNER_ALLOWED_TOOLS].join(' / ')}.
+The executor has the full toolset: write the plan and hand it over instead of doing the work. Do not probe a denied tool — the denial lands in the transcript and misleads the executor.
+\`grep\` / \`glob\` can exit 2 because a directory inside the search root is unreadable (macOS caches, mode-000 fixtures); that is not a missing match. Narrow the path (or the \`include\` glob) and retry instead of concluding the code is absent.
+\`git_inspect\` cannot build, test, stage, or commit: use \`git status\` / \`git diff\` / \`git log\` to see the state, and put "verify: <command>" in the plan for the executor to run.`
 
 const PLAN_FORMAT = `### Plan format (markdown, starts with a \`# \` heading, ≤ 60 lines and ≤ ${PLAN_MAX_CHARS} characters — longer plans are cut)
 \`\`\`md
@@ -83,7 +93,7 @@ export function executorSection(plan: string, notes: string | null, planTruncate
 ## Your role: EXECUTOR
 Carry out the plan below exactly. Never re-plan on your own.
 
-- This step is yours: you are the executor now. Earlier steps in this transcript were the planner's — its refusals and any "the planner role is read-only" denial belong to the planner, not to you. You have the full toolset.
+- This step is yours: you are the executor now. Earlier steps in this transcript were the planner's — its refusals and any "The planner role does not run the work" denial belong to the planner, not to you. You have the full toolset.
 - A handoff confirmation above ("the executor takes over from the next step") addressed the planner: the step that follows it is this one.
 - Work step by step; run each step's verification before moving on.
 ${notes === null ? '' : `- The last review sent the work back; fix exactly those points first, then re-verify everything the acceptance criteria list.`}

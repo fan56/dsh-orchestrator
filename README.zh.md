@@ -2,7 +2,7 @@
 
 一个 agy 风格的 **planner → executor → review** 循环，实现在 **agent-loop 层的角色切换**（不是转发型 provider）。
 
-- **planner** —— 只读（白名单之外的工具在 `tools/pre-execute` 一律拒绝）：探索、写计划、复核 executor 的报告，然后回答用户，或带上批注把活退回去。
+- **planner** —— 规划与复核，不干活（`tools/pre-execute` 按能力白名单拦截）：读文件/网页/会话/记忆、可用只读 `git_inspect` 看仓库状态、可写长期记忆（`topic_save` / `topic_observe`），但 shell、文件写入、派子代理一律拒绝；然后回答用户，或带上批注把活交给 executor。
 - **executor** —— 用另一个更便宜的模型把计划执行掉，自检后以「不再调用工具」的消息结束，把控制权交回 planner 复核。
 
 激活永远是显式的：在模型选择器里选 **Orchestrator**，或运行 `/orchestrator on`。
@@ -83,8 +83,9 @@ planner 和 executor 用同一个 provider+model+effort 意味着**没有可编�
 ## 限制
 
 - 只有两个角色；planner 兼任复核者。没有并行 executor。
-- planner 角色下 MCP 工具一律拒绝：dsh 在 `tools/pre-execute` 的 tool 定义里没有 `readOnlyHint`（`ToolSchema` 只有 name/description/parameters），而且本安装把 MCP 收成一个通用 `mcp_call`，无法按名字区分只读与有副作用。
-- 白名单按**工具名**判定（`src/types.ts` 的 `PLANNER_ALLOWED_TOOLS`）。除文件/网络读之外，只读的记忆检索 `topic_search` / `topic_open` / `topic_history` 在列；`topic_save` / `topic_observe` 与所有写侧工具拒绝。`bash` 仍拒绝：可以加「只读命令白名单」，但 `git -c`、`rg --pre`、`find -exec` 这类逃逸收不干净，真要做应另开一个 argv-only 的只读封装工具。
+- planner 角色下 `mcp_call` 一律拒绝：dsh 在 `tools/pre-execute` 的 tool 定义里没有 `readOnlyHint`（`ToolSchema` 只有 name/description/parameters），而且本安装把 MCP 收成一个通用 `mcp_call`，无法按名字区分只读与有副作用；`mcp_list`（只读清单）在允许列表里。
+- 边界不是「只读」而是「不干活」（`src/policy.ts`）：允许读一切（文件 / 网页 / 会话日志 / 记忆 / `git_inspect`）、写长期记忆（`topic_save` / `topic_observe`）、`todo_write`、`ask_user_question`、`present` 与 `orchestrator_handoff`；拒绝 `bash` / `pwsh` / `terminal_*` / `codemode`、`write` / `edit` / `apply_patch` / `office_*`、`subagent` / `use_agent` / `ask_agent` / `send_message`、`workflow*` / `cron_*` / `schedule_*` / `plugin_manager` / `goal` 变更。未列名的工具默认拒绝（新工具需要人工分类，避免执行类工具默认放行）。策略表还支持**按参数**判定：`working_directory` 拒绝带 `cd` 的调用；`topic_observe` 的 kind 必须是 decision/finding/constraint/question、text ≤ 1000 字符；`topic_save` 的 status 必须是 draft/stable/deprecated、conclusion ≤ 8000 字符、triggers ≤ 12 条。
+- **只读 git 工具** `git_inspect`（`src/git-inspect.ts`）：收 argv 数组、不经 shell，子命令白名单为 status / log / diff / show / blame / rev-parse / ls-files / ls-tree / grep / describe / shortlog / cat-file(-p/-t) / for-each-ref 与 `branch` 列表；按参数拒绝 `-c`、`-C`、`--exec-path`、`--output`、`--ext-diff`、`--textconv`、`git branch -D` 等。执行时固定 git 二进制、注入 `core.fsmonitor=` / `core.hooksPath=/dev/null` / `diff.external=` / `core.pager=cat` 与 `GIT_OPTIONAL_LOCKS=0` 关掉仓库配置里的执行面，cwd 必须落在工作区内。它只能看，不能 build / test / stage / commit。
 - DSH 不附带 TUI 设置页；那里的入口是 `/orchestrator config`。
 - Desktop/TUI：只要 Host 插件能加载就能用，但每个 profile 需要各自的 `dsh plugin add` 和 config 条目。
 

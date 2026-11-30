@@ -39,12 +39,35 @@ test('Config(...) accepts the enabled flag and numeric overrides from YAML', () 
   assert.equal(config.maxReviewRounds.get(), 2)
 })
 
-test('the planner allowlist carries the read-only topics-memory tools and not their writers', async () => {
-  const { PLANNER_ALLOWED_TOOLS } = await import('../types.js')
-  for (const name of ['topic_search', 'topic_open', 'topic_history']) {
+test('the planner policy allows reads and memory writes, denies running the work', async () => {
+  const { PLANNER_ALLOWED_TOOLS, plannerDenialReason } = await import('../policy.js')
+  for (const name of ['read', 'grep', 'web_search', 'topic_search', 'topic_save', 'topic_observe', 'git_inspect', 'orchestrator_handoff']) {
     assert.ok(PLANNER_ALLOWED_TOOLS.has(name), `${name} must be allowed`)
   }
-  for (const name of ['topic_save', 'topic_observe', 'bash', 'write', 'edit']) {
-    assert.ok(!PLANNER_ALLOWED_TOOLS.has(name), `${name} must stay denied`)
+  for (const name of ['read', 'grep', 'web_search', 'topic_search', 'topic_history', 'git_inspect', 'orchestrator_handoff']) {
+    assert.equal(plannerDenialReason(name), undefined, `${name} must have no denial reason`)
   }
+  for (const name of ['bash', 'write', 'edit', 'subagent', 'use_agent', 'workflow', 'codemode', 'mcp_call', 'cron_create', 'plugin_manager']) {
+    const reason = plannerDenialReason(name)
+    assert.ok(reason !== undefined, `${name} must be denied`)
+    assert.match(reason as string, /does not run the work/)
+  }
+})
+
+test('the planner receives the full topics-memory surface but not malformed payloads', async () => {
+  const { plannerDenialReason } = await import('../policy.js')
+  assert.equal(plannerDenialReason('topic_observe', { kind: 'finding', text: 'x' }), undefined)
+  assert.equal(plannerDenialReason('topic_save', { title: 't', conclusion: 'c', status: 'draft' }), undefined)
+  assert.match(plannerDenialReason('topic_observe', { kind: 'note', text: 'x' }) as string, /kind must be/)
+  assert.match(plannerDenialReason('topic_observe', { kind: 'finding', text: 'x'.repeat(1001) }) as string, /limited to 1000/)
+  assert.match(plannerDenialReason('topic_save', { title: 't', conclusion: 'c', status: 'weird' }) as string, /status must be/)
+  assert.match(plannerDenialReason('working_directory', { cd: '/tmp' }) as string, /working directory/)
+  assert.equal(plannerDenialReason('working_directory', {}), undefined)
+})
+
+test('an unknown tool defaults to denied with the allowlist rule', async () => {
+  const { plannerDenialReason } = await import('../policy.js')
+  const reason = plannerDenialReason('some_future_tool')
+  assert.ok(reason !== undefined)
+  assert.match(reason as string, /not on the planner allowlist/)
 })

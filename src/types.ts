@@ -77,33 +77,7 @@ declare module '@deepseek-ai/dsh-session/types' {
 export const PLAN_MAX_CHARS = 8000
 
 /**
- * Names the planner may call while active; every other tool is denied.
- *
- * The allowlist is by tool NAME: `tools/pre-execute` sees a tool definition
- * that carries no `readOnlyHint` (dsh-llm's `ToolSchema` has only name,
- * description, parameters, and the MCP client maps nothing but `description`),
- * so an unknown name cannot be classified as safe at run time. Adding a name
- * here is the mechanism — verify the tool really is read-only first.
- *
- * Read-only tools that joined after the first build: the topics-memory trio
- * (`topic_search` / `topic_open` / `topic_history`). `topic_open` appends a
- * local hit-telemetry record, which is a read-side effect of the plugin, not a
- * workspace write; `topic_save` / `topic_observe` stay denied.
- *
- * MCP stays denied as a whole: this installation folds MCP servers into one
- * generic `mcp_call` dispatcher, and no MCP tool reaches `tools/pre-execute`
- * with a read-only marker to sort them by.
+ * The planner's tool policy lives in `policy.ts` (ticket 013). The boundary is
+ * no longer "read-only": the planner reads everything and may write long-term
+ * memory, but must not run the work (shell, file edits, other agents).
  */
-export const PLANNER_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
-  'read',
-  'grep',
-  'glob',
-  'read_image',
-  'web_search',
-  'web_fetch',
-  'ask_user_question',
-  'topic_search',
-  'topic_open',
-  'topic_history',
-  'orchestrator_handoff',
-])

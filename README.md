@@ -2,7 +2,7 @@
 
 An agy-style **planner → executor → review** loop for DeepSeek Harness, implemented as **role switching at the agent-loop layer** (not a forwarding provider).
 
-- **planner** — read-only (every tool outside a small allowlist is denied at `tools/pre-execute`): explores, writes a plan, reviews the executor's report, then answers the user or sends the work back with notes.
+- **planner** — plans and reviews; it does not run the work (a capability allowlist is enforced at `tools/pre-execute`): reads files/web/sessions/memory, inspects the repo with the read-only `git_inspect`, may write long-term memory (`topic_save` / `topic_observe`), but shell, file writes, and agent dispatch are denied; then it answers the user or sends the work back with notes.
 - **executor** — a second model that carries the plan out, verifies it, and stops with a no-tool-call message; that hands control back to the planner for review.
 
 Activation is always explicit: pick **Orchestrator** in the model picker, or run `/orchestrator on`.
@@ -83,8 +83,9 @@ Planner and executor on the same provider+model+effort means *nothing to orchest
 ## Limits
 
 - Two roles only; the planner doubles as the reviewer. No parallel executors.
-- MCP tools stay denied in the planner role: the tool definition at `tools/pre-execute` carries no `readOnlyHint` (`ToolSchema` has only name/description/parameters), and this install folds MCP servers into one generic `mcp_call`, so read-only MCP cannot be told apart from a side-effecting one.
-- The allowlist is by **tool name** (`PLANNER_ALLOWED_TOOLS` in `src/types.ts`). Besides file/network reads it now carries the read-only memory lookups `topic_search` / `topic_open` / `topic_history`; `topic_save` / `topic_observe` and every write-side tool stay denied. `bash` stays denied too: a read-only command allowlist is leaky (`git -c`, `rg --pre`, `find -exec`), so a real fix is a separate argv-only read-only tool rather than opening the shell.
+- `mcp_call` stays denied in the planner role: the tool definition at `tools/pre-execute` carries no `readOnlyHint` (`ToolSchema` has only name/description/parameters), and this install folds MCP servers into one generic `mcp_call`, so read-only MCP cannot be told apart from a side-effecting one; `mcp_list` (the read-only catalog) is allowed.
+- The boundary is "does not run the work", not "read-only" (`src/policy.ts`): reading everything (files / web / session log / memory / `git_inspect`), writing long-term memory (`topic_save` / `topic_observe`), `todo_write`, `ask_user_question`, `present`, and `orchestrator_handoff` are allowed; `bash` / `pwsh` / `terminal_*` / `codemode`, `write` / `edit` / `apply_patch` / `office_*`, `subagent` / `use_agent` / `ask_agent` / `send_message`, `workflow*` / `cron_*` / `schedule_*` / `plugin_manager` / goal mutations are denied. An unlisted tool defaults to denied, so a new tool must be classified by hand instead of leaking in. The table also checks **arguments**: `working_directory` rejects a `cd`; `topic_observe` requires kind decision/finding/constraint/question and ≤ 1000 characters; `topic_save` requires status draft/stable/deprecated, conclusion ≤ 8000 characters, and ≤ 12 triggers.
+- **Read-only git tool** `git_inspect` (`src/git-inspect.ts`): takes an argv array and spawns it without a shell; subcommands are status / log / diff / show / blame / rev-parse / ls-files / ls-tree / grep / describe / shortlog / cat-file (-p/-t) / for-each-ref plus `branch` listing; `-c`, `-C`, `--exec-path`, `--output`, `--ext-diff`, `--textconv`, and `git branch -D` are rejected per argument. It uses a fixed git binary, injects `core.fsmonitor=` / `core.hooksPath=/dev/null` / `diff.external=` / `core.pager=cat` and `GIT_OPTIONAL_LOCKS=0` to close the repository-config seams, and requires cwd to stay inside the workspace. It can look, not build, test, stage, or commit.
 - No TUI settings page ships with DSH; `/orchestrator config` is the surface there.
 - Desktop/TUI: the plugin works anywhere the Host plugin loads, but each profile needs its own `dsh plugin add` + config entry.
 

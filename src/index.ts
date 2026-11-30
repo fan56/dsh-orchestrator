@@ -34,9 +34,11 @@ import type { Config as OrchestratorConfig } from './config.js'
 import { nextReviewRound, roleEvent, roleProjectionDefinition, sameSelection } from './projection.js'
 import { baseValues, resolveValues } from './workspace.js'
 import type { ConfigValues, RouteValues } from './workspace.js'
-import { PLAN_MAX_CHARS, PLANNER_ALLOWED_TOOLS, ROLE_RECORD } from './types.js'
+import { PLAN_MAX_CHARS, ROLE_RECORD } from './types.js'
 import type { Role, RoleEvent, RoleSelection, RoleUnitState } from './types.js'
 import { NOTICES, executorSection, plannerSection } from './prompts.js'
+import { plannerDenialReason } from './policy.js'
+import { gitInspectTool } from './git-inspect.js'
 import type { AskUserQuestionAnswerItem, AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
 import type { LlmCatalog, WizardValues } from './wizard.js'
 import { modelQuestions, opsFromAnswers, parseRoutePick, pick, routeQuestions } from './wizard.js'
@@ -339,12 +341,12 @@ export default class Orchestrator extends Service {
       }
     })
 
-    const plannerDenial = (exec: { agent?: Agent, name: string }): string | undefined => {
+    const plannerDenial = (exec: { agent?: Agent, name: string, arguments?: unknown }): string | undefined => {
       const agent = exec.agent
       if (agent === undefined || depthOf(agent.session) !== 0) return undefined
       const role = this.stepRole.get(agent.session) ?? this.state(agent.session).role
-      if (role !== 'planner' || PLANNER_ALLOWED_TOOLS.has(exec.name)) return undefined
-      return `The planner role is read-only: "${exec.name}" is denied. Allowed: ${[...PLANNER_ALLOWED_TOOLS].join(', ')}. Explore, then call ${HANDOFF}(plan) to hand the work to the executor, or answer the user.`
+      if (role !== 'planner') return undefined
+      return plannerDenialReason(exec.name, exec.arguments)
     }
     ctx.on('tools/pre-execute', async (exec, next) => {
       const reason = plannerDenial(exec)
@@ -411,6 +413,14 @@ export default class Orchestrator extends Service {
         return { reviewRound: event.reviewRound, truncated }
       },
     }), {
+      when: ({ agent, modelSelection }) => depthOf(agent.session) === 0 && (
+        this.state(agent.session).role === 'planner'
+        || modelSelection.provider === ROUTE
+        || this.pendingActivate.has(agent.session)
+      ),
+    })
+
+    ctx.tools.register(gitInspectTool, {
       when: ({ agent, modelSelection }) => depthOf(agent.session) === 0 && (
         this.state(agent.session).role === 'planner'
         || modelSelection.provider === ROUTE
