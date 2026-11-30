@@ -162,3 +162,26 @@ test('the projection publishes a client view: wire schema, host-only fields drop
   assert.doesNotThrow(() => wire.viewSchema.parse(view))
   assert.throws(() => wire.viewSchema.parse({ ...view, role: 'nonsense' }))
 })
+
+test('a tool call that only extends the host-only bash ids keeps the same client view', () => {
+  const wire = roleProjectionDefinition.wire
+  let state = fold([roleEv({ role: 'executor', reason: 'handoff', plan: '# p', notes: null, reviewRound: 0, prev: 'planner', selection: EXECUTOR })])
+  state = roleProjectionDefinition.apply(state, ev('step/start', { turn: 1, step: 1 }))
+  const stepView = wire.view(state)
+  const beforeCall = state
+  state = roleProjectionDefinition.apply(state, ev('tool/call', { turn: 1, step: 1, name: 'bash', callId: 'c1' }))
+  // The fold changed (bashCallIds grew) but nothing the client renders did.
+  assert.notEqual(state, beforeCall)
+  assert.equal(wire.view(state), stepView)
+})
+
+test('counters describe the current activation: activate resets them and off is not a switch', () => {
+  let state = fold([roleEv({ role: 'planner', reason: 'activate', plan: null, notes: null, reviewRound: 0, prev: null, selection: PLANNER })])
+  state = fold([roleEv({ role: 'executor', reason: 'handoff', plan: '# p', notes: null, reviewRound: 0, prev: 'planner', selection: EXECUTOR })], state)
+  assert.equal(state.switches, 1)
+  state = fold([roleEv({ role: null, reason: 'off', plan: null, notes: null, reviewRound: 0, prev: 'executor', selection: PLANNER })], state)
+  assert.equal(state.switches, 1)
+  state = fold([roleEv({ role: 'planner', reason: 'activate', plan: null, notes: null, reviewRound: 0, prev: null, selection: PLANNER })], state)
+  assert.equal(state.switches, 0)
+  assert.deepEqual(state.history.map(entry => entry.reason), ['activate'])
+})

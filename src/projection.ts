@@ -115,16 +115,42 @@ export const orchestratorViewSchema = roleUnitStateObject.omit({
 /**
  * Memoized `state → view`. The registry compares consecutive views with
  * `Object.is`, so an object-valued view must reuse its reference while the
- * state is unchanged, or the dock re-renders on every unrelated session event.
+ * content the client can see is unchanged. A new state object is not a new
+ * view: `tool/call` only appends to the host-only `bashCallIds`, and
+ * `step/start` resets it, so reusing by content keeps the dock from receiving
+ * the plan again on every executor tool call.
  */
 const viewCache = new WeakMap<RoleUnitState, OrchestratorView>()
+/** Last view handed out, for the content comparison (equal views may differ in identity). */
+let lastView: OrchestratorView | undefined
+
+function sameView(left: OrchestratorView, right: OrchestratorView): boolean {
+  return left.role === right.role
+    && left.reason === right.reason
+    && left.plan === right.plan
+    && left.planTruncated === right.planTruncated
+    && left.notes === right.notes
+    && left.reviewRound === right.reviewRound
+    && left.prev === right.prev
+    && left.consecutiveFailures === right.consecutiveFailures
+    && left.executorSteps === right.executorSteps
+    && left.switches === right.switches
+    && sameSelection(left.selection, right.selection)
+    && left.history.length === right.history.length
+    && left.history.every((entry, index) => {
+      const other = right.history[index]
+      return other !== undefined && entry.role === other.role && entry.reason === other.reason && entry.at === other.at
+    })
+}
 
 export function orchestratorView(state: RoleUnitState): OrchestratorView {
   const cached = viewCache.get(state)
   if (cached !== undefined) return cached
   const { bashCallIds: _hostOnly, ...view } = state
-  viewCache.set(state, view)
-  return view
+  const reused = lastView !== undefined && sameView(lastView, view) ? lastView : view
+  viewCache.set(state, reused)
+  lastView = reused
+  return reused
 }
 
 export const roleProjectionDefinition = {
@@ -164,8 +190,13 @@ export const roleProjectionDefinition = {
       // Whole-value replace: build the state from the record alone, so an
       // absent optional field (`planTruncated`) is cleared instead of leaking
       // from the previous plan, and the log counters restart at zero.
-      const switches = state.switches + (record.prev !== null && record.prev !== record.role ? 1 : 0)
-      const history = [...state.history, { role: record.role, reason: record.reason, at: event.time }].slice(-20)
+      // Counters and the timeline describe the current activation: a fresh
+      // activation starts them over, and a transition from or to `null` (off,
+      // activate) is not a role switch.
+      const activating = record.role !== null && (record.reason === 'activate' || record.prev === null)
+      const switched = record.prev !== null && record.role !== null && record.prev !== record.role
+      const switches = activating ? 0 : state.switches + (switched ? 1 : 0)
+      const history = [...(activating ? [] : state.history), { role: record.role, reason: record.reason, at: event.time }].slice(-20)
       return {
         role: record.role,
         reason: record.reason,

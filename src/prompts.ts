@@ -115,6 +115,7 @@ ${notes}
 
 /** One-line notices injected as user-role messages with a plugin source. */
 export const NOTICES = {
+  handoff: 'Handoff accepted — you are the executor now. Carry out the plan above, step by step, and report back with no tool call when it is done. Do not re-summarize the planner\'s steps.',
   review: 'Executor stopped. Review what it did against the plan: hand back with notes (orchestrator_handoff) or report to the user.',
   progress: (steps: number) => `Progress review: the executor has run ${steps} steps. Review, then hand back with notes (orchestrator_handoff) or report to the user.`,
   failures: (count: number) => `The executor hit ${count} consecutive tool failures. Review, then hand back with notes (orchestrator_handoff) or report to the user.`,

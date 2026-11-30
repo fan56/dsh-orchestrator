@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Orchestrator",
-    "description": "Planner → executor → review loop as one Orchestrator model: the planner explores read-only and writes the plan, the executor does the work, and the planner reviews. Configure both routes and the loop limits on this page; then pick Orchestrator in the model picker or run /orchestrator on.",
+    "description": "Planner → executor → review loop as one Orchestrator model: the planner explores and writes the plan (reads everything, writes long-term memory, runs no shell or file write), the executor does the work, and the planner reviews. Configure both routes and the loop limits on this page; then pick Orchestrator in the model picker or run /orchestrator on.",
     "detail": "README.md"
   }
 }

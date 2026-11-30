@@ -37,11 +37,23 @@ const FORBIDDEN = [
   /^--exec-path(=|$)/,
   /^-C$/,
   /^--output(=|$)/,
-  /^-O$/,
-  /^--open-files-in-pager(=|$)/,
+  // `-O<tool>` and its long forms run a pager/helper: `git grep -Osh -c '…'`
+  // executes a command. Match the attached form too (`-Oecho …`), and the
+  // `--open-files-in-pager` abbreviation `--open-files`.
+  /^-O/,
+  /^--open/,
   /^--ext-diff$/,
   /^--textconv$/,
+  // Read an arbitrary file instead of the repository's objects.
+  /^--contents(=|$)/,
+  /^--no-index$/,
 ]
+
+/** Arguments that name a path: a leading `/`, `~`, or a `..` segment escapes the repo. */
+const OUTSIDE = /^(?:\/|~|\.\.(?:\/|$))|\/\.\.(?:\/|$)/
+
+/** Subcommands whose diff machinery can be pointed at an external program. */
+const DIFF_SUBCOMMANDS = new Set(['diff', 'log', 'show', 'whatchanged'])
 
 /** `cat-file` stays on the two display modes. */
 const CAT_FILE_OK = /^(-p|-t|--batch-check=)/
@@ -85,6 +97,12 @@ export function validateGitArgs(args: readonly string[]): string | undefined {
     const forbidden = FORBIDDEN.find(test => test.test(arg))
     if (forbidden !== undefined) return `"${arg}" writes files or loads configuration; not allowed`
   }
+  for (const arg of args) {
+    if (arg.startsWith('-')) continue
+    if (OUTSIDE.test(arg)) {
+      return `"${arg}" points outside the repository; path arguments must stay inside it`
+    }
+  }
   if (sub === 'cat-file') {
     const mode = args[1]
     if (mode === undefined || !CAT_FILE_OK.test(mode)) return 'git cat-file is limited to -p and -t'
@@ -118,26 +136,29 @@ export async function insideWorkspace(root: string, cwd: string | undefined): Pr
 export async function runGitInspect(args: GitInspectArgs, root: string): Promise<GitInspectResult> {
   const cwd = await insideWorkspace(root, args.cwd)
   const git = await gitBinary()
+  const [sub, ...rest] = args.args
   const argv = [
     '-c', 'core.fsmonitor=',
     '-c', 'core.hooksPath=/dev/null',
     '-c', 'core.pager=cat',
-    '-c', 'diff.external=',
-    ...args.args,
+    sub as string,
+    // A repository can configure an external diff or a textconv helper; these
+    // flags override that configuration for the commands that diff. (Setting
+    // `-c diff.external=` here instead would make every `git diff` fail: the
+    // empty program is still treated as configured.)
+    ...(DIFF_SUBCOMMANDS.has(sub as string) ? ['--no-ext-diff', '--no-textconv'] : []),
+    ...rest,
   ]
   const timeout = Math.min(args.timeoutMs ?? DEFAULT_TIMEOUT, DEFAULT_TIMEOUT)
+  // A GIT_EXTERNAL_DIFF exported into the harness environment would run for
+  // every diff; drop it (the flags above already cover the config seam).
+  const env: NodeJS.ProcessEnv = { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0', GIT_PAGER: 'cat', PAGER: 'cat', NO_COLOR: '1' }
+  delete env.GIT_EXTERNAL_DIFF
   return await new Promise<GitInspectResult>((resolveRun, rejectRun) => {
     const child = spawn(git, argv, {
       cwd,
       shell: false,
-      env: {
-        ...process.env,
-        GIT_OPTIONAL_LOCKS: '0',
-        GIT_TERMINAL_PROMPT: '0',
-        GIT_PAGER: 'cat',
-        PAGER: 'cat',
-        NO_COLOR: '1',
-      },
+      env,
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout,
       killSignal: 'SIGKILL',

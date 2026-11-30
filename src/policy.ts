@@ -149,18 +149,20 @@ const WHY_OF = new Map<string, string>(
   PLANNER_DENIED_GROUPS.flatMap(group => group.tools.map(tool => [tool, group.why] as const)),
 )
 
-const ALLOWED = `Allowed: ${[...PLANNER_ALLOWED_TOOLS].join(' / ')}`
-
-/** Why `name` (called with `args`) is denied for the planner, or undefined. */
+/**
+ * Why `name` (called with `args`) is denied for the planner, or undefined.
+ *
+ * The message stays short: the planner prompt already renders the same
+ * allowlist (from this table), so repeating ~50 names on every denial only
+ * spends tokens and buries the reason.
+ */
 export function plannerDenialReason(name: string, args?: unknown): string | undefined {
   const check = PLANNER_ALLOWED.get(name)
   if (check === undefined && !PLANNER_ALLOWED.has(name)) {
-    const why = WHY_OF.get(name)
-    const reason = why ?? 'is not on the planner allowlist'
-    return `The planner role does not run the work: "${name}" ${reason}. `
-      + 'Read anything (files, git state, web, session log, long-term memory) and write memory with topic_save / topic_observe; '
-      + `shell commands, file writes, and other agents belong to the executor. ${ALLOWED}. `
-      + 'Then answer the user, or call orchestrator_handoff(plan) to hand the work over.'
+    const why = WHY_OF.get(name) ?? 'is not on the planner allowlist'
+    return `The planner role does not run the work: "${name}" ${why}. `
+      + 'Read anything (files, git with git_inspect, web, session log, long-term memory), record memory with topic_save / topic_observe, '
+      + 'then hand the work to the executor with orchestrator_handoff(plan).'
   }
   const detail = check?.(args)
   if (detail === undefined) return undefined

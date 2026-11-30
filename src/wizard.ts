@@ -80,7 +80,7 @@ export function routeQuestions(catalog: LlmCatalog, current: WizardValues, heade
     {
       id: 'planner-route',
       header,
-      question: 'Planner（只读规划 + 复核）用哪个模型？',
+      question: 'Planner（规划 + 复核）用哪个模型？',
       detail: [
         `${CURRENT}：${routeText(current.planner)}`,
         '选 provider 后下一页选模型；也可 Other 直接输入 provider/model。',

@@ -3,7 +3,7 @@
  *
  * A `orchestrator/role` log event + session projection records the current
  * role (planner | executor | inactive). The plugin switches the role at the
- * step boundary (`agent/pre-step`), enforces the planner's read-only rule at
+ * step boundary (`agent/pre-step`), enforces the planner's capability rule at
  * `tools/pre-execute`, renders the role prompt as a system-prompt section, and
  * returns control to the planner on `agent/turn-stopping`.
  *
@@ -344,6 +344,11 @@ export default class Orchestrator extends Service {
     const plannerDenial = (exec: { agent?: Agent, name: string, arguments?: unknown }): string | undefined => {
       const agent = exec.agent
       if (agent === undefined || depthOf(agent.session) !== 0) return undefined
+      // `??` is deliberate: `stepRole` records `null` for a step that began
+      // while the loop was inactive, and falling back to the live role keeps
+      // the very first activation step denied (its prompt already carries the
+      // planner section). A recorded `planner` still wins after a handoff, so
+      // a write in the same assistant message stays denied.
       const role = this.stepRole.get(agent.session) ?? this.state(agent.session).role
       if (role !== 'planner') return undefined
       return plannerDenialReason(exec.name, exec.arguments)
@@ -410,6 +415,10 @@ export default class Orchestrator extends Service {
           selection: executor,
         })
         this.adapter.setRole(agent.session, 'executor', this.routesOf(values))
+        // The step that follows continues the same assistant message, so the
+        // role switch needs a user-side anchor: without it a model can read the
+        // handoff as the planner's own last sentence and answer as the planner.
+        agent.steer(notice(NOTICES.handoff))
         return { reviewRound: event.reviewRound, truncated }
       },
     }), {

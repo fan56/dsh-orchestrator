@@ -53,7 +53,7 @@ window.__ModuleLoader__.load({
         panelDesc: '改动保存后立即生效，无需重启。',
         summaryUnconfigured: '未配置 planner / executor',
         intro: '规划用强模型、执行用便宜模型；角色随步骤自动切换，模型徽章始终显示 Orchestrator。',
-        plannerTitle: 'Planner（只读规划 + 复核）',
+        plannerTitle: 'Planner（规划 + 复核）',
         plannerDesc: '写工具被拒：只探索、写计划，再用 orchestrator_handoff 交接。',
         executorTitle: 'Executor（执行计划）',
         executorDesc: '照计划干活，完成后交回 planner 复核。',
@@ -137,7 +137,7 @@ window.__ModuleLoader__.load({
         panelDesc: 'Changes apply on save; no restart needed.',
         summaryUnconfigured: 'planner / executor not configured',
         intro: 'Plan with the strong model, execute with the cheap one. Roles switch per step while the badge stays Orchestrator.',
-        plannerTitle: 'Planner (read-only plan + review)',
+        plannerTitle: 'Planner (plan + review)',
         plannerDesc: 'Write tools are denied: explore, write the plan, hand off with orchestrator_handoff.',
         executorTitle: 'Executor (carries out the plan)',
         executorDesc: 'Does the work, then hands back to the planner for review.',
@@ -1029,17 +1029,25 @@ window.__ModuleLoader__.load({
     /** The browser plugin. */
     /** ------------------------------------------------------------------ dock */
 
-    /** Parse the numbered steps out of the plan's `## Steps` section. */
+    /**
+     * Parse the numbered steps out of the plan's `## Steps` section.
+     * Only `1.` / `1)` items count: sub-bullets belong to the step above them,
+     * and a fenced block is content, not structure. The original number is kept
+     * so the dock shows the plan's own numbering.
+     */
     function planSteps(plan) {
       if (typeof plan !== 'string' || plan === '') return []
       const out = []
       let inSteps = false
+      let fenced = false
       for (const line of plan.split('\n')) {
+        if (/^\s*```/.test(line)) { fenced = !fenced; continue }
+        if (fenced) continue
         if (/^##\s+steps\b/i.test(line)) { inSteps = true; continue }
         if (inSteps && /^##\s/.test(line)) { inSteps = false; continue }
         if (!inSteps) continue
-        const match = /^\s*(?:\d+\.|[-*+])\s+(.+)$/.exec(line)
-        if (match) out.push(match[1])
+        const match = /^\s*(\d+)[.)]\s+(.+)$/.exec(line)
+        if (match) out.push({ no: parseInt(match[1], 10), text: match[2] })
       }
       return out
     }
@@ -1084,6 +1092,7 @@ window.__ModuleLoader__.load({
 .dsh-orc-chip{flex:none;border-radius:999px;padding:1px 8px;font-size:11px;line-height:16px;font-weight:500}
 .dsh-orc-chip[data-role="planner"]{background:color-mix(in srgb,var(--dsw-alias-state-info-primary) 14%,transparent);color:var(--dsw-alias-state-info-primary)}
 .dsh-orc-chip[data-role="executor"]{background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 14%,transparent);color:var(--dsw-alias-state-success-primary)}
+.dsh-orc-chip[data-role="off"]{background:color-mix(in srgb,currentColor 10%,transparent);opacity:.72}
 .dsh-orc-metric{flex:none;color:var(--dsw-alias-label-primary-dimmed);font-variant-numeric:tabular-nums;line-height:20px}
 .dsh-orc-metric[data-warn="1"]{color:var(--dsw-alias-state-error-primary)}
 .dsh-orc-model{min-width:0;margin-left:auto;color:var(--dsw-alias-label-tertiary);text-overflow:ellipsis;white-space:nowrap;overflow:hidden;max-width:40%;line-height:20px}
@@ -1171,11 +1180,8 @@ window.__ModuleLoader__.load({
         switches > 0
           ? h('span', {
               className: 'dsh-orc-switch',
-              role: 'button',
-              tabIndex: 0,
               title: t('timeline'),
               onClick: (event) => { event.stopPropagation(); setOpen(true) },
-              onKeyDown: (event) => { if (event.key === 'Enter' || event.key === ' ') { event.stopPropagation(); setOpen(true) } },
             }, t('switches', { count: String(switches) }))
           : null,
         chevron(open)),
@@ -1186,9 +1192,9 @@ window.__ModuleLoader__.load({
               h('span', { className: 'dsh-orc-heading' }, t('plan')),
               steps.length === 0
                 ? h('span', { className: 'dsh-orc-empty' }, t('emptyPlan'))
-                : steps.map((text, index) => h('div', { key: `s${index}`, className: 'dsh-orc-step' },
-                  h('span', { className: 'dsh-orc-stepNo' }, `${index + 1}.`),
-                  h('span', null, text)))),
+                : steps.map((step, index) => h('div', { key: `s${index}`, className: 'dsh-orc-step' },
+                  h('span', { className: 'dsh-orc-stepNo' }, `${step.no}.`),
+                  h('span', null, step.text)))),
             raw.planTruncated === true ? h('span', { className: 'dsh-orc-empty' }, t('truncated')) : null,
             raw.notes === null || raw.notes === undefined
               ? null
@@ -1201,7 +1207,7 @@ window.__ModuleLoader__.load({
                 ? h('span', { className: 'dsh-orc-empty' }, t('emptyTimeline'))
                 : history.map((item, index) => h('div', { key: `h${index}`, className: 'dsh-orc-row', ...(index === history.length - 1 ? { 'data-last': '1' } : {}) },
                   h('span', { className: 'dsh-orc-time' }, clockOf(item.at)),
-                  h('span', { className: 'dsh-orc-chip', 'data-role': item.role ?? 'planner' }, t(REASON_KEYS[item.reason] ?? 'reasonUser'))))),
+                  h('span', { className: 'dsh-orc-chip', 'data-role': item.role ?? 'off' }, t(REASON_KEYS[item.reason] ?? 'reasonUser'))))),
             h('div', { className: 'dsh-orc-route' },
               h('span', null, t('current')),
               h('span', { className: 'dsh-orc-routeValue' }, model === '' ? t('unavailable') : model)))
@@ -1305,7 +1311,7 @@ window.__ModuleLoader__.load({
       ctx.effect(() => ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
         name: 'conversation.input.dock',
         id: 'orchestrator',
-        order: 20,
+        order: 15,
         locale: NS,
       }, OrchestratorDock)), 'dsh-orchestrator: orchestrator dock')
     }

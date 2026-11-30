@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Orchestrator",
-    "description": "把 planner → executor → review 循环包装成一个 Orchestrator 模型：planner 只读探索并写计划，executor 按计划干活，planner 复核。在这里配置两条路由和循环阈值，然后在模型选择器里选 Orchestrator，或运行 /orchestrator on。",
+    "description": "把 planner → executor → review 循环包装成一个 Orchestrator 模型：planner 探索并写计划（可读一切、可写长期记忆，不跑 shell、不写文件），executor 按计划干活，planner 复核。在这里配置两条路由和循环阈值，然后在模型选择器里选 Orchestrator，或运行 /orchestrator on。",
     "detail": "README.zh.md"
   }
 }

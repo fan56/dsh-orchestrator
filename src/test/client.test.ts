@@ -31,7 +31,7 @@ interface Mod {
     effortIds: (model: unknown) => string[]
     modelOf: (groups: unknown, provider: string, model: string) => unknown
     dictionaries: Record<string, Record<string, string>>
-    planSteps: (plan: unknown) => string[]
+    planSteps: (plan: unknown) => { no: number, text: string }[]
     modelLabel: (selection: unknown) => string
     REASON_KEYS: Record<string, string>
     clockOf: (at: unknown) => string
@@ -331,7 +331,8 @@ describe('sidebar panel', () => {
   it('adds the conversation dock with a stable id, so one conversation renders one strip', () => {
     const dock = registered().dock
     assert.equal(dock?.options.id, 'orchestrator')
-    assert.equal(dock?.options.order, 20)
+    // 0 todo, 10 goal, 20 queue: the orchestrator strip sits between goal and queue.
+    assert.equal(dock?.options.order, 15)
     assert.equal(dock?.options.locale, __test.NS)
   })
 
@@ -445,11 +446,22 @@ describe('per-workspace layer', () => {
 })
 
 describe('orchestrator dock helpers', () => {
-  it('reads only the numbered steps from the plan Steps section', () => {
-    const plan = '# T\n## Goal\ntext\n## Steps\n1. do a — verify: x\n2. do b\n\n- aside\n## Acceptance criteria\n- ok'
-    assert.deepEqual(__test.planSteps(plan), ['do a — verify: x', 'do b', 'aside'])
+  it('reads only the numbered steps from the plan Steps section, keeping their numbers', () => {
+    const plan = '# T\n## Goal\ntext\n## Steps\n1. do a — verify: x\n2. do b\n   - a sub-bullet of step 2\n\n- aside\n## Acceptance criteria\n- ok'
+    assert.deepEqual(__test.planSteps(plan), [
+      { no: 1, text: 'do a — verify: x' },
+      { no: 2, text: 'do b' },
+    ])
     assert.deepEqual(__test.planSteps(null), [])
     assert.deepEqual(__test.planSteps('no steps here'), [])
+  })
+
+  it('keeps the plan numbering when it does not start at 1 and ignores fenced blocks', () => {
+    const plan = '## Steps\n3. third\n```sh\n9. not a step\n```\n4) fourth'
+    assert.deepEqual(__test.planSteps(plan), [
+      { no: 3, text: 'third' },
+      { no: 4, text: 'fourth' },
+    ])
   })
 
   it('labels the route model with its effort and nothing else', () => {
