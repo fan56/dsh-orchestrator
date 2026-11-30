@@ -83,7 +83,8 @@ Planner and executor on the same provider+model+effort means *nothing to orchest
 ## Limits
 
 - Two roles only; the planner doubles as the reviewer. No parallel executors.
-- MCP tools stay denied in the planner role: dsh does not expose `readOnlyHint` at `tools/pre-execute`, so read-only MCP cannot be distinguished from a side-effecting one.
+- MCP tools stay denied in the planner role: the tool definition at `tools/pre-execute` carries no `readOnlyHint` (`ToolSchema` has only name/description/parameters), and this install folds MCP servers into one generic `mcp_call`, so read-only MCP cannot be told apart from a side-effecting one.
+- The allowlist is by **tool name** (`PLANNER_ALLOWED_TOOLS` in `src/types.ts`). Besides file/network reads it now carries the read-only memory lookups `topic_search` / `topic_open` / `topic_history`; `topic_save` / `topic_observe` and every write-side tool stay denied. `bash` stays denied too: a read-only command allowlist is leaky (`git -c`, `rg --pre`, `find -exec`), so a real fix is a separate argv-only read-only tool rather than opening the shell.
 - No TUI settings page ships with DSH; `/orchestrator config` is the surface there.
 - Desktop/TUI: the plugin works anywhere the Host plugin loads, but each profile needs its own `dsh plugin add` + config entry.
 

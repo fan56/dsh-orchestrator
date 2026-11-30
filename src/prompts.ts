@@ -12,7 +12,8 @@ Two roles alternate on this session: a PLANNER (read-only; plans and reviews) an
 
 /** The allowlist as one sentence; kept in step with `PLANNER_ALLOWED_TOOLS`. */
 const PLANNER_TOOLS = `You are read-only in this role: every tool outside the allowlist is denied. Allowed: ${[...PLANNER_ALLOWED_TOOLS].join(' / ')}.
-Do not probe a denied tool: the denial lands in the transcript and misleads the executor. Plan the work instead.`
+Do not probe a denied tool: the denial lands in the transcript and misleads the executor. Plan the work instead.
+\`grep\` / \`glob\` can exit 2 because a directory inside the search root is unreadable (macOS caches, mode-000 fixtures); that is not a missing match. Narrow the path (or the \`include\` glob) and retry instead of concluding the code is absent.`
 
 const PLAN_FORMAT = `### Plan format (markdown, starts with a \`# \` heading, ≤ 60 lines and ≤ ${PLAN_MAX_CHARS} characters — longer plans are cut)
 \`\`\`md

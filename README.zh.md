@@ -83,7 +83,8 @@ planner 和 executor 用同一个 provider+model+effort 意味着**没有可编�
 ## 限制
 
 - 只有两个角色；planner 兼任复核者。没有并行 executor。
-- planner 角色下 MCP 工具一律拒绝：dsh 在 `tools/pre-execute` 不暴露 `readOnlyHint`，无法区分只读 MCP 和有副作用的 MCP。
+- planner 角色下 MCP 工具一律拒绝：dsh 在 `tools/pre-execute` 的 tool 定义里没有 `readOnlyHint`（`ToolSchema` 只有 name/description/parameters），而且本安装把 MCP 收成一个通用 `mcp_call`，无法按名字区分只读与有副作用。
+- 白名单按**工具名**判定（`src/types.ts` 的 `PLANNER_ALLOWED_TOOLS`）。除文件/网络读之外，只读的记忆检索 `topic_search` / `topic_open` / `topic_history` 在列；`topic_save` / `topic_observe` 与所有写侧工具拒绝。`bash` 仍拒绝：可以加「只读命令白名单」，但 `git -c`、`rg --pre`、`find -exec` 这类逃逸收不干净，真要做应另开一个 argv-only 的只读封装工具。
 - DSH 不附带 TUI 设置页；那里的入口是 `/orchestrator config`。
 - Desktop/TUI：只要 Host 插件能加载就能用，但每个 profile 需要各自的 `dsh plugin add` 和 config 条目。
 

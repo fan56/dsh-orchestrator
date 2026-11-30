@@ -38,3 +38,13 @@ test('Config(...) accepts the enabled flag and numeric overrides from YAML', () 
   assert.equal(config.executor.model.get(), 'glm-5.3-flash')
   assert.equal(config.maxReviewRounds.get(), 2)
 })
+
+test('the planner allowlist carries the read-only topics-memory tools and not their writers', async () => {
+  const { PLANNER_ALLOWED_TOOLS } = await import('../types.js')
+  for (const name of ['topic_search', 'topic_open', 'topic_history']) {
+    assert.ok(PLANNER_ALLOWED_TOOLS.has(name), `${name} must be allowed`)
+  }
+  for (const name of ['topic_save', 'topic_observe', 'bash', 'write', 'edit']) {
+    assert.ok(!PLANNER_ALLOWED_TOOLS.has(name), `${name} must stay denied`)
+  }
+})
