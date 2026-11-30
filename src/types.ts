@@ -49,7 +49,7 @@ export interface RoleEvent {
   selection: RoleSelection | null
 }
 
-/** One folded role transition, kept for the dock's timeline. */
+/** One folded role transition, kept for diagnostics (the transcript timeline reads records directly). */
 export interface RoleTransition {
   role: Role | null
   reason: RoleReason

@@ -72,8 +72,9 @@ planner 和 executor 用同一个 provider+model+effort 意味着**没有可编�
 ## 工作原理
 
 - **状态**：每次角色切换写一条 `orchestrator/role` 形态的 **plugin record**（`plugin:dsh-orchestrator/role`，`ignorable: true`，`appendPluginRecord`）。这一点很关键：harness 用自己生成的 event catalog 校验会话日志，仓库外的 `SessionEventMap` 成员会让用过循环的会话变成不可读（"unknown event type … refusing to interpret the log"）；plugin record 会被保留、可跳过、可重载。
-- **投影**：`dsh-session-projection` 把 record 与 `step/start` / `tool/call` / `tool/result` 折叠成角色、计划、复核轮次、executor 步数、连续失败数，以及 `switches` 和最近 20 条 `history`（状态条与时间线用）——压缩安全、重载安全、fork 安全（fork 的子代理会复制父日志，所以每个 hook 都检查 `delegationDepth === 0`）。投影版本号随之升到 2，旧缓存行按版本失配自动从日志重折。
-- **状态条**（`conversation.input.dock`，id `orchestrator`）：输入框上方常驻一行——角色 chip、复核轮次、executor 步数、失败数、当前模型、切换次数、展开箭头；点开后是计划步骤、复核备注与角色切换时间线。`role === null` 时整条不渲染，未激活的会话完全不受影响。
+- **投影**：`dsh-session-projection` 把 record 与 `step/start` / `tool/call` / `tool/result` 折叠成角色、计划、复核轮次、executor 步数、连续失败数，以及 `switches` 和最近 20 条 `history`（保留作诊断；transcript 时间线直接读 record）——压缩安全、重载安全、fork 安全（fork 的子代理会复制父日志，所以每个 hook 都检查 `delegationDepth === 0`）。投影版本号随之升到 2，旧缓存行按版本失配自动从日志重折。
+- **状态条**（`conversation.input.dock`，id `orchestrator`）：输入框上方常驻一行——角色 chip、复核轮次、executor 步数、失败数、当前模型、切换次数、展开箭头；点开后是计划步骤与复核备注。`role === null` 时整条不渲染，未激活的会话完全不受影响。
+- **时间线**（transcript）：每次角色切换由客户端 `uiConversation.events` 把 `plugin:dsh-orchestrator/role` record 折叠成一条独立节点，按日志 seq 排在对话流里，与助手消息交错；交接、进度复核、复核备注可回看，重载后仍在。不走投影，未激活的会话 transcript 不受影响。
 - **步边界**（`agent/pre-step`）：为当前步选角色并发出提示——真实用户消息从任何角色重置回 planner；工具失败和步数上限把控制权交回 planner。
 - **路由**（虚拟路由的 `LlmAdapter`）：整个循环期间会话一直选中 `dsh-orchestrator/orchestrator`，所以徽章始终显示 *Orchestrator*。适配器把每个请求转发给当前角色的真实路由（含 planner 的 effort），`session-title` / `compaction` 请求回落到 planner。角色按请求解析，因此交接和复核返回都不需要 `agent.model.select()`，也不浪费一步。
 - **容量**：`resolveModel()` 暴露 planner 的能力，但收紧到两条路由里更小的上下文窗口和输出上限，这样无论当前谁在跑，循环的压缩阈值都成立。

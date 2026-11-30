@@ -37,6 +37,9 @@ window.__ModuleLoader__.load({
     const GLOBAL_SCOPE = '__global__'
     /** Browser-local memory of the last scope this user edited. */
     const SCOPE_KEY = 'dsh.orchestrator.scope'
+    /** Record type written by the host half on every role change. */
+    const ROLE_RECORD = 'plugin:dsh-orchestrator/role'
+
     /** Host clamps the same values in the loop; these are the documented bounds. */
     const LIMITS = {
       executorStepCap: { min: 5, max: 500, fallback: 30, label: 'stepCapShort' },
@@ -1053,6 +1056,11 @@ window.__ModuleLoader__.load({
       return out
     }
 
+    /** Chip row for one plan: the numbered step titles only. Reuses `planSteps`. */
+    function stepChips(plan) {
+      return planSteps(plan)
+    }
+
     /** `model · effort`, or '' when the projection carries no route. */
     function modelLabel(selection) {
       if (!selection || typeof selection !== 'object') return ''
@@ -1074,7 +1082,7 @@ window.__ModuleLoader__.load({
       'model-changed': 'reasonModel',
     }
 
-    /** Clock time (host local) of one folded transition. */
+    /** Clock time (host local) of one event (epoch ms). */
     function clockOf(at) {
       if (typeof at !== 'number' || !Number.isFinite(at)) return ''
       const date = new Date(at)
@@ -1082,7 +1090,114 @@ window.__ModuleLoader__.load({
       return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
     }
 
+    /** Reason transitions the timeline row describes; equal roles are folded away by `match`. */
+    function roleText(role, t) {
+      return t(role === 'executor' ? 'roleExecutor' : 'rolePlanner')
+    }
+
+    /**
+     * One role-switch row in the transcript: built from each plugin role record
+     * with a changed role. Each event owns its own Context (id = seq), so one
+     * row per switch; replays use the same seq and keep their position.
+     *
+     * `groupTree: 'turn'` keeps the row inside its Turn but outside the Turn's
+     * process disclosure, like the official turn-error / turn-max-tokens rows.
+     * The records land between an executor step's tool calls, so an absent
+     * groupTree would join the surrounding step run and vanish with the
+     * completed Turn's folded process.
+     */
+    const timelineDefinition = {
+      kind: 'orchestrator-role',
+      target: 'chat',
+      match(event) {
+        if (event.type !== ROLE_RECORD) return null
+        const data = event.data
+        if (data === null || typeof data !== 'object') return null
+        if (data.prev === data.role) return null
+        return { id: String(event.seq), role: 'start' }
+      },
+      start(context, match) {
+        const data = match.event.data
+        const selection = data.selection !== null && typeof data.selection === 'object' ? data.selection : {}
+        const model = typeof selection.model === 'string' && selection.model !== ''
+          ? selection.model + (typeof selection.reasoningEffort === 'string' && selection.reasoningEffort !== '' ? ` · ${selection.reasoningEffort}` : '')
+          : ''
+        return {
+          seq: match.event.seq,
+          time: match.event.time,
+          role: data.role === null ? 'off' : data.role,
+          prev: data.prev === null ? 'off' : data.prev,
+          reason: typeof data.reason === 'string' ? data.reason : 'user',
+          reviewRound: Number.isInteger(data.reviewRound) ? data.reviewRound : 0,
+          plan: typeof data.plan === 'string' ? data.plan : '',
+          model,
+        }
+      },
+      update: (context) => context.state,
+      buildViewNode(context) {
+        if (context.state === undefined) return null
+        return {
+          key: context.key,
+          kind: 'orchestrator-role',
+          id: context.id,
+          target: 'chat',
+          anchorSeq: context.state.seq,
+          location: context.matches.length > 0 ? context.matches[0].location : { kind: 'session' },
+          visibility: 'visible',
+          groupTree: 'turn',
+          data: context.state,
+        }
+      },
+    }
+
+    /** Transcript row for one role switch (scheme 3/4 of widget-designs.html). */
+    function RoleSwitchRow(props) {
+      const t = typeof props.t === 'function' ? props.t : (key) => key
+      const node = props.node
+      const data = node && node.data ? node.data : {}
+      const reason = t(REASON_KEYS[data.reason] ?? 'reasonUser')
+      const detail = data.model !== ''
+        ? `${t('reviewRound', { round: String(data.reviewRound ?? 0) })} · ${t('current')} ${data.model}`
+        : t('reviewRound', { round: String(data.reviewRound ?? 0) })
+      const steps = data.reason === 'handoff' ? stepChips(data.plan) : []
+      return h('div', { className: 'dsh-orc-node', 'data-kind': data.reason, 'data-orchestrator-node': '' },
+        h('span', { className: 'dsh-orc-nodeIcon' },
+          h('svg', { width: 15, height: 15, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+            h('path', { d: 'm17 2 4 4-4 4' }),
+            h('path', { d: 'M3 11v-1a4 4 0 0 1 4-4h14' }),
+            h('path', { d: 'm7 22-4-4 4-4' }),
+            h('path', { d: 'M21 13v1a4 4 0 0 1-4 4H3' }))),
+        h('span', { className: 'dsh-orc-nodeBody' },
+          h('span', { className: 'dsh-orc-nodeLine' },
+            h('span', { className: 'dsh-orc-chip', 'data-role': data.prev }, roleText(data.prev, t)),
+            h('span', { className: 'dsh-orc-nodeArrow' }, '→'),
+            h('span', { className: 'dsh-orc-chip', 'data-role': data.role }, roleText(data.role, t)),
+            h('span', { className: 'dsh-orc-nodeReason' }, reason),
+            h('span', { className: 'dsh-orc-nodeTime' }, clockOf(data.time))),
+          h('span', { className: 'dsh-orc-nodeDetail' }, detail),
+          steps.length > 0
+            ? h('span', { className: 'dsh-orc-steps' },
+              ...steps.map((step, index) => h('span', {
+                key: `s${index}`,
+                className: 'dsh-orc-stepChip',
+                title: `${step.no}. ${step.text}`,
+              }, `${step.no}. ${step.text}`)))
+            : null))
+    }
+
     const DOCK_CSS = `
+.dsh-orc-node{display:flex;align-items:flex-start;gap:8px;margin:4px 0;padding:8px 12px;border-radius:10px;background:var(--dsw-alias-bg-layer-1);font-size:13px;line-height:20px;color:var(--dsw-alias-label-primary)}
+.dsh-orc-nodeIcon{flex:none;display:inline-flex;color:var(--dsw-alias-label-tertiary);padding-top:2px}
+.dsh-orc-nodeBody{display:flex;flex-direction:column;gap:1px;min-width:0}
+.dsh-orc-nodeLine{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.dsh-orc-nodeLine .dsh-orc-chip{font-weight:500}
+.dsh-orc-nodeArrow{color:var(--dsw-alias-label-tertiary)}
+.dsh-orc-nodeReason{color:var(--dsw-alias-label-primary-dimmed)}
+.dsh-orc-nodeTime{margin-left:auto;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums;font-size:12px}
+.dsh-orc-nodeDetail{color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px}
+.dsh-orc-steps{display:flex;gap:6px;flex-wrap:nowrap;overflow-x:auto;margin-top:4px;padding-bottom:2px}
+.dsh-orc-stepChip{flex:none;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;border-radius:999px;padding:1px 9px;font-size:12px;line-height:18px;background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 12%,transparent);color:var(--dsw-alias-label-primary-dimmed)}
+[data-orchestrator-muted][data-chat-group-part="response"]{display:none}
 .dsh-orc-dock{box-sizing:border-box;width:calc(100% - var(--dsh-composer-side-clearance) - var(--dsh-composer-side-clearance) - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset));margin:0 auto;display:flex;flex-direction:column;gap:6px;font-size:12px}
 .dsh-orc-bar{isolation:isolate;box-sizing:border-box;width:100%;max-width:calc(var(--dsh-composer-card-max-width) - 4 * var(--dsh-composer-dock-inset));--dsw-elevation-stroke-color:var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-md);height:32px;box-shadow:var(--dsw-elevation-panel);border:0;align-items:center;gap:8px;margin:0 auto;padding:3px 6px 3px 11px;display:flex;position:relative;cursor:pointer;background:0 0;color:var(--dsw-alias-label-primary);font:inherit;text-align:left}
 .dsh-orc-bar:before{z-index:-1;border-radius:inherit;background:var(--dsw-specific-menu);backdrop-filter:var(--dsw-menu-backdrop-filter);content:"";pointer-events:none;position:absolute;inset:0}
@@ -1107,10 +1222,6 @@ window.__ModuleLoader__.load({
 .dsh-orc-step{display:flex;gap:7px;align-items:baseline;color:var(--dsw-alias-label-primary-dimmed)}
 .dsh-orc-stepNo{flex:none;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums;font-size:11px}
 .dsh-orc-notes{white-space:pre-wrap;color:var(--dsw-alias-label-primary-dimmed);font-size:12px;line-height:18px}
-.dsh-orc-row{display:flex;gap:8px;align-items:baseline;color:var(--dsw-alias-label-primary-dimmed);line-height:18px}
-.dsh-orc-time{flex:none;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums;font-size:11px}
-.dsh-orc-row[data-last="1"] .dsh-orc-why{color:var(--dsw-alias-label-primary)}
-.dsh-orc-why{min-width:0}
 .dsh-orc-empty{color:var(--dsw-alias-label-tertiary)}
 .dsh-orc-route{display:flex;gap:8px;color:var(--dsw-alias-label-tertiary)}
 .dsh-orc-routeValue{color:var(--dsw-alias-label-primary-dimmed)}
@@ -1127,6 +1238,37 @@ window.__ModuleLoader__.load({
       document.head.appendChild(tag)
     }
 
+    /**
+     * Silence the executor's intermediate replies while its phase is running.
+     *
+     * The transcript is a flat row of `[data-chat-flow-kind]` wrappers. A
+     * handoff row opens an executor phase and the next role row (review,
+     * progress, tool-failures, off, …) closes it. Only `assistant-step` rows
+     * with group part `response` are muted: reasoning and tool calls stay
+     * untouched, and the final answer after the closing row stays visible.
+     * Idempotent: every call clears prior marks and recomputes all ranges.
+     */
+    function muteExecutorReplies(container) {
+      if (!container || typeof container.querySelectorAll !== 'function') return
+      const handoffs = Array.from(container.querySelectorAll('.dsh-orc-node[data-kind="handoff"]'))
+      const marked = Array.from(container.querySelectorAll('[data-orchestrator-muted]'))
+      for (const node of marked) node.removeAttribute('data-orchestrator-muted')
+      for (const handoff of handoffs) {
+        const wrapper = typeof handoff.closest === 'function'
+          ? handoff.closest('[data-chat-flow-kind]')
+          : null
+        if (!wrapper) continue
+        let cursor = wrapper.nextElementSibling
+        while (cursor) {
+          if (typeof cursor.querySelectorAll === 'function' && cursor.querySelectorAll('.dsh-orc-node').length > 0) break
+          const kind = typeof cursor.getAttribute === 'function' ? cursor.getAttribute('data-chat-flow-kind') : null
+          const part = typeof cursor.getAttribute === 'function' ? cursor.getAttribute('data-chat-group-part') : null
+          if (kind === 'assistant-step' && part === 'response') cursor.setAttribute('data-orchestrator-muted', '')
+          cursor = cursor.nextElementSibling
+        }
+      }
+    }
+
     /** Chevron glyph. */
     function chevron(open) {
       return h('span', { className: 'dsh-orc-chevron', ...(open ? { 'data-open': '1' } : {}) },
@@ -1140,8 +1282,8 @@ window.__ModuleLoader__.load({
      * Renders nothing while the projection has no role, so an inactive session
      * looks untouched. The line carries the role chip, the review round, the
      * executor's step count, failures, the current route, and the switch count;
-     * the body carries the plan's steps, the review notes, and the timeline of
-     * folded transitions (oldest first, the newest highlighted).
+     * the body carries the plan's steps and the review notes. Role transitions
+     * live in the transcript itself (see `timelineDefinition`), not in the dock.
      */
     function OrchestratorDock(props) {
       ensureDockCss()
@@ -1153,7 +1295,6 @@ window.__ModuleLoader__.load({
       const steps = planSteps(raw.plan)
       const model = modelLabel(raw.selection)
       const switches = Number.isInteger(raw.switches) ? raw.switches : 0
-      const history = Array.isArray(raw.history) ? raw.history : []
       const roleKey = role === 'executor' ? 'roleExecutor' : 'rolePlanner'
       const metrics = []
       if (raw.plan !== null && raw.plan !== undefined) metrics.push({ text: t('reviewRound', { round: String(raw.reviewRound ?? 0) }) })
@@ -1202,13 +1343,6 @@ window.__ModuleLoader__.load({
               : h('div', { className: 'dsh-orc-section' },
                 h('span', { className: 'dsh-orc-heading' }, t('notes')),
                 h('div', { className: 'dsh-orc-notes' }, raw.notes)),
-            h('div', { className: 'dsh-orc-section' },
-              h('span', { className: 'dsh-orc-heading' }, t('timeline')),
-              history.length === 0
-                ? h('span', { className: 'dsh-orc-empty' }, t('emptyTimeline'))
-                : history.map((item, index) => h('div', { key: `h${index}`, className: 'dsh-orc-row', ...(index === history.length - 1 ? { 'data-last': '1' } : {}) },
-                  h('span', { className: 'dsh-orc-time' }, clockOf(item.at)),
-                  h('span', { className: 'dsh-orc-chip', 'data-role': item.role ?? 'off' }, t(REASON_KEYS[item.reason] ?? 'reasonUser'))))),
             h('div', { className: 'dsh-orc-route' },
               h('span', null, t('current')),
               h('span', { className: 'dsh-orc-routeValue' }, model === '' ? t('unavailable') : model)))
@@ -1306,6 +1440,45 @@ window.__ModuleLoader__.load({
         locale: NS,
       }, OrchestratorPanelIcon)), 'dsh-orchestrator: sidebar entry')
 
+      // Role transitions as transcript rows. The engine matches the plugin
+      // records by type, so each switch keeps its log position across reloads.
+      // Inject the stylesheet even when the dock is inactive: old sessions can
+      // still replay switch rows after `/orchestrator off`.
+      ensureDockCss()
+      if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined') {
+        const observer = new MutationObserver((records) => {
+          // Streaming chunks mutate text nodes every frame; only a structural
+          // change can open or close an executor phase or add a reply row.
+          const structural = records.some((record) => {
+            for (const node of Array.from(record.addedNodes)) {
+              if (node && typeof node === 'object' && typeof node.querySelectorAll === 'function'
+                && (node.querySelectorAll('.flowItem, .dsh-orc-node').length > 0
+                  || (typeof node.matches === 'function' && node.matches('.flowItem, .dsh-orc-node')))) return true
+            }
+            for (const node of Array.from(record.removedNodes)) {
+              if (node && typeof node === 'object' && typeof node.querySelectorAll === 'function'
+                && (node.querySelectorAll('.flowItem, .dsh-orc-node').length > 0
+                  || (typeof node.matches === 'function' && node.matches('.flowItem, .dsh-orc-node')))) return true
+            }
+            return false
+          })
+          if (structural) muteExecutorReplies(document.body)
+        })
+        ctx.effect(() => {
+          observer.observe(document.body, { childList: true, subtree: true })
+          return () => observer.disconnect()
+        }, 'dsh-orchestrator: mute executor replies')
+      }
+      const conversation = ctx.uiConversation
+      if (conversation && conversation.events && typeof conversation.events.register === 'function') {
+        ctx.effect(() => ctx.uiConversation.events.register(timelineDefinition), 'dsh-orchestrator: timeline nodes')
+        ctx.effect(() => ctx.slots.inject('conversation.chat.node', () => ctx.slots.register({
+          name: 'conversation.chat.node',
+          key: 'orchestrator-role',
+          locale: NS,
+        }, RoleSwitchRow)), 'dsh-orchestrator: transcript role rows')
+      }
+
       // The conversation dock: one status line + an expandable body. Renders
       // nothing unless the session projects a role, so inactive sessions are
       // untouched; the dock belongs to the conversation scope, not this panel.
@@ -1318,10 +1491,10 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'locale', 'remote', 'remote.session'],
+      inject: ['slots', 'locale', 'remote', 'remote.session', 'uiConversation'],
       apply,
       __test: {
-        NS, ROW_KEY, VIRTUAL, LIMITS, dictionaries, normalize, routeText, sameRoute, routeReady, validate, diffOps, planSteps, modelLabel, REASON_KEYS, clockOf,
+        NS, ROW_KEY, VIRTUAL, ROLE_RECORD, LIMITS, DOCK_CSS, dictionaries, normalize, routeText, sameRoute, routeReady, validate, diffOps, planSteps, stepChips, muteExecutorReplies, modelLabel, REASON_KEYS, clockOf, timelineDefinition,
         effortIds, modelOf, createCatalog, scopedOf, overridesOf, applied, workspaceOps, leafAt, LEAF_PATHS, GLOBAL_SCOPE,
       },
     }

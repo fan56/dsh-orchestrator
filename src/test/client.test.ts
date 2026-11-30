@@ -15,6 +15,7 @@ interface Mod {
     NS: string
     ROW_KEY: string
     VIRTUAL: string
+    DOCK_CSS: string
     normalize: (value: unknown) => Draft
     scopedOf: (value: unknown) => boolean
     overridesOf: (value: unknown) => Record<string, Record<string, unknown>>
@@ -32,10 +33,32 @@ interface Mod {
     modelOf: (groups: unknown, provider: string, model: string) => unknown
     dictionaries: Record<string, Record<string, string>>
     planSteps: (plan: unknown) => { no: number, text: string }[]
+    stepChips: (plan: unknown) => { no: number, text: string }[]
+    muteExecutorReplies: (container: unknown) => void
     modelLabel: (selection: unknown) => string
     REASON_KEYS: Record<string, string>
     clockOf: (at: unknown) => string
+    ROLE_RECORD: string
+    timelineDefinition: {
+      kind: string
+      target: string
+      match: (event: unknown) => { id: string, role: string } | null
+      start: (context: unknown, match: unknown) => RoleSwitchState
+      update: (context: { state: RoleSwitchState }, match: unknown) => RoleSwitchState
+      buildViewNode: (context: { key: string, id: string, state: RoleSwitchState, matches: { location: unknown }[] }) => Record<string, unknown> | null
+    }
   }
+}
+
+interface RoleSwitchState {
+  seq: number
+  time: number
+  role: string
+  prev: string
+  reason: string
+  reviewRound: number
+  plan: string
+  model: string
 }
 
 interface Route { provider: string, model: string, effort: string }
@@ -81,11 +104,12 @@ function loadClient(): { mod: Mod, id: string } {
 }
 
 /** A context whose every effect runs immediately and whose registrations are recorded. */
-function fakeContext(services: { configForms?: { get: (entryId: string) => unknown } } = {}) {
+function fakeContext(services: { configForms?: { get: (entryId: string) => unknown }, uiConversation?: boolean } = {}) {
   const registrations: { options: Record<string, unknown>, Component: unknown }[] = []
   const injects: string[] = []
   const locales: string[] = []
   const events: string[] = []
+  const registeredDefinitions: unknown[] = []
   const ctx = {
     locale: {
       bind: (ns: string) => {
@@ -124,13 +148,18 @@ function fakeContext(services: { configForms?: { get: (entryId: string) => unkno
         return () => {}
       },
     },
+    uiConversation: services.uiConversation === false ? undefined : {
+      events: {
+        register: (definition: unknown) => { registeredDefinitions.push(definition); return () => {} },
+      },
+    },
     get: (name: string) => (name === 'configForms' ? services.configForms : undefined),
     effect: (fn: () => unknown) => {
       const disposer = fn()
       return typeof disposer === 'function' ? disposer : () => {}
     },
   }
-  return { ctx, registrations, injects, locales, events }
+  return { ctx, registrations, injects, locales, events, registeredDefinitions }
 }
 
 const route = (provider: string, model: string, effort = ''): Route => ({ provider, model, effort })
@@ -150,14 +179,14 @@ const { __test } = mod
 describe('client bundle contract', () => {
   it('loads under the package name so the loader attaches it to the bundle row', () => {
     assert.equal(id, '@aiwayds/dsh-orchestrator')
-    assert.deepEqual(mod.inject, ['slots', 'locale', 'remote', 'remote.session'])
+    assert.deepEqual(mod.inject, ['slots', 'locale', 'remote', 'remote.session', 'uiConversation'])
   })
 
   it('registers the row configuration page under the key the Plugins page dispatches', () => {
     const { ctx, registrations, locales } = fakeContext()
     mod.apply(ctx)
     assert.deepEqual(locales, ['dshOrchestrator'])
-    assert.equal(registrations.length, 4)
+    assert.equal(registrations.length, 5)
     assert.equal(registrations[0]?.options.name, 'plugins.row.config')
     assert.equal(registrations[0]?.options.key, ROW_KEY)
     assert.equal(registrations[0]?.options.key, `${'@aiwayds/dsh-orchestrator'}#${'dsh-orchestrator'}`)
@@ -338,7 +367,7 @@ describe('sidebar panel', () => {
 
   it('adds one sidebar entry that opens the main panel of the same id', () => {
     const { injects, panel, entry, injected } = registered()
-    assert.deepEqual(injects.sort(), ['conversation.input.dock', 'main', 'plugins.row.config', 'sidebar.panellist'])
+    assert.deepEqual(injects.sort(), ['conversation.chat.node', 'conversation.input.dock', 'main', 'plugins.row.config', 'sidebar.panellist'])
     assert.equal(panel?.options.key, 'orchestrator')
     assert.equal(entry?.options.id, 'orchestrator')
     assert.equal(typeof entry?.Component, 'function')
@@ -359,6 +388,184 @@ describe('sidebar panel', () => {
     assert.equal(asked, 'dsh-orchestrator')
     assert.deepEqual(face.getSnapshot(), { status: 'ready', value: {}, revision: 1, writable: true })
     assert.equal(typeof face.mutate, 'function')
+  })
+})
+
+describe('transcript role timeline', () => {
+  const roleEvent = (over: Record<string, unknown> = {}) => ({
+    type: __test.ROLE_RECORD,
+    seq: 42,
+    time: 1_700_000_000_000,
+    data: {
+      role: 'executor', prev: 'planner', reason: 'handoff', reviewRound: 1,
+      plan: null, notes: null, selection: { model: 'cheap', reasoningEffort: 'low' },
+    },
+    ...over,
+  })
+
+  it('registers one node definition for role records, exposed to chat', () => {
+    const own = fakeContext()
+    mod.apply(own.ctx)
+    assert.equal(own.registeredDefinitions.length, 1)
+    assert.equal(__test.timelineDefinition.kind, 'orchestrator-role')
+    assert.equal(__test.timelineDefinition.target, 'chat')
+    assert.equal(typeof __test.timelineDefinition.match, 'function')
+  })
+
+  it('matches only real role changes on the plugin record type', () => {
+    const def = __test.timelineDefinition
+    assert.deepEqual(def.match(roleEvent()), { id: '42', role: 'start' })
+    assert.equal(def.match(roleEvent({ data: { role: 'executor', prev: 'executor', reason: 'progress' } })), null)
+    assert.equal(def.match(roleEvent({ type: 'user/message' })), null)
+    assert.equal(def.match(roleEvent({ data: null })), null)
+    assert.deepEqual(def.match(roleEvent({ seq: 7, data: { role: null, prev: 'executor', reason: 'off', reviewRound: 0, selection: null } })), { id: '7', role: 'start' })
+  })
+
+  it('folds the record into a chat node carrying model and round', () => {
+    const def = __test.timelineDefinition
+    const match = { id: '42', role: 'start', event: roleEvent(), location: { kind: 'session' } }
+    const state = def.start({}, match)
+    assert.deepEqual(state, {
+      seq: 42, time: 1_700_000_000_000, role: 'executor', prev: 'planner',
+      reason: 'handoff', reviewRound: 1, plan: '', model: 'cheap · low',
+    })
+    assert.deepEqual(def.update({ state }, match), state)
+    const withPlan = def.start({}, { ...match, event: roleEvent({ data: { role: 'executor', prev: 'planner', reason: 'handoff', reviewRound: 0, plan: '# P\n\n## Steps\n1. do it', notes: null, selection: null } }) })
+    assert.equal(withPlan.plan, '# P\n\n## Steps\n1. do it')
+    const location = { kind: 'turn', turn: 1 }
+    const node = def.buildViewNode({ key: 'k', id: '42', state, matches: [{ location }] })!
+    assert.equal(node.kind, 'orchestrator-role')
+    assert.equal(node.target, 'chat')
+    assert.equal(node.anchorSeq, 42)
+    assert.deepEqual(node.location, location)
+    assert.equal(node.data, state)
+  })
+})
+
+describe('step chips', () => {
+  it('returns numbered titles from the Steps section, ignoring indented sub-items', () => {
+    const plan = '# Plan\n\n## Context\nstuff\n\n## Steps\n1. first step\n   - sub note\n2) second step\n3. third\n\n## Notes\n1. not a step\n'
+    assert.deepEqual(__test.stepChips(plan), [
+      { no: 1, text: 'first step' },
+      { no: 2, text: 'second step' },
+      { no: 3, text: 'third' },
+    ])
+  })
+
+  it('returns [] when there is no Steps section', () => {
+    assert.deepEqual(__test.stepChips('# Plan\n\n1. orphan\n2. orphan'), [])
+    assert.deepEqual(__test.stepChips(null), [])
+  })
+})
+
+/** Minimal DOM node: only what `muteExecutorReplies` touches. */
+class FakeNode {
+  attrs: Map<string, string> = new Map()
+  children: FakeNode[] = []
+  nextElementSibling: FakeNode | null = null
+  parent: FakeNode | null = null
+  constructor(readonly kind: string, attrs: Record<string, string> = {}, readonly className = '') {
+    for (const [k, v] of Object.entries(attrs)) this.attrs.set(k, v)
+  }
+  setAttribute(k: string, v: string) { this.attrs.set(k, v) }
+  removeAttribute(k: string) { this.attrs.delete(k) }
+  getAttribute(k: string) { return this.attrs.get(k) ?? null }
+  matches(sel: string) {
+    if (sel === '.flowItem') return this.className.split(' ').includes('flowItem')
+    if (sel === '.dsh-orc-node') return this.className.split(' ').includes('dsh-orc-node')
+    if (sel === '[data-chat-flow-kind]') return this.attrs.has('data-chat-flow-kind')
+    const compound = /^\.dsh-orc-node\[data-kind="(.+)"\]$/.exec(sel)
+    if (compound) return this.className.split(' ').includes('dsh-orc-node') && this.attrs.get('data-kind') === compound[1]
+    return false
+  }
+  closest(sel: string): FakeNode | null {
+    let cursor: FakeNode | null = this
+    while (cursor) { if (cursor.matches(sel)) return cursor; cursor = cursor.parent }
+    return null
+  }
+  querySelectorAll(sel: string): FakeNode[] {
+    const out: FakeNode[] = []
+    const walk = (node: FakeNode) => {
+      for (const child of node.children) {
+        if (child.matches(sel)) out.push(child)
+        walk(child)
+      }
+    }
+    walk(this)
+    return out
+  }
+}
+
+/** Build a flat sequence of siblings under one root. */
+function siblings(nodes: FakeNode[]): FakeNode {
+  const root = new FakeNode('root')
+  root.children = nodes
+  nodes.forEach((node, index) => {
+    node.parent = root
+    node.nextElementSibling = nodes[index + 1] ?? null
+  })
+  return root
+}
+
+describe('mute executor replies', () => {
+  const node = (attrs: Record<string, string>, className: string) => new FakeNode('div', attrs, className)
+  const wrap = (inner: FakeNode | null, attrs: Record<string, string>) => {
+    const w = node(attrs, 'flowItem')
+    if (inner) { inner.parent = w; w.children = [inner] }
+    return w
+  }
+  const response = () => wrap(node({}, 'assistant-body'), { 'data-chat-flow-kind': 'assistant-step', 'data-chat-group-part': 'response' })
+  const reasoning = () => wrap(node({}, 'assistant-body'), { 'data-chat-flow-kind': 'assistant-step', 'data-chat-group-part': 'reasoning' })
+  const tool = () => wrap(null, { 'data-chat-flow-kind': 'tool-call' })
+  const role = (kind: string) => wrap(node({ 'data-kind': kind }, 'dsh-orc-node'), { 'data-chat-flow-kind': 'orchestrator-role' })
+
+  it('mutes only assistant responses between a handoff and the next role row, idempotently', () => {
+    const handoff = role('handoff')
+    const r1 = response()
+    const reason1 = reasoning()
+    const t1 = tool()
+    const review = role('review')
+    const r2 = response()
+    const root = siblings([handoff, r1, reason1, t1, review, r2])
+
+    __test.muteExecutorReplies(root)
+    assert.equal(r1.getAttribute('data-orchestrator-muted'), '')
+    assert.equal(reason1.getAttribute('data-orchestrator-muted'), null)
+    assert.equal(t1.getAttribute('data-orchestrator-muted'), null)
+    assert.equal(review.getAttribute('data-orchestrator-muted'), null)
+    assert.equal(r2.getAttribute('data-orchestrator-muted'), null)
+
+    // Add a second response inside the range and re-run: recompute is clean.
+    const r3 = response()
+    const chain = [handoff, r1, reason1, t1, r3, review, r2]
+    chain.forEach((n, i) => { n.nextElementSibling = chain[i + 1] ?? null })
+    root.children = chain
+    __test.muteExecutorReplies(root)
+    assert.equal(r1.getAttribute('data-orchestrator-muted'), '')
+    assert.equal(r3.getAttribute('data-orchestrator-muted'), '')
+    assert.equal(reason1.getAttribute('data-orchestrator-muted'), null)
+    assert.equal(t1.getAttribute('data-orchestrator-muted'), null)
+    assert.equal(r2.getAttribute('data-orchestrator-muted'), null)
+  })
+
+  it('does nothing without a handoff row', () => {
+    const r = response()
+    const root = siblings([role('review'), r])
+    __test.muteExecutorReplies(root)
+    assert.equal(r.getAttribute('data-orchestrator-muted'), null)
+  })
+
+  it('the mute rule matches the marked element itself', () => {
+    // The mark is set on the response wrapper itself (it already carries
+    // data-chat-group-part="response"); a descendant-only selector never hits.
+    const match = /^([^{}\n]*data-orchestrator-muted[^{}\n]*)\{([^}]*)\}/m.exec(__test.DOCK_CSS)
+    assert.ok(match, 'the dock stylesheet must carry a mute rule')
+    const selectors = (match?.[1] ?? '').split(',').map((s) => s.trim())
+    assert.ok(
+      selectors.includes('[data-orchestrator-muted][data-chat-group-part="response"]'),
+      'the rule must match the marked element itself (no space between the two attribute selectors)',
+    )
+    assert.match(match?.[2] ?? '', /display\s*:\s*none/)
   })
 })
 
