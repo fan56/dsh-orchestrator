@@ -1041,12 +1041,13 @@ window.__ModuleLoader__.load({
       let inSteps = false
       let fenced = false
       for (const line of plan.split('\n')) {
-        if (/^\s*```/.test(line)) { fenced = !fenced; continue }
+        if (/^\s*(?:```|~~~)/.test(line)) { fenced = !fenced; continue }
         if (fenced) continue
         if (/^##\s+steps\b/i.test(line)) { inSteps = true; continue }
         if (inSteps && /^##\s/.test(line)) { inSteps = false; continue }
         if (!inSteps) continue
-        const match = /^\s*(\d+)[.)]\s+(.+)$/.exec(line)
+        // No leading whitespace: an indented number is a sub-item of the step above.
+        const match = /^(\d+)[.)]\s+(.+)$/.exec(line)
         if (match) out.push({ no: parseInt(match[1], 10), text: match[2] })
       }
       return out

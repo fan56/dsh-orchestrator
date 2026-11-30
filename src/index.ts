@@ -552,7 +552,14 @@ export default class Orchestrator extends Service {
       return decision
     }
     if (state.role === null) {
-      if (current?.provider === ROUTE || this.pendingActivate.has(session)) return this.activate(agent, decision)
+      if (current?.provider === ROUTE || this.pendingActivate.has(session)) {
+        const next = this.activate(agent, decision)
+        // The activation step starts with no recorded role, so `stepRole` is
+        // null; record the planner here or a handoff followed by a write in the
+        // same assistant message would be judged against the new executor role.
+        this.stepRole.set(session, 'planner')
+        return next
+      }
       return decision
     }
     // `/on` while already active: nothing to activate, drop the flag so it

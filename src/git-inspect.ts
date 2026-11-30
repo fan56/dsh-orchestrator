@@ -1,5 +1,5 @@
 /**
- * `git_inspect` — the planner's read-only git viewer.
+ * `git_inspect` — the planner's viewer for the repository state.
  *
  * The planner needs one thing `read` / `grep` / `glob` cannot give it: what the
  * working tree looks like right now (`git status`, `git diff`, `git log`).
@@ -9,6 +9,13 @@
  * uses to execute programs (`core.fsmonitor`, `core.hooksPath`, `diff.external`,
  * textconv). It spawns without a shell, so pipes, redirection, and `$()`
  * cannot appear at all.
+ *
+ * `grep` and `blame` are deliberately **not** whitelisted. Both accept the
+ * `-O`/`--open-files-in-pager` helper (grep) or `--contents` (blame), and both
+ * parse short-option clusters and abbreviated long options (`-nOprog`,
+ * `--op=prog`, `--cont=file`), so a name-level and even a flag-level blacklist
+ * stays a step behind. The planner has the `grep` tool, `read`, and
+ * `git log -L`; nothing here needs to run another program.
  *
  * Opening `bash` instead would mean trusting a string-level command whitelist
  * (`git -c core.pager=…`, `rg --pre`, `find -exec`) — the classic escape face.
@@ -23,8 +30,8 @@ export const GIT_INSPECT = 'git_inspect'
 
 /** Subcommands that only read the repository. */
 const READ_SUBCOMMANDS = new Set([
-  'status', 'log', 'diff', 'show', 'blame', 'rev-parse', 'ls-files', 'ls-tree',
-  'grep', 'describe', 'shortlog', 'cat-file', 'for-each-ref', 'whatchanged',
+  'status', 'log', 'diff', 'show', 'rev-parse', 'ls-files', 'ls-tree',
+  'describe', 'shortlog', 'cat-file', 'for-each-ref', 'whatchanged',
 ])
 
 /** `git branch` only lists here: `-d/-m/-c` and positional args are work. */
@@ -32,10 +39,11 @@ const BRANCH_LISTING = /^(--list|--all|-a|--remotes|-r|--show-current|--contains
 
 /** Global/plumbing flags that write files, change config, or load a helper. */
 const FORBIDDEN = [
-  /^-c$/,
+  // `-c` / `-C` are git *global* options, and validation requires the
+  // subcommand first, so they cannot arrive here; as subcommand arguments they
+  // are ordinary (`git log -c` = combined diff), so they are not rejected.
   /^--config-env(=|$)/,
   /^--exec-path(=|$)/,
-  /^-C$/,
   /^--output(=|$)/,
   // `-O<tool>` and its long forms run a pager/helper: `git grep -Osh -c '…'`
   // executes a command. Match the attached form too (`-Oecho …`), and the
@@ -194,8 +202,8 @@ export async function runGitInspect(args: GitInspectArgs, root: string): Promise
 /** The tool definition; registered whenever the orchestrator is active. */
 export const gitInspectTool = defineTool({
   name: GIT_INSPECT,
-  description: 'Planner only. Read the repository state with git (argv array, no shell): '
-    + 'status, log, diff, show, blame, rev-parse, ls-files, ls-tree, grep, describe, shortlog, cat-file (-p/-t), for-each-ref, and branch listing. '
+  description: 'Read the repository state with git (argv array, no shell): '
+    + 'status, log, diff, show, rev-parse, ls-files, ls-tree, describe, shortlog, cat-file (-p/-t), for-each-ref, and branch listing. '
     + 'It cannot build, test, stage, commit, or change anything.',
   parameters: {
     args: {

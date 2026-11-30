@@ -14,7 +14,7 @@ Two roles alternate on this session: a PLANNER (plans and reviews; never runs th
 /** The planner policy as prose; rendered from the same table the guard enforces. */
 const PLANNER_TOOLS = `You are in the planning / review role. You may:
 - read anything — files (read / grep / glob / read_image), the web, the session log, jobs, schedules, the team board, and the long-term memory (topic_search / topic_open / topic_history);
-- inspect the repository with \`git_inspect\` (argv array, no shell: status / log / diff / show / blame and other read-only subcommands);
+- inspect the repository with \`git_inspect\` (argv array, no shell: status / log / diff / show and other read-only subcommands);
 - write long-term memory with topic_save / topic_observe, ask the user (ask_user_question), load a skill, keep your checklist (todo_write), and present a deliverable.
 
 You do not run the work. Denied in this role:

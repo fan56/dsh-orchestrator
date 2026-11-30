@@ -17,8 +17,10 @@ test('read-only git subcommands are allowed', () => {
     ['branch', '--list'],
     ['branch', '-a'],
     ['cat-file', '-p', 'HEAD'],
-    ['grep', '-n', 'planner', '--', 'src'],
     ['rev-parse', '--show-toplevel'],
+    ['log', '-C', '--oneline', '-5'],
+    ['diff', '--find-copies', 'HEAD~3'],
+    ['ls-files', '--exclude-standard'],
   ]) ok(args)
 })
 
@@ -32,6 +34,13 @@ test('subcommands and flags that write or load helpers are rejected', () => {
     ['branch', '-D', 'main'],
     ['branch', 'feature'],
     ['log', '--output=/tmp/x'],
+    ['grep', '-n', 'planner'],
+    ['grep', '-nOsh', 'hello'],
+    ['grep', '--op=/tmp/helper', 'hello'],
+    ['grep', '--open-files=touch marker', 'hello'],
+    ['grep', '--no-idx', 'hello'],
+    ['blame', 'a.txt'],
+    ['blame', '--cont=/etc/hosts', 'a.txt'],
     ['diff', '--ext-diff'],
     ['diff', '--textconv'],
     ['cat-file', '--batch'],
@@ -67,6 +76,9 @@ test('the pager seam is closed in its attached and abbreviated forms', () => {
     ['grep', '-Oecho pwned > marker #', 'hello'],
     ['grep', '--open-files-in-pager=touch marker', 'hello'],
     ['grep', '--open-files=touch marker', 'hello'],
+    ['grep', '-nO/tmp/helper', 'hello'],
+    ['grep', '-iOtouch PWNED;', 'hello'],
+    ['grep', '--op=/tmp/helper', 'hello'],
     ['log', '-O/tmp/helper'],
   ]) {
     assert.notEqual(validateGitArgs(args), undefined, `${args.join(' ')} must be denied`)
@@ -75,7 +87,6 @@ test('the pager seam is closed in its attached and abbreviated forms', () => {
 
 test('arguments that read outside the repository are rejected', () => {
   for (const args of [
-    ['blame', '--contents', '/etc/hosts', 'a.txt'],
     ['diff', '--no-index', '../outside', 'a.txt'],
     ['show', '/etc/hosts'],
     ['log', '../../etc'],
@@ -84,8 +95,8 @@ test('arguments that read outside the repository are rejected', () => {
   ]) {
     assert.notEqual(validateGitArgs(args), undefined, `${args.join(' ')} must be denied`)
   }
-  // A grep pattern may contain `..`; only path-looking arguments are checked.
-  ok(['grep', '-n', 'a..b', '--', 'src'])
+  // A revision range is not a path and stays legal.
+  ok(['log', '--oneline', 'v1..v2'])
   ok(['log', '--grep', 'v1..v2'])
 })
 
