@@ -464,6 +464,14 @@ describe('orchestrator dock helpers', () => {
     ])
   })
 
+  it('ignores ~~~ fences and treats an indented number as a sub-item', () => {
+    const plan = '## Steps\n1. one\n  2. a sub-item, not a step\n~~~\n7. fenced\n~~~\n2. two'
+    assert.deepEqual(__test.planSteps(plan), [
+      { no: 1, text: 'one' },
+      { no: 2, text: 'two' },
+    ])
+  })
+
   it('labels the route model with its effort and nothing else', () => {
     assert.equal(__test.modelLabel({ provider: 'p', model: 'm' }), 'm')
     assert.equal(__test.modelLabel({ provider: 'p', model: 'm', reasoningEffort: 'high' }), 'm · high')

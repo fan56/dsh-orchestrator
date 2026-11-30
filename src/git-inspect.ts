@@ -55,6 +55,9 @@ const FORBIDDEN = [
   // Read an arbitrary file instead of the repository's objects.
   /^--contents(=|$)/,
   /^--no-index$/,
+  // ls-files: an exclude pattern file outside the repository.
+  /^--exclude-from(=|$)/,
+  /^--exclude-per-directory=/,
 ]
 
 /** Arguments that name a path: a leading `/`, `~`, or a `..` segment escapes the repo. */
