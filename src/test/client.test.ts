@@ -16,6 +16,13 @@ interface Mod {
     ROW_KEY: string
     VIRTUAL: string
     normalize: (value: unknown) => Draft
+    scopedOf: (value: unknown) => boolean
+    overridesOf: (value: unknown) => Record<string, Record<string, unknown>>
+    applied: (base: Draft, override: Record<string, unknown>) => Draft
+    workspaceOps: (base: Draft, path: string, next: Draft, previous: Record<string, unknown>) => { op: string, path: string[], value?: unknown }[]
+    leafAt: (values: unknown, path: string[]) => unknown
+    LEAF_PATHS: string[][]
+    GLOBAL_SCOPE: string
     routeText: (route: Route, t: Translate) => string
     sameRoute: (a: Route, b: Route) => boolean
     routeReady: (route: Route) => boolean
@@ -30,6 +37,7 @@ interface Mod {
 interface Route { provider: string, model: string, effort: string }
 interface Draft {
   enabled: boolean
+  workspaceScoped?: boolean
   planner: Route
   executor: Route
   executorStepCap: number
@@ -180,6 +188,7 @@ describe('draft normalization', () => {
   it('fills schema defaults for missing wire keys', () => {
     assert.deepEqual(__test.normalize(undefined), {
       enabled: false,
+      workspaceScoped: true,
       planner: route('', ''),
       executor: route('', ''),
       executorStepCap: 30,
@@ -361,5 +370,64 @@ describe('summary view', () => {
 
   it('says the plugin is unconfigured while it is disabled', () => {
     assert.equal(page({ enabled: false }), 'summaryUnconfigured')
+  })
+})
+
+describe('per-workspace layer', () => {
+  it('treats a missing workspaceScoped as on, and an explicit false as off', () => {
+    assert.equal(__test.scopedOf(undefined), true)
+    assert.equal(__test.scopedOf({}), true)
+    assert.equal(__test.scopedOf({ workspaceScoped: true }), true)
+    assert.equal(__test.scopedOf({ workspaceScoped: false }), false)
+  })
+
+  it('reads the override map and ignores malformed values', () => {
+    assert.deepEqual(__test.overridesOf(undefined), {})
+    assert.deepEqual(__test.overridesOf({ workspaces: [] }), {})
+    assert.deepEqual(__test.overridesOf({ workspaces: { '/w': { executorStepCap: 5 } } }), { '/w': { executorStepCap: 5 } })
+  })
+
+  it('folds a partial override over the global draft', () => {
+    const base = draft()
+    const value = __test.applied(base, {
+      planner: { model: 'strong-a' },
+      executor: { provider: 'q', effort: 'high' },
+      executorStepCap: 5,
+    })
+    assert.deepEqual(value.planner, route('p', 'strong-a'))
+    assert.deepEqual(value.executor, route('q', 'cheap', 'high'))
+    assert.equal(value.executorStepCap, 5)
+    assert.equal(value.toolFailThreshold, base.toolFailThreshold)
+    assert.equal(value.enabled, true)
+  })
+
+  it('stores only the leaves that differ from the global values', () => {
+    const base = draft()
+    const ops = __test.workspaceOps(base, '/w', draft({ executorStepCap: 5, planner: route('p', 'strong-a') }), {})
+    assert.deepEqual(ops, [
+      { op: 'set', path: ['workspaces', '/w', 'planner', 'model'], value: 'strong-a' },
+      { op: 'set', path: ['workspaces', '/w', 'executorStepCap'], value: 5 },
+    ])
+  })
+
+  it('sends nothing when the workspace draft equals its stored override', () => {
+    const base = draft()
+    const previous = { executorStepCap: 5 }
+    assert.deepEqual(__test.workspaceOps(base, '/w', draft({ executorStepCap: 5 }), previous), [])
+  })
+
+  it('unsets a leaf brought back to the global value', () => {
+    const base = draft()
+    const ops = __test.workspaceOps(base, '/w', draft(), { executorStepCap: 5 })
+    assert.deepEqual(ops, [
+      { op: 'unset', path: ['workspaces', '/w', 'executorStepCap'] },
+      { op: 'unset', path: ['workspaces', '/w'] },
+    ])
+  })
+
+  it('keeps the global scope writing to the top level', () => {
+    const base = draft()
+    const ops = __test.diffOps(base, draft({ executorStepCap: 5 }))
+    assert.deepEqual(ops, [{ op: 'set', path: ['executorStepCap'], value: 5 }])
   })
 })

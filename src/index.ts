@@ -32,6 +32,8 @@ import type { CommandDefinitionId } from '@deepseek-ai/dsh-commands'
 import { Config } from './config.js'
 import type { Config as OrchestratorConfig } from './config.js'
 import { nextReviewRound, roleEvent, roleProjectionDefinition, sameSelection } from './projection.js'
+import { baseValues, resolveValues } from './workspace.js'
+import type { ConfigValues, RouteValues } from './workspace.js'
 import { PLAN_MAX_CHARS, PLANNER_ALLOWED_TOOLS, ROLE_RECORD } from './types.js'
 import type { Role, RoleEvent, RoleSelection, RoleUnitState } from './types.js'
 import { NOTICES, executorSection, plannerSection } from './prompts.js'
@@ -60,12 +62,18 @@ const HANDOFF_DESCRIPTION
   + 'and `notes` describing what to fix; otherwise answer the user.'
 
 /** A configured route with a non-empty provider and model, or `undefined`. The virtual route never counts. */
-function routeOf(route: { provider: { get(): string }, model: { get(): string }, effort: { get(): string } }): RoleSelection | undefined {
-  const provider = route.provider.get()
-  const model = route.model.get()
+function routeOf(route: RouteValues): RoleSelection | undefined {
+  const provider = route.provider
+  const model = route.model
   if (provider === '' || model === '' || provider === ROUTE) return undefined
-  const effort = route.effort.get()
+  const effort = route.effort
   return { provider, model, ...(effort === '' ? {} : { reasoningEffort: ReasoningEffortId(effort) }) }
+}
+
+/** A session's per-workspace route table, recorded when the role changes. */
+interface SessionRoutes {
+  planner?: RoleSelection
+  executor?: RoleSelection
 }
 
 function notice(text: string): UserMessage {
@@ -123,6 +131,13 @@ function tighterCapacity(
 class OrchestratorAdapter extends LlmAdapter {
   /** Role of each live session; requests without one fall back to the planner. */
   private readonly roles = new Map<string, Role>()
+  /**
+   * Resolved routes of each live session. The loop resolves the workspace layer
+   * at every transition (`/on`, a new turn, a handoff, a review) and records the
+   * result here, so one virtual route can serve sessions whose workspaces point
+   * at different planner/executor models.
+   */
+  private readonly routes = new Map<string, SessionRoutes>()
 
   constructor(
     private readonly ctx: Context,
@@ -131,18 +146,26 @@ class OrchestratorAdapter extends LlmAdapter {
     super()
   }
 
-  /** Record the role this session's requests run as (called at every transition). */
-  setRole(session: Session, role: Role | null): void {
+  /** Record the role and the routes this session's requests run as (called at every transition). */
+  setRole(session: Session, role: Role | null, routes: SessionRoutes = {}): void {
     const id = String(session.header.id)
     if (role === null) this.roles.delete(id)
     else this.roles.set(id, role)
+    this.routes.set(id, routes)
+  }
+
+  /** The global layer; requests without a session have no workspace to resolve. */
+  private global(): ConfigValues {
+    return baseValues(this.config)
   }
 
   /** Route one request: the role's model for conversation, the planner for auxiliary calls. */
   private routeFor(sessionId: string | undefined, purpose: string | undefined): RoleSelection | undefined {
-    const planner = routeOf(this.config.planner)
+    const recorded = sessionId === undefined ? undefined : this.routes.get(sessionId)
+    const global = this.global()
+    const planner = recorded?.planner ?? routeOf(global.planner)
     if (purpose !== undefined && PLANNER_PURPOSES.has(purpose)) return planner
-    const executor = routeOf(this.config.executor)
+    const executor = recorded?.executor ?? routeOf(global.executor)
     const role = sessionId === undefined ? undefined : this.roles.get(sessionId)
     return role === 'executor' && executor !== undefined ? executor : planner
   }
@@ -152,19 +175,20 @@ class OrchestratorAdapter extends LlmAdapter {
   }
 
   override listModels(_provider: string): Promise<readonly LlmModelInfo[]> {
-    return Promise.resolve(this.config.enabled.get()
+    return Promise.resolve(this.global().enabled
       ? [{ provider: ROUTE, id: 'orchestrator', name: 'Orchestrator' }]
       : [])
   }
 
   override async resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
-    const planner = routeOf(this.config.planner)
+    const global = this.global()
+    const planner = routeOf(global.planner)
     if (planner !== undefined) {
       try {
         // Keep the real planner's capabilities (context, modalities, tool support);
         // only the display identity is the virtual route's.
         const info = await this.ctx.llm.resolveModelInfo(planner.provider, planner.model)
-        const executor = routeOf(this.config.executor)
+        const executor = routeOf(global.executor)
         const other = executor === undefined
           ? undefined
           : await this.ctx.llm.resolveModelInfo(executor.provider, executor.model).catch(() => undefined)
@@ -233,6 +257,21 @@ export default class Orchestrator extends Service {
     if (agent.model.current()?.provider !== ROUTE) agent.model.select(VIRTUAL)
   }
 
+  /** The configuration this session runs with: global ⊕ its workspace's overrides. */
+  private values(session: Session): ConfigValues {
+    return resolveValues(this.config, session.header.cwd)
+  }
+
+  /** The role routes a resolved configuration points at; recorded with every transition. */
+  private routesOf(values: ConfigValues): SessionRoutes {
+    const planner = routeOf(values.planner)
+    const executor = routeOf(values.executor)
+    return {
+      ...(planner === undefined ? {} : { planner }),
+      ...(executor === undefined ? {} : { executor }),
+    }
+  }
+
   protected async [Service.init](): Promise<void> {
     const ctx = this.ctx
     this.handle = await ctx.sessionProjections.register(roleProjectionDefinition)
@@ -247,7 +286,7 @@ export default class Orchestrator extends Service {
           return plannerSection({
             plan: state.plan,
             reviewRound: state.reviewRound,
-            maxReviewRounds: this.config.maxReviewRounds.get(),
+            maxReviewRounds: this.values(context.agent.session).maxReviewRounds,
             interrupted: state.reason === 'user' && state.prev === 'executor',
             planTruncated: state.planTruncated === true,
           })
@@ -282,17 +321,18 @@ export default class Orchestrator extends Service {
       const state = this.state(session)
       if (state.role !== 'executor') return
       try {
-        if (!this.config.enabled.get()) return
+        const values = this.values(session)
+        if (!values.enabled) return
         // A queued /off wins over the review: the next pre-step closes the loop.
         if (this.pendingOff.has(session)) return
         // A steer already queued by an earlier listener belongs to the executor.
         if (agent.inbox.nextStep.length > 0) return
         // The user switched models by hand: let the pre-step's model-changed rule close the loop.
         if (agent.model.current()?.provider !== ROUTE) return
-        const planner = routeOf(this.config.planner)
+        const planner = routeOf(values.planner)
         if (planner === undefined) return
         this.transition(session, 'planner', 'review', { selection: planner })
-        this.adapter.setRole(session, 'planner')
+        this.adapter.setRole(session, 'planner', this.routesOf(values))
         agent.steer(notice(NOTICES.review))
       } catch (error: unknown) {
         ctx.logger.warn('dsh-orchestrator: review hand-back failed: %o', error)
@@ -346,7 +386,8 @@ export default class Orchestrator extends Service {
         if (state.role !== 'planner') {
           throw new Error('executor cannot hand off; finish or stop')
         }
-        const max = limit(this.config.maxReviewRounds.get(), 1, 10)
+        const values = this.values(agent.session)
+        const max = limit(values.maxReviewRounds, 1, 10)
         if (state.reviewRound >= max) {
           throw new Error(`review rounds exhausted (${max}); report the outcome to the user`)
         }
@@ -354,7 +395,7 @@ export default class Orchestrator extends Service {
         if (!/^#\s+\S/.test(plan)) {
           throw new Error(`${HANDOFF} requires a non-empty markdown plan starting with a # heading`)
         }
-        const executor = routeOf(this.config.executor)
+        const executor = routeOf(values.executor)
         if (executor === undefined) {
           throw new Error('no executor model configured (run /orchestrator config)')
         }
@@ -366,7 +407,7 @@ export default class Orchestrator extends Service {
           notes,
           selection: executor,
         })
-        this.adapter.setRole(agent.session, 'executor')
+        this.adapter.setRole(agent.session, 'executor', this.routesOf(values))
         return { reviewRound: event.reviewRound, truncated }
       },
     }), {
@@ -401,12 +442,13 @@ export default class Orchestrator extends Service {
     if (ask === undefined) {
       return { kind: 'error', text: 'This UI has no question panel; set planner / executor in Settings → Plugins → dsh-orchestrator instead.' }
     }
+    const global = baseValues(this.config)
     const current: WizardValues = {
-      planner: { provider: this.config.planner.provider.get(), model: this.config.planner.model.get(), effort: this.config.planner.effort.get() },
-      executor: { provider: this.config.executor.provider.get(), model: this.config.executor.model.get(), effort: this.config.executor.effort.get() },
-      executorStepCap: this.config.executorStepCap.get(),
-      toolFailThreshold: this.config.toolFailThreshold.get(),
-      maxReviewRounds: this.config.maxReviewRounds.get(),
+      planner: { ...global.planner },
+      executor: { ...global.executor },
+      executorStepCap: global.executorStepCap,
+      toolFailThreshold: global.toolFailThreshold,
+      maxReviewRounds: global.maxReviewRounds,
     }
     const catalog: LlmCatalog = {
       providers: () => llm.listProviders().map(p => p.id),
@@ -479,6 +521,7 @@ export default class Orchestrator extends Service {
   private atStepStart(agent: Agent, messages: readonly UserMessage[], decision: PreStepDecision): PreStepDecision {
     const session = agent.session
     const state = this.state(session)
+    const values = this.values(session)
     const current = agent.model.current()
     // The step runs with the prompt assembled before this hook: record the role
     // it runs as for the in-step policy checks.
@@ -508,7 +551,7 @@ export default class Orchestrator extends Service {
       }
     }
     if (messages.some(message => message.source.kind === 'user')) {
-      const planner = routeOf(this.config.planner)
+      const planner = routeOf(values.planner)
       // Without a planner route the loop cannot continue: leave it inactive
       // rather than parking the session in a read-only role forever.
       if (planner === undefined) {
@@ -516,26 +559,26 @@ export default class Orchestrator extends Service {
         return decision
       }
       this.transition(session, 'planner', 'user', { plan: null, notes: null, selection: planner })
-      this.adapter.setRole(session, 'planner')
+      this.adapter.setRole(session, 'planner', this.routesOf(values))
       this.ensureVirtual(agent)
       return decision
     }
     if (state.role === 'executor') {
-      const planner = routeOf(this.config.planner)
+      const planner = routeOf(values.planner)
       if (planner === undefined) return decision
       // The next step's request reads the role in the adapter, so a hand back
       // needs no model change — only the role and the review message.
-      const failures = limit(this.config.toolFailThreshold.get(), 1, 20)
+      const failures = limit(values.toolFailThreshold, 1, 20)
       if (state.consecutiveFailures >= failures) {
         this.transition(session, 'planner', 'tool-failures', { selection: planner })
-        this.adapter.setRole(session, 'planner')
+        this.adapter.setRole(session, 'planner', this.routesOf(values))
         agent.steer(notice(NOTICES.failures(state.consecutiveFailures)))
         return decision
       }
-      const cap = limit(this.config.executorStepCap.get(), 1, 500)
+      const cap = limit(values.executorStepCap, 1, 500)
       if (state.executorSteps >= cap) {
         this.transition(session, 'planner', 'progress', { selection: planner })
-        this.adapter.setRole(session, 'planner')
+        this.adapter.setRole(session, 'planner', this.routesOf(values))
         agent.steer(notice(NOTICES.progress(state.executorSteps)))
         return decision
       }
@@ -547,14 +590,15 @@ export default class Orchestrator extends Service {
   private activate(agent: Agent, decision: PreStepDecision): PreStepDecision {
     const session = agent.session
     this.pendingActivate.delete(session)
-    const planner = routeOf(this.config.planner)
-    const executor = routeOf(this.config.executor)
-    if (!this.config.enabled.get()) return decision
+    const values = this.values(session)
+    const planner = routeOf(values.planner)
+    const executor = routeOf(values.executor)
+    if (!values.enabled) return decision
     if (planner === undefined || planner.provider === ROUTE) return decision
     if (executor === undefined) return withNotice(decision, NOTICES.notConfigured)
     if (sameSelection(planner, executor)) return withNotice(decision, NOTICES.sameModel)
     this.transition(session, 'planner', 'activate', { plan: null, notes: null, selection: planner })
-    this.adapter.setRole(session, 'planner')
+    this.adapter.setRole(session, 'planner', this.routesOf(values))
     // The loop runs on the virtual route; the adapter picks the role's model.
     this.ensureVirtual(agent)
     return decision
@@ -576,13 +620,14 @@ export default class Orchestrator extends Service {
     if (verb === 'status' || verb === '') {
       const state = this.state(session)
       if (state.role === null) return { kind: 'success', text: 'Orchestrator is off.' }
-      const round = state.plan === null ? '' : `, review round ${state.reviewRound}/${this.config.maxReviewRounds.get()}`
+      const round = state.plan === null ? '' : `, review round ${state.reviewRound}/${this.values(session).maxReviewRounds}`
       return { kind: 'success', text: `Orchestrator: ${state.role} (${state.reason}${round}), ${state.executorSteps} executor steps, ${state.consecutiveFailures} consecutive failures.` }
     }
     if (verb === 'on') {
-      if (!this.config.enabled.get()) return { kind: 'error', text: 'Orchestrator is disabled (config `enabled`).' }
-      const planner = routeOf(this.config.planner)
-      const executor = routeOf(this.config.executor)
+      const values = this.values(session)
+      if (!values.enabled) return { kind: 'error', text: 'Orchestrator is disabled (config `enabled`).' }
+      const planner = routeOf(values.planner)
+      const executor = routeOf(values.executor)
       if (planner === undefined || planner.provider === ROUTE) return { kind: 'error', text: 'No planner model configured (run /orchestrator config).' }
       if (executor === undefined) return { kind: 'error', text: 'No executor model configured (run /orchestrator config).' }
       if (sameSelection(planner, executor)) return { kind: 'error', text: 'Planner and executor are the same model; nothing to orchestrate.' }
@@ -592,7 +637,7 @@ export default class Orchestrator extends Service {
         return { kind: 'success', text: 'Activating the orchestrator from the next step.' }
       }
       this.transition(session, 'planner', 'activate', { plan: null, notes: null, selection: planner })
-      this.adapter.setRole(session, 'planner')
+      this.adapter.setRole(session, 'planner', this.routesOf(values))
       this.ensureVirtual(agent)
       return { kind: 'success', text: 'Orchestrator on — you are the planner. Use /orchestrator off to leave.' }
     }

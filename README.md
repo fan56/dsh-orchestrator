@@ -23,6 +23,7 @@ The bundle patch (`cordis.patch.yml`) mounts the Host plugin as `dsh-orchestrato
 
 - **planner** / **executor**: provider, model (from the live model catalog) and reasoning effort
 - **enable** switch, progress-review interval, failure threshold and plan review rounds
+- **scope**: *save per workspace* is on by default. When it is on the page grows a scope row — **Global (all workspaces)** plus one entry per registered workspace. Saving in a workspace scope stores that workspace's overrides; saving globally applies everywhere. Turning the switch off makes every workspace read the global values only; saved workspace values stay in the file but are ignored.
 
 One **Save** sends only the changed leaves as a single revision-fenced mutation. The page validates before writing: both routes are required while enabled, a provider cannot be the plugin's own virtual route, planner and executor cannot be the same model + effort, and the numbers stay in their documented bounds. Every key is `.volatile()`, so an accepted write hot-reloads the plugin without a restart; the model catalog refreshes on `llm/adapters-updated`, `settings/document-updated` and reconnect. The page is a Client half (`exports["./client"]`, `dsh.client.platform: "web"`) registering `plugins.row.config` (the row page, which also supplies the one-line summary), `main` and `sidebar.panellist` (the sidebar page).
 
@@ -46,7 +47,16 @@ Equivalent YAML (profile `cordis.patch.yml`):
     executorStepCap: 30           # every N executor steps → progress review
     toolFailThreshold: 2          # N consecutive executor tool failures → back to the planner
     maxReviewRounds: 2            # send-backs per plan, then the planner must report
+    workspaceScoped: true         # save per workspace; on by default, false ignores the map
+    workspaces:                   # per-workspace overrides keyed by absolute path
+      /Users/you/work/project-a:
+        executor: { model: glm-5.3-flash }   # only the leaves named here, the rest inherits
+        executorStepCap: 5
+      /Users/you/work/project-b:
+        planner: { effort: max }
 ```
+
+**How the workspace layer applies**: at every role transition (`/on`, a new user message, a handoff, a review, a tool-failure/step-cap hand-back) the Host resolves `global ⊕ workspaces[cwd]` from the session header's `cwd` and records the result in that session's route table; the adapter forwards per session, so two workspaces in one process can point at different models. Keys tolerate a trailing separator; no matching entry means plain global behaviour. The client writes only the leaves that differ from the global values, unsets a leaf brought back to the global value, and drops the whole entry once it is empty.
 
 Planner and executor on the same provider+model+effort means *nothing to orchestrate*: the loop does not activate, a notice explains why, and the virtual route keeps forwarding to the planner.
 

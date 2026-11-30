@@ -21,6 +21,7 @@ dsh plugin --profile <web|desktop> add ~/github/dsh-orchestrator   # 本地 link
 
 - **planner** / **executor**：provider、模型（来自实时模型目录）、reasoning effort
 - **启用**开关、progress review 间隔、连续失败阈值、复核轮数
+- **作用域**：默认「按工作区独立保存」（开）。开时页面上多一行作用域选择——**全局（所有工作区）** 加每个已注册工作区；选中某个工作区存的就是那个工作区自己的覆盖值，存到全局则所有工作区共用。关掉开关后所有工作区只看全局配置，已存的工作区值留在文件里但不生效。
 
 **插件页** —— **插件 → Orchestrator → 配置**（bundle 页里那一行的 *配置* 控件），编辑的是同一个 entry 的 `config:`。
 
@@ -46,7 +47,16 @@ dsh plugin --profile <web|desktop> add ~/github/dsh-orchestrator   # 本地 link
     executorStepCap: 30           # 每 N 个 executor 步 → 一次 progress review
     toolFailThreshold: 2          # 连续 N 次工具失败 → 回到 planner
     maxReviewRounds: 2            # 每个 plan 最多 send-back 几轮，之后 planner 必须汇报
+    workspaceScoped: true         # 按工作区独立保存；默认开，false = 忽略下面的覆盖
+    workspaces:                   # 每个工作区按绝对路径覆盖任意叶子
+      /Users/you/work/project-a:
+        executor: { model: glm-5.3-flash }   # 只覆盖写到的字段，其余继承全局
+        executorStepCap: 5
+      /Users/you/work/project-b:
+        planner: { effort: max }
 ```
+
+**工作区层怎么生效**：Host 在每次角色切换（`/on`、用户新消息、handoff、复核、工具失败/步数回退）时，用会话头的 `cwd` 解析 `全局 ⊕ workspaces[cwd]`，把结果记进该会话的路由表；适配器按会话转发，所以同一个进程里不同工作区的会话可以指向不同模型。工作区键容忍末尾斜杠；没有一条 `workspaces` 命中时就是纯全局行为。客户端保存时只写与全局不同的叶子，把某个字段改回与全局一致会自动 `unset`，该工作区条目空了就整条删掉。
 
 planner 和 executor 用同一个 provider+model+effort 意味着**没有可编排的东西**：循环不激活，会给出说明；虚拟路由继续转发给 planner。
 

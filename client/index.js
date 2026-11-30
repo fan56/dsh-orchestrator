@@ -33,6 +33,10 @@ window.__ModuleLoader__.load({
     const ROW_KEY = '@aiwayds/dsh-orchestrator#dsh-orchestrator'
     /** The plugin's own virtual route; a role must never point at it. */
     const VIRTUAL = 'dsh-orchestrator'
+    /** Scope sentinel for the global layer; workspace scopes are absolute paths. */
+    const GLOBAL_SCOPE = '__global__'
+    /** Browser-local memory of the last scope this user edited. */
+    const SCOPE_KEY = 'dsh.orchestrator.scope'
     /** Host clamps the same values in the loop; these are the documented bounds. */
     const LIMITS = {
       executorStepCap: { min: 5, max: 500, fallback: 30, label: 'stepCapShort' },
@@ -94,6 +98,16 @@ window.__ModuleLoader__.load({
         errSelf: 'provider 不能是插件自己的虚拟路由 dsh-orchestrator。',
         errSame: 'planner 与 executor 是同一个模型 + 同一个 effort，Orchestrator 不会激活。',
         errRange: '需要 {min}–{max} 之间的整数。',
+        scopeTitle: '配置作用域',
+        scopeGlobal: '全局（所有工作区）',
+        scopeHint: '默认按工作区独立保存：同一插件在不同目录可以有各自的 planner / executor；关闭后共用全局配置。',
+        workspaceScopedTitle: '按工作区独立保存',
+        workspaceScopedOn: '开：保存写入当前工作区，其他工作区不受影响。',
+        workspaceScopedOff: '关：所有工作区共用下面的全局配置，已保存的工作区配置保留但不生效。',
+        noWorkspaces: '还没有已注册的工作区：先在左侧添加工作区，或先在全局作用域配置。',
+        savedWorkspace: '已保存到工作区：{path}',
+        workspaceOnlyHint: '这一层只写与全局不同的值；改回与全局一致会自动继承全局。',
+        workspaceFallback: '（工作区）',
       },
       en: {
         panelLabel: 'Orchestrator',
@@ -146,6 +160,16 @@ window.__ModuleLoader__.load({
         errSelf: 'A provider cannot be the plugin\'s own virtual route, dsh-orchestrator.',
         errSame: 'The planner and executor are the same model with the same effort; Orchestrator will not activate.',
         errRange: 'Needs an integer between {min} and {max}.',
+        scopeTitle: 'Configuration scope',
+        scopeGlobal: 'Global (all workspaces)',
+        scopeHint: 'Saved per workspace by default: the same plugin can use different planner / executor routes in different folders. Off shares the global configuration.',
+        workspaceScopedTitle: 'Save separately per workspace',
+        workspaceScopedOn: 'On: saves go to the current workspace and leave other workspaces alone.',
+        workspaceScopedOff: 'Off: every workspace uses the global configuration below; saved workspace values stay on disk but are ignored.',
+        noWorkspaces: 'No workspace is registered yet: add one in the sidebar first, or configure the global scope.',
+        savedWorkspace: 'Saved to workspace: {path}',
+        workspaceOnlyHint: 'This layer stores only values that differ from the global one; matching the global value inherits it again.',
+        workspaceFallback: '(workspace)',
       },
     }
 
@@ -166,10 +190,37 @@ window.__ModuleLoader__.load({
       return LIMITS[key].fallback
     }
 
+    /** Whether the plugin applies per-workspace overrides (schema default: on). */
+    function scopedOf(values) {
+      return !(values !== null && typeof values === 'object' && values.workspaceScoped === false)
+    }
+
+    /** The saved per-workspace overrides, tolerant of a missing or invalid map. */
+    function overridesOf(values) {
+      const map = values !== null && typeof values === 'object' ? values.workspaces : undefined
+      return map !== null && typeof map === 'object' && !Array.isArray(map) ? map : {}
+    }
+
+    /** Last scope this browser edited (`GLOBAL_SCOPE` or an absolute path). */
+    function readScopeChoice() {
+      try {
+        const value = window.localStorage.getItem(SCOPE_KEY)
+        return typeof value === 'string' && value !== '' ? value : null
+      } catch (_storageFailure) {
+        return null
+      }
+    }
+
+    /** Remember the edited scope; a browser without storage keeps it in memory only. */
+    function writeScopeChoice(scope) {
+      try { window.localStorage.setItem(SCOPE_KEY, scope) } catch (_storageFailure) { /* private mode */ }
+    }
+
     /** The full draft shape; missing wire keys take their schema defaults. */
     function normalize(values) {
       return {
         enabled: values !== null && typeof values === 'object' && values.enabled === true,
+        workspaceScoped: scopedOf(values),
         planner: routeOf(values, 'planner'),
         executor: routeOf(values, 'executor'),
         executorStepCap: countOf(values, 'executorStepCap'),
@@ -227,10 +278,81 @@ window.__ModuleLoader__.load({
         if (JSON.stringify(value) !== JSON.stringify(previous)) ops.push({ op: 'set', path, value })
       }
       put(['enabled'], next.enabled, accepted.enabled)
+      put(['workspaceScoped'], next.workspaceScoped, accepted.workspaceScoped)
       for (const role of ROLES) {
         for (const field of ROUTE_FIELDS) put([role, field], next[role][field], accepted[role][field])
       }
       for (const key of Object.keys(LIMITS)) put([key], next[key], accepted[key])
+      return ops
+    }
+
+    /** Every leaf a draft carries, in the order the form lays them out. */
+    const LEAF_PATHS = [
+      ['enabled'],
+      ['planner', 'provider'],
+      ['planner', 'model'],
+      ['planner', 'effort'],
+      ['executor', 'provider'],
+      ['executor', 'model'],
+      ['executor', 'effort'],
+      ['executorStepCap'],
+      ['toolFailThreshold'],
+      ['maxReviewRounds'],
+    ]
+
+    /** One leaf of a (possibly partial) nested object. */
+    function leafAt(values, path) {
+      let node = values
+      for (const key of path) {
+        if (node === null || typeof node !== 'object') return undefined
+        node = node[key]
+      }
+      return node
+    }
+
+    /** Fold one workspace override onto the global draft; absent leaves inherit. */
+    function applied(base, override) {
+      const source = override !== null && typeof override === 'object' ? override : {}
+      const route = (role) => {
+        const raw = source[role] !== null && typeof source[role] === 'object' ? source[role] : {}
+        return {
+          provider: typeof raw.provider === 'string' ? raw.provider : base[role].provider,
+          model: typeof raw.model === 'string' ? raw.model : base[role].model,
+          effort: typeof raw.effort === 'string' ? raw.effort : base[role].effort,
+        }
+      }
+      const count = (key) => (typeof source[key] === 'number' ? source[key] : base[key])
+      return {
+        enabled: typeof source.enabled === 'boolean' ? source.enabled : base.enabled,
+        workspaceScoped: base.workspaceScoped,
+        planner: route('planner'),
+        executor: route('executor'),
+        executorStepCap: count('executorStepCap'),
+        toolFailThreshold: count('toolFailThreshold'),
+        maxReviewRounds: count('maxReviewRounds'),
+      }
+    }
+
+    /**
+     * Path ops that store only the leaves a workspace overrides, and unset the
+     * ones the user brought back to the global value (so the file stays small
+     * and a later global edit reaches this workspace again).
+     */
+    function workspaceOps(base, path, next, previous) {
+      const ops = []
+      for (const leaf of LEAF_PATHS) {
+        const value = leafAt(next, leaf)
+        const before = leafAt(previous, leaf)
+        if (before !== undefined && JSON.stringify(before) === JSON.stringify(value)) continue
+        if (JSON.stringify(value) === JSON.stringify(leafAt(base, leaf))) {
+          if (before !== undefined) ops.push({ op: 'unset', path: ['workspaces', path, ...leaf] })
+          continue
+        }
+        ops.push({ op: 'set', path: ['workspaces', path, ...leaf], value })
+      }
+      // Every leaf went back to the global value: drop the empty workspace entry
+      // instead of leaving `workspaces: { path: {} }` behind.
+      if (ops.length > 0 && ops.every(op => op.op === 'unset')) ops.push({ op: 'unset', path: ['workspaces', path] })
       return ops
     }
 
@@ -288,6 +410,30 @@ window.__ModuleLoader__.load({
               groups: state.groups,
               error: String(error && error.message ? error.message : error),
             })
+          }
+        },
+      }
+    }
+
+    /**
+     * The registered workspaces, read from the Client `workspaces` service when
+     * the composition provides one. The configuration page needs the paths to
+     * offer a scope per workspace; a deployment without the service still edits
+     * the global layer and any override the config document already carries.
+     */
+    function createWorkspaceStore(read) {
+      let state = read()
+      const listeners = new Set()
+      return {
+        snapshot: () => state,
+        subscribe: (listener) => {
+          listeners.add(listener)
+          return () => { listeners.delete(listener) }
+        },
+        refresh: () => {
+          state = read()
+          for (const listener of [...listeners]) {
+            try { listener() } catch (_listenerFailure) { /* a broken subscriber must not stop the page */ }
           }
         },
       }
@@ -365,6 +511,13 @@ window.__ModuleLoader__.load({
       panelHead: { display: 'grid', gap: '6px', maxWidth: '72ch', marginBottom: '2px' },
       panelTitle: { margin: 0, fontSize: '20px', fontWeight: 600, lineHeight: 1.3 },
       panelDesc: { margin: 0, fontSize: '13px', lineHeight: 1.55, color: 'var(--dsw-alias-label-secondary)' },
+      scopeGroup: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' },
+      scopeLabel: { fontSize: '12px', color: 'var(--dsw-alias-label-secondary)', marginRight: '2px' },
+      scopeActive: {
+        borderColor: 'var(--dsw-alias-brand-primary)',
+        background: 'var(--dsw-alias-bg-layer-2)',
+        fontWeight: 600,
+      },
     }
 
     // ---------------------------------------------------------------- components
@@ -469,6 +622,12 @@ window.__ModuleLoader__.load({
      * the Plugins row page (whose Host shell injects `form`) and the sidebar
      * panel (which reads the same `configForms` entry itself). `state` is the
      * accepted snapshot, `mutate` the revision-fenced write.
+     *
+     * Two layers, both in the plugin entry's config document:
+     * - the global values, always shown as the "Global" scope;
+     * - per-workspace overrides (`workspaces[<absolute path>]`), edited when a
+     *   workspace scope is selected. `workspaceScoped` (default on) decides
+     *   whether the Host applies them.
      */
     function FormBody({ t, state, mutate }) {
       const snapshot = state
@@ -476,9 +635,14 @@ window.__ModuleLoader__.load({
       const [draft, setDraft] = useState(null)
       const [saving, setSaving] = useState(false)
       const [notice, setNotice] = useState(null)
+      const [scope, setScope] = useState(() => readScopeChoice() || GLOBAL_SCOPE)
+      const [workspaceRows, setWorkspaceRows] = useState(() => (workspaceStore !== null ? workspaceStore.snapshot() : []))
       useEffect(() => (catalogStore === null
         ? undefined
         : catalogStore.subscribe(() => { setCatalog(catalogStore.snapshot()) })), [])
+      useEffect(() => (workspaceStore === null
+        ? undefined
+        : workspaceStore.subscribe(() => { setWorkspaceRows(workspaceStore.snapshot()) })), [])
 
       // A new Host revision (our own save, or an edit elsewhere) refences the
       // draft, so a retry after a refusal always carries the current revision.
@@ -489,7 +653,30 @@ window.__ModuleLoader__.load({
           : current))
       }, [snapshot ? snapshot.revision : undefined])
 
-      const accepted = snapshot && snapshot.value && typeof snapshot.value === 'object' ? normalize(snapshot.value) : normalize({})
+      const raw = snapshot && snapshot.value && typeof snapshot.value === 'object' ? snapshot.value : {}
+      const scoped = scopedOf(raw)
+      const overrides = overridesOf(raw)
+      const globalDraft = normalize(raw)
+
+      // Scope rows: registered workspaces first, then any saved override whose
+      // workspace was removed from the registry (the value must stay reachable).
+      const known = []
+      const seen = new Set()
+      for (const row of workspaceRows) {
+        if (row.path === '' || seen.has(row.path)) continue
+        seen.add(row.path)
+        known.push({ path: row.path, title: row.title || row.path })
+      }
+      for (const path of Object.keys(overrides)) {
+        if (seen.has(path)) continue
+        seen.add(path)
+        known.push({ path, title: path })
+      }
+
+      const scopedPath = scoped && scope !== GLOBAL_SCOPE && seen.has(scope) ? scope : null
+      const effectiveScope = scopedPath === null ? GLOBAL_SCOPE : scopedPath
+      const previousOverride = scopedPath === null ? undefined : (overrides[scopedPath] || {})
+      const accepted = scopedPath === null ? globalDraft : applied(globalDraft, previousOverride)
       const editing = draft !== null
       const values = editing ? draft.values : accepted
       const usable = snapshot !== undefined && snapshot.status === 'ready'
@@ -501,6 +688,23 @@ window.__ModuleLoader__.load({
         setDraft(current => {
           const base = current !== null ? current : { values: accepted, revision: snapshot ? snapshot.revision : undefined }
           return { values: mutate(base.values), revision: base.revision }
+        })
+      }
+
+      const selectScope = (next) => {
+        setDraft(null)
+        setNotice(null)
+        setScope(next)
+        writeScopeChoice(next)
+      }
+
+      const toggleScoped = (checked) => {
+        setNotice(null)
+        setScope(GLOBAL_SCOPE)
+        writeScopeChoice(GLOBAL_SCOPE)
+        setDraft(current => {
+          const base = current !== null && scopedPath === null ? current.values : globalDraft
+          return { values: { ...base, workspaceScoped: checked }, revision: snapshot ? snapshot.revision : undefined }
         })
       }
 
@@ -525,7 +729,9 @@ window.__ModuleLoader__.load({
           setNotice({ kind: 'error', text: errors[0] })
           return
         }
-        const ops = diffOps(accepted, next)
+        const ops = scopedPath === null
+          ? diffOps(accepted, next)
+          : workspaceOps(globalDraft, scopedPath, next, previousOverride)
         if (ops.length === 0) {
           setDraft(null)
           setNotice({ kind: 'saved', text: t('noChanges') })
@@ -538,7 +744,7 @@ window.__ModuleLoader__.load({
           const acceptedWrite = await mutate(ops, revision)
           if (acceptedWrite) {
             setDraft(null)
-            setNotice({ kind: 'saved', text: t('saved') })
+            setNotice({ kind: 'saved', text: scopedPath === null ? t('saved') : t('savedWorkspace', { path: scopedPath }) })
           } else {
             setNotice({ kind: 'error', text: t('refused') })
           }
@@ -554,9 +760,44 @@ window.__ModuleLoader__.load({
       if (snapshot.status === 'unavailable') return h('p', { style: S.status }, t('unavailable'))
       if (!usable) return h('p', { style: S.status }, t('unavailable'))
 
+      const scopeButton = (path, label) => h('button', {
+        key: path,
+        type: 'button',
+        style: path === effectiveScope ? Object.assign({}, S.button, S.scopeActive) : S.button,
+        disabled,
+        'data-scope-path': path,
+        onClick: () => { selectScope(path) },
+      }, label)
+
       return h('div', { style: S.page, 'data-orchestrator-config': '' },
         h('p', { style: S.intro }, t('intro')),
         !writable ? h('p', { style: S.hint }, t('readOnly')) : null,
+        h('section', { style: S.section, 'data-scope-bar': '' },
+          h('div', { style: S.switchRow },
+            h('input', {
+              id: 'dsh-orchestrator-workspace-scoped',
+              type: 'checkbox',
+              style: S.switch,
+              checked: scoped,
+              disabled,
+              'data-field': 'workspaceScoped',
+              onChange: event => { toggleScoped(event.target.checked) },
+            }),
+            h('div', {},
+              h('label', { htmlFor: 'dsh-orchestrator-workspace-scoped', style: S.label }, t('workspaceScopedTitle')),
+              h('p', { style: S.hint }, t(scoped ? 'workspaceScopedOn' : 'workspaceScopedOff')),
+            ),
+          ),
+          scoped
+            ? h('div', { style: S.scopeGroup },
+              h('span', { style: S.scopeLabel }, t('scopeTitle')),
+              scopeButton(GLOBAL_SCOPE, t('scopeGlobal')),
+              known.map(row => scopeButton(row.path, row.title)),
+            )
+            : null,
+          scoped && known.length === 0 ? h('p', { style: S.hint }, t('noWorkspaces')) : null,
+          scoped && scopedPath !== null ? h('p', { style: S.hint }, t('workspaceOnlyHint')) : null,
+        ),
         catalog.status === 'loading' ? h('p', { style: S.hint }, t('catalogLoading')) : null,
         catalog.status === 'error' ? h('p', { style: S.hint }, t('catalogError')) : null,
         h(RoleSection, {
@@ -646,7 +887,7 @@ window.__ModuleLoader__.load({
           h('p', { style: notice && notice.kind === 'error' ? S.error : notice && notice.kind === 'saved' ? S.saved : S.status, role: 'status' },
             notice
               ? notice.text
-              : `${t('currentTitle')}: ${snapshot.value && snapshot.value.enabled === true ? '' : `${t('currentOff')} · `}${routeText(accepted.planner, t)} → ${routeText(accepted.executor, t)}`),
+              : `${t('currentTitle')}: ${snapshot.value && snapshot.value.enabled === true ? '' : `${t('currentOff')} · `}${routeText(accepted.planner, t)} → ${routeText(accepted.executor, t)}${scopedPath === null ? '' : ` · ${scopedPath}`}`),
           h('div', { style: S.actions },
             editing
               ? h('button', {
@@ -738,6 +979,8 @@ window.__ModuleLoader__.load({
     // The route page also renders the summary view; both share the module's one
     // catalog store, loaded on apply and refreshed on Host model events.
     let catalogStore = null
+    // Registered workspaces, shared by every surface that offers a scope.
+    let workspaceStore = null
 
     /** The browser plugin. */
     function apply(ctx) {
@@ -752,6 +995,36 @@ window.__ModuleLoader__.load({
       }
       catalogStore = createCatalog(loadCatalog)
       void catalogStore.refresh()
+
+      const workspaceService = () => {
+        try { return typeof ctx.get === 'function' ? ctx.get('workspaces') : undefined } catch (_lookupFailure) { return undefined }
+      }
+      const readWorkspaces = () => {
+        const list = workspaceService()?.list
+        if (!list || typeof list.getSnapshot !== 'function') return []
+        const snapshot = list.getSnapshot()
+        const items = snapshot && Array.isArray(snapshot.items) ? snapshot.items : []
+        return items
+          .map(row => ({
+            path: typeof row.path === 'string' ? row.path : '',
+            title: typeof row.displayTitle === 'string' && row.displayTitle !== ''
+              ? row.displayTitle
+              : (typeof row.title === 'string' && row.title !== '' ? row.title : ''),
+          }))
+          .filter(row => row.path !== '')
+      }
+      workspaceStore = createWorkspaceStore(readWorkspaces)
+      // The workspace service may mount after this bundle: an optional
+      // injection resolves whenever it does, and keeps the list fresh.
+      if (typeof ctx.inject === 'function') {
+        ctx.inject(['workspaces'], (scope) => {
+          const list = scope.workspaces?.list
+          if (!list) return
+          workspaceStore.refresh()
+          if (typeof list.subscribe !== 'function') return
+          scope.effect(() => list.subscribe(() => { workspaceStore.refresh() }), 'dsh-orchestrator: workspace scopes')
+        })
+      }
       ctx.effect(() => ctx.remote.$on('llm/adapters-updated', () => { void catalogStore.refresh() }), 'dsh-orchestrator: adapter invalidations')
       ctx.effect(() => ctx.remote.$on('settings/document-updated', () => { void catalogStore.refresh() }), 'dsh-orchestrator: settings invalidations')
       ctx.effect(() => ctx.on('connection/reset', () => { void catalogStore.refresh() }), 'dsh-orchestrator: connection reset')
@@ -804,7 +1077,10 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'locale', 'remote', 'remote.session'],
       apply,
-      __test: { NS, ROW_KEY, VIRTUAL, LIMITS, dictionaries, normalize, routeText, sameRoute, routeReady, validate, diffOps, effortIds, modelOf, createCatalog },
+      __test: {
+        NS, ROW_KEY, VIRTUAL, LIMITS, dictionaries, normalize, routeText, sameRoute, routeReady, validate, diffOps,
+        effortIds, modelOf, createCatalog, scopedOf, overridesOf, applied, workspaceOps, leafAt, LEAF_PATHS, GLOBAL_SCOPE,
+      },
     }
   },
 })
