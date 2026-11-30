@@ -34,7 +34,7 @@ import type { Config as OrchestratorConfig } from './config.js'
 import { nextReviewRound, roleEvent, roleProjectionDefinition, sameSelection } from './projection.js'
 import { baseValues, resolveValues } from './workspace.js'
 import type { ConfigValues, RouteValues } from './workspace.js'
-import { PLAN_MAX_CHARS, ROLE_RECORD } from './types.js'
+import { PLAN_MAX_CHARS, ROLE_RECORD, SUMMARY_MAX_CHARS } from './types.js'
 import type { Role, RoleEvent, RoleSelection, RoleUnitState } from './types.js'
 import { NOTICES, executorSection, plannerSection } from './prompts.js'
 import { plannerDenialReason } from './policy.js'
@@ -210,7 +210,11 @@ class OrchestratorAdapter extends LlmAdapter {
     if (route === undefined || route.provider === ROUTE) {
       throw new Error('dsh-orchestrator: planner route not configured (run /orchestrator config)')
     }
-    return this.ctx.llm.stream({ ...options, provider: route.provider, model: route.model, reasoningEffort: route.reasoningEffort })
+    // maxTokens was computed for the previous model: forwarding it would impose
+    // that cap on the target (e.g. 384000 on glm-5.4, limit 131072 → zhipu 1210).
+    // The target's own defaultMaxTokens (pi-ai) must decide instead.
+    const { maxTokens: _drop, ...forwarded } = options
+    return this.ctx.llm.stream({ ...forwarded, provider: route.provider, model: route.model, reasoningEffort: route.reasoningEffort })
   }
 }
 
@@ -321,23 +325,34 @@ export default class Orchestrator extends Service {
       const session = agent.session
       if (depthOf(session) !== 0) return
       const state = this.state(session)
-      if (state.role !== 'executor') return
+      if (state.role === null) return
       try {
         const values = this.values(session)
         if (!values.enabled) return
-        // A queued /off wins over the review: the next pre-step closes the loop.
+        // A queued /off wins over the review / completion: the next pre-step closes the loop.
         if (this.pendingOff.has(session)) return
-        // A steer already queued by an earlier listener belongs to the executor.
+        // A steer already queued by an earlier listener belongs to the current role.
         if (agent.inbox.nextStep.length > 0) return
         // The user switched models by hand: let the pre-step's model-changed rule close the loop.
         if (agent.model.current()?.provider !== ROUTE) return
-        const planner = routeOf(values.planner)
-        if (planner === undefined) return
-        this.transition(session, 'planner', 'review', { selection: planner })
-        this.adapter.setRole(session, 'planner', this.routesOf(values))
-        agent.steer(notice(NOTICES.review))
+
+        if (state.role === 'executor') {
+          const planner = routeOf(values.planner)
+          if (planner === undefined) return
+          this.transition(session, 'planner', 'review', { selection: planner })
+          this.adapter.setRole(session, 'planner', this.routesOf(values))
+          agent.steer(notice(NOTICES.review))
+          return
+        }
+
+        // Planner finished a planned loop: emit a dedicated completion card
+        // carrying the final summary and the turn's total activity counts.
+        if (state.role === 'planner' && state.plan !== null && state.reason !== 'done') {
+          const summary = formatSummary(state.lastStepText)
+          this.transition(session, 'planner', 'done', summary === undefined ? {} : { summary })
+        }
       } catch (error: unknown) {
-        ctx.logger.warn('dsh-orchestrator: review hand-back failed: %o', error)
+        ctx.logger.warn('dsh-orchestrator: turn-stopping hook failed: %o', error)
       }
     })
 
@@ -686,4 +701,12 @@ type CommandResult = { kind: 'success' | 'error', text: string }
 
 function isAbort(error: unknown): boolean {
   return error instanceof Error && (error.name === 'AbortError' || error.name === 'CancellationError')
+}
+
+/** Trim and cap the planner's final reply for the completion card. */
+export function formatSummary(raw: string): string | undefined {
+  const trimmed = raw.trim()
+  if (trimmed === '') return undefined
+  if (trimmed.length <= SUMMARY_MAX_CHARS) return trimmed
+  return `${trimmed.slice(0, SUMMARY_MAX_CHARS - 1)}…`
 }

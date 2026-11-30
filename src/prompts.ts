@@ -68,6 +68,14 @@ ${exhausted
 
   const parts = [COMMON, '', '## Your role: PLANNER', PLANNER_TOOLS, '', intro, '']
   if (firstPass) {
+    parts.push(
+      '## Requirement audit (first pass)',
+      'Before writing a plan, audit the requirement against the user\'s intent:',
+      '- load the `grill-with-docs` and `wayfinder` skills with the `skill` tool (exact names; if a load fails, continue planning without it — do not retry);',
+      '- every clarification the audit raises must go through `ask_user_question` — never question the user in your reply body;',
+      '- if you cannot read an image the request depends on (`read_image` fails or is unavailable), write a plan step whose verify says the executor reads it.',
+      '',
+    )
     parts.push(PLAN_FORMAT)
   } else {
     parts.push(

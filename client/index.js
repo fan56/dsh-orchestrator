@@ -39,6 +39,9 @@ window.__ModuleLoader__.load({
     const SCOPE_KEY = 'dsh.orchestrator.scope'
     /** Record type written by the host half on every role change. */
     const ROLE_RECORD = 'plugin:dsh-orchestrator/role'
+    /** Max collapsed rows listed in the panel, and their text budget. */
+    const MUTED_LIMIT = 50
+    const MUTED_CHARS = 160
 
     /** Host clamps the same values in the loop; these are the documented bounds. */
     const LIMITS = {
@@ -117,14 +120,34 @@ window.__ModuleLoader__.load({
         reviewRound: '复核 {round}',
         steps: '执行 {steps} 步',
         failures: '失败 {count}',
+        commands: '命令 {count}',
+        thinkBlocks: '思考块 {count}',
+        cardSteps: '执行 {steps} 步',
+        cardCommands: '命令 {count}',
+        cardFailures: '失败 {count}',
+        cardThinkBlocks: '思考块 {count}',
+        activityTitle: '本次输入以来',
+        activityTotal: '命令 {commands} · 失败 {failures} · 思考块 {blocks}',
+        activityByTool: '按工具',
+        activityEmpty: '本次输入后还没有工具调用',
+        activityMutedTitle: '已收起的内容',
+        activityMutedEmpty: '没有收起任何内容',
+        activityMutedMore: '还有 {count} 条未显示',
+        consecutive: '连续失败 {count}',
         switches: '{count} 次切换',
         plan: '计划',
         notes: '复核备注',
         timeline: '时间线',
+        statusPlanning: '规划/审计中',
+        statusReviewing: '复核中',
+        statusExecuting: '执行中',
+        statusDone: '已完成',
         current: '当前模型',
         emptyPlan: '还没有计划',
         emptyTimeline: '还没有角色切换',
         truncated: '（计划超出长度限制，尾部已截断）',
+        doneTitle: '已完成',
+        doneFallbackSummary: '本轮编排已完成。',
         reasonActivate: '激活',
         reasonOff: '关闭',
         reasonHandoff: '交接给执行',
@@ -133,6 +156,7 @@ window.__ModuleLoader__.load({
         reasonFailures: '连续失败',
         reasonUser: '新消息',
         reasonModel: '手动切换模型',
+        reasonDone: '已完成总结',
       },
       en: {
         panelLabel: 'Orchestrator',
@@ -201,14 +225,34 @@ window.__ModuleLoader__.load({
         reviewRound: 'Review {round}',
         steps: '{steps} steps',
         failures: '{count} failed',
+        commands: '{count} commands',
+        thinkBlocks: '{count} thinking blocks',
+        cardSteps: '{steps} steps',
+        cardCommands: '{count} commands',
+        cardFailures: '{count} failed',
+        cardThinkBlocks: '{count} thinking blocks',
+        activityTitle: 'Since your last message',
+        activityTotal: '{commands} commands · {failures} failed · {blocks} thinking blocks',
+        activityByTool: 'By tool',
+        activityEmpty: 'No tool calls since your last message',
+        activityMutedTitle: 'Collapsed content',
+        activityMutedEmpty: 'Nothing collapsed',
+        activityMutedMore: '{count} more not shown',
+        consecutive: '{count} in a row failed',
         switches: '{count} switches',
         plan: 'Plan',
         notes: 'Review notes',
         timeline: 'Timeline',
+        statusPlanning: 'Planning / auditing',
+        statusReviewing: 'Reviewing',
+        statusExecuting: 'Executing',
+        statusDone: 'Done',
         current: 'Current model',
         emptyPlan: 'No plan yet',
         emptyTimeline: 'No role switches yet',
         truncated: '(plan truncated at the length limit)',
+        doneTitle: 'Completed',
+        doneFallbackSummary: 'Orchestration completed.',
         reasonActivate: 'Activated',
         reasonOff: 'Off',
         reasonHandoff: 'Handed to the executor',
@@ -217,6 +261,7 @@ window.__ModuleLoader__.load({
         reasonFailures: 'Consecutive failures',
         reasonUser: 'New message',
         reasonModel: 'Model switched by hand',
+        reasonDone: 'Completed with summary',
       },
     }
 
@@ -1070,6 +1115,54 @@ window.__ModuleLoader__.load({
       return effort === '' ? model : `${model} · ${effort}`
     }
 
+    /**
+     * The activity counters of a projection view, tolerant of an older payload
+     * that predates them (a session restored from a v2 checkpoint).
+     */
+    function activityOf(raw) {
+      const source = raw !== null && typeof raw === 'object' && raw.activity !== null && typeof raw.activity === 'object'
+        ? raw.activity
+        : {}
+      const count = value => (Number.isInteger(value) && value >= 0 ? value : 0)
+      const byTool = {}
+      const tools = source.byTool !== null && typeof source.byTool === 'object' ? source.byTool : {}
+      for (const [name, calls] of Object.entries(tools)) {
+        if (Number.isInteger(calls) && calls > 0) byTool[name] = calls
+      }
+      return {
+        toolCalls: count(source.toolCalls),
+        toolFailures: count(source.toolFailures),
+        reasoningBlocks: count(source.reasoningBlocks),
+        byTool,
+      }
+    }
+
+    /** `[name, calls]` pairs, busiest tool first, then alphabetical. */
+    function toolPairs(activity) {
+      return Object.entries(activity.byTool).sort((left, right) => {
+        if (right[1] !== left[1]) return right[1] - left[1]
+        return left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0
+      })
+    }
+
+    /**
+     * The phase counters of one role-switch record. `null` when the record
+     * carries no phase snapshot (pre-v4 logs, or an opening record with no
+     * closing phase) or a malformed one — the card then renders no metrics
+     * row at all, never a noisy "0 · 0 · 0".
+     */
+    function phaseOf(data) {
+      if (data === null || typeof data !== 'object') return null
+      const source = data.phase
+      if (source === null || typeof source !== 'object' || Array.isArray(source)) return null
+      const count = value => (Number.isInteger(value) && value >= 0 ? value : 0)
+      return {
+        toolCalls: count(source.toolCalls),
+        toolFailures: count(source.toolFailures),
+        reasoningBlocks: count(source.reasoningBlocks),
+      }
+    }
+
     /** Reason → locale key, for the timeline. */
     const REASON_KEYS = {
       activate: 'reasonActivate',
@@ -1080,6 +1173,7 @@ window.__ModuleLoader__.load({
       'tool-failures': 'reasonFailures',
       user: 'reasonUser',
       'model-changed': 'reasonModel',
+      done: 'reasonDone',
     }
 
     /** Clock time (host local) of one event (epoch ms). */
@@ -1113,7 +1207,7 @@ window.__ModuleLoader__.load({
         if (event.type !== ROLE_RECORD) return null
         const data = event.data
         if (data === null || typeof data !== 'object') return null
-        if (data.prev === data.role) return null
+        if (data.prev === data.role && data.reason !== 'done') return null
         return { id: String(event.seq), role: 'start' }
       },
       start(context, match) {
@@ -1131,6 +1225,10 @@ window.__ModuleLoader__.load({
           reviewRound: Number.isInteger(data.reviewRound) ? data.reviewRound : 0,
           plan: typeof data.plan === 'string' ? data.plan : '',
           model,
+          summary: typeof data.summary === 'string' ? data.summary : '',
+          // The closing phase's counters (or turn totals on `done`), or null for a pre-v4 record.
+          phase: phaseOf(data),
+          phaseSteps: Number.isInteger(data.phaseSteps) && data.phaseSteps >= 0 ? data.phaseSteps : null,
         }
       },
       update: (context) => context.state,
@@ -1150,54 +1248,90 @@ window.__ModuleLoader__.load({
       },
     }
 
-    /** Transcript row for one role switch (scheme 3/4 of widget-designs.html). */
+    /** Transcript row for one role switch or completion (scheme 4 `.switch-node`). */
     function RoleSwitchRow(props) {
       const t = typeof props.t === 'function' ? props.t : (key) => key
       const node = props.node
       const data = node && node.data ? node.data : {}
+      const isDone = data.reason === 'done'
       const reason = t(REASON_KEYS[data.reason] ?? 'reasonUser')
-      const detail = data.model !== ''
-        ? `${t('reviewRound', { round: String(data.reviewRound ?? 0) })} · ${t('current')} ${data.model}`
-        : t('reviewRound', { round: String(data.reviewRound ?? 0) })
-      const steps = data.reason === 'handoff' ? stepChips(data.plan) : []
+      const baseDetails = [t('reviewRound', { round: String(data.reviewRound ?? 0) })]
+      if (data.model !== '') baseDetails.push(`${t('current')} ${data.model}`)
+      // The metrics of the phase this record CLOSES (`prev` role's work), or
+      // the full turn's totals for `done`. `null` = a pre-v4 record: no metrics.
+      const phase = phaseOf(data)
+      const metrics = []
+      if (phase !== null) {
+        if ((data.prev === 'executor' || isDone) && Number.isInteger(data.phaseSteps) && data.phaseSteps >= 0) {
+          metrics.push({ text: t('cardSteps', { steps: String(data.phaseSteps) }) })
+        }
+        metrics.push({ text: t('cardCommands', { count: String(phase.toolCalls) }) })
+        metrics.push({
+          text: t('cardFailures', { count: String(phase.toolFailures) }),
+          ...(phase.toolFailures > 0 ? { warn: true } : {}),
+        })
+        metrics.push({ text: t('cardThinkBlocks', { count: String(phase.reasoningBlocks) }) })
+      }
+      const detailParts = [...baseDetails]
+      metrics.forEach((metric, index) => {
+        detailParts.push(h('span', {
+          key: `pm${index}`,
+          className: 'dsh-orc-nodeMetric',
+          ...(metric.warn === true ? { 'data-warn': '1' } : {}),
+        }, metric.text))
+      })
+      const detailChildren = []
+      detailParts.forEach((part, index) => {
+        if (index > 0) detailChildren.push(' · ')
+        detailChildren.push(part)
+      })
+      const iconGlyph = isDone
+        ? h('svg', { width: 12, height: 12, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2.2, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+          h('path', { d: 'M20 6 9 17l-5-5' }))
+        : h('svg', { width: 12, height: 12, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+          h('path', { d: 'm17 2 4 4-4 4' }),
+          h('path', { d: 'M3 11v-1a4 4 0 0 1 4-4h14' }),
+          h('path', { d: 'm7 22-4-4 4-4' }),
+          h('path', { d: 'M21 13v1a4 4 0 0 1-4 4H3' }))
+      const summaryText = isDone
+        ? (typeof data.summary === 'string' && data.summary.trim() !== '' ? data.summary.trim() : t('doneFallbackSummary'))
+        : ''
+
       return h('div', { className: 'dsh-orc-node', 'data-kind': data.reason, 'data-orchestrator-node': '' },
-        h('span', { className: 'dsh-orc-nodeIcon' },
-          h('svg', { width: 15, height: 15, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
-            h('path', { d: 'm17 2 4 4-4 4' }),
-            h('path', { d: 'M3 11v-1a4 4 0 0 1 4-4h14' }),
-            h('path', { d: 'm7 22-4-4 4-4' }),
-            h('path', { d: 'M21 13v1a4 4 0 0 1-4 4H3' }))),
+        h('span', { className: 'dsh-orc-nodeIcon' }, iconGlyph),
         h('span', { className: 'dsh-orc-nodeBody' },
           h('span', { className: 'dsh-orc-nodeLine' },
-            h('span', { className: 'dsh-orc-chip', 'data-role': data.prev }, roleText(data.prev, t)),
-            h('span', { className: 'dsh-orc-nodeArrow' }, '→'),
-            h('span', { className: 'dsh-orc-chip', 'data-role': data.role }, roleText(data.role, t)),
+            ...(isDone
+              ? [h('span', { key: 'who', className: 'dsh-orc-nodeWho' }, t('doneTitle'))]
+              : [
+                h('span', { key: 'from', className: 'dsh-orc-nodeWho' }, roleText(data.prev, t)),
+                h('span', { key: 'arrow', className: 'dsh-orc-nodeArrow' }, '→'),
+                h('span', { key: 'to', className: 'dsh-orc-nodeWho' }, roleText(data.role, t)),
+              ]),
             h('span', { className: 'dsh-orc-nodeReason' }, reason),
             h('span', { className: 'dsh-orc-nodeTime' }, clockOf(data.time))),
-          h('span', { className: 'dsh-orc-nodeDetail' }, detail),
-          steps.length > 0
-            ? h('span', { className: 'dsh-orc-steps' },
-              ...steps.map((step, index) => h('span', {
-                key: `s${index}`,
-                className: 'dsh-orc-stepChip',
-                title: `${step.no}. ${step.text}`,
-              }, `${step.no}. ${step.text}`)))
+          h('span', { className: 'dsh-orc-nodeDetail' }, ...detailChildren),
+          isDone
+            ? h('div', { className: 'dsh-orc-nodeSummary' }, summaryText)
             : null))
     }
 
     const DOCK_CSS = `
-.dsh-orc-node{display:flex;align-items:flex-start;gap:8px;margin:4px 0;padding:8px 12px;border-radius:10px;background:var(--dsw-alias-bg-layer-1);font-size:13px;line-height:20px;color:var(--dsw-alias-label-primary)}
-.dsh-orc-nodeIcon{flex:none;display:inline-flex;color:var(--dsw-alias-label-tertiary);padding-top:2px}
-.dsh-orc-nodeBody{display:flex;flex-direction:column;gap:1px;min-width:0}
-.dsh-orc-nodeLine{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
-.dsh-orc-nodeLine .dsh-orc-chip{font-weight:500}
+.dsh-orc-node{display:flex;align-items:flex-start;gap:10px;margin:0;padding:2px 0 2px 2px;max-width:92%;border:0;border-radius:0;background:transparent;box-shadow:none;font-size:13px;line-height:20px;color:var(--dsw-alias-label-primary)}
+.dsh-orc-nodeIcon{box-sizing:border-box;flex:none;width:22px;height:22px;margin-top:1px;border-radius:7px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);display:grid;place-items:center;color:var(--dsw-alias-state-business-primary)}
+.dsh-orc-node[data-kind="review"] .dsh-orc-nodeIcon{color:var(--dsw-alias-state-warn-primary)}
+.dsh-orc-node[data-kind="tool-failures"] .dsh-orc-nodeIcon{color:var(--dsw-alias-state-error-primary)}
+.dsh-orc-node[data-kind="progress"] .dsh-orc-nodeIcon,.dsh-orc-node[data-kind="done"] .dsh-orc-nodeIcon{color:var(--dsw-alias-state-success-primary)}
+.dsh-orc-nodeBody{display:flex;flex-direction:column;gap:0;min-width:0;flex:1}
+.dsh-orc-nodeLine{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+.dsh-orc-nodeWho{font-size:13px;font-weight:600;line-height:20px;color:var(--dsw-alias-label-primary)}
 .dsh-orc-nodeArrow{color:var(--dsw-alias-label-tertiary)}
-.dsh-orc-nodeReason{color:var(--dsw-alias-label-primary-dimmed)}
-.dsh-orc-nodeTime{margin-left:auto;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums;font-size:12px}
-.dsh-orc-nodeDetail{color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px}
-.dsh-orc-steps{display:flex;gap:6px;flex-wrap:nowrap;overflow-x:auto;margin-top:4px;padding-bottom:2px}
-.dsh-orc-stepChip{flex:none;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;border-radius:999px;padding:1px 9px;font-size:12px;line-height:18px;background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 12%,transparent);color:var(--dsw-alias-label-primary-dimmed)}
-[data-orchestrator-muted][data-chat-group-part="response"]{display:none}
+.dsh-orc-nodeReason{font-size:12px;color:var(--dsw-alias-label-secondary)}
+.dsh-orc-nodeTime{margin-left:auto;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums;font-size:11px}
+.dsh-orc-nodeDetail{margin-top:2px;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px;font-variant-numeric:tabular-nums}
+.dsh-orc-nodeMetric[data-warn="1"]{color:var(--dsw-alias-state-error-primary)}
+.dsh-orc-nodeSummary{margin-top:6px;padding:8px 12px;border-radius:8px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font-size:13px;line-height:1.6;white-space:pre-wrap;word-break:break-word}
+[data-orchestrator-muted][data-chat-group-part="response"],[data-orchestrator-muted][data-chat-group-part="reasoning"],[data-orchestrator-muted][data-chat-flow-kind="tool-call"]{display:none!important}
 .dsh-orc-dock{box-sizing:border-box;width:calc(100% - var(--dsh-composer-side-clearance) - var(--dsh-composer-side-clearance) - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset));margin:0 auto;display:flex;flex-direction:column;gap:6px;font-size:12px}
 .dsh-orc-bar{isolation:isolate;box-sizing:border-box;width:100%;max-width:calc(var(--dsh-composer-card-max-width) - 4 * var(--dsh-composer-dock-inset));--dsw-elevation-stroke-color:var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-md);height:32px;box-shadow:var(--dsw-elevation-panel);border:0;align-items:center;gap:8px;margin:0 auto;padding:3px 6px 3px 11px;display:flex;position:relative;cursor:pointer;background:0 0;color:var(--dsw-alias-label-primary);font:inherit;text-align:left}
 .dsh-orc-bar:before{z-index:-1;border-radius:inherit;background:var(--dsw-specific-menu);backdrop-filter:var(--dsw-menu-backdrop-filter);content:"";pointer-events:none;position:absolute;inset:0}
@@ -1206,9 +1340,10 @@ window.__ModuleLoader__.load({
 .dsh-orc-glyph{flex:none;display:inline-flex;color:var(--dsw-alias-label-tertiary)}
 .dsh-orc-title{flex:none;font-size:13px;font-weight:500;line-height:22px}
 .dsh-orc-chip{flex:none;border-radius:999px;padding:1px 8px;font-size:11px;line-height:16px;font-weight:500}
-.dsh-orc-chip[data-role="planner"]{background:color-mix(in srgb,var(--dsw-alias-state-info-primary) 14%,transparent);color:var(--dsw-alias-state-info-primary)}
+.dsh-orc-chip[data-role="planner"]{background:color-mix(in srgb,var(--dsw-alias-state-business-primary) 14%,transparent);color:var(--dsw-alias-state-business-primary)}
 .dsh-orc-chip[data-role="executor"]{background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 14%,transparent);color:var(--dsw-alias-state-success-primary)}
 .dsh-orc-chip[data-role="off"]{background:color-mix(in srgb,currentColor 10%,transparent);opacity:.72}
+.dsh-orc-status{flex:none;color:var(--dsw-alias-label-primary-dimmed);line-height:20px}
 .dsh-orc-metric{flex:none;color:var(--dsw-alias-label-primary-dimmed);font-variant-numeric:tabular-nums;line-height:20px}
 .dsh-orc-metric[data-warn="1"]{color:var(--dsw-alias-state-error-primary)}
 .dsh-orc-model{min-width:0;margin-left:auto;color:var(--dsw-alias-label-tertiary);text-overflow:ellipsis;white-space:nowrap;overflow:hidden;max-width:40%;line-height:20px}
@@ -1225,6 +1360,12 @@ window.__ModuleLoader__.load({
 .dsh-orc-empty{color:var(--dsw-alias-label-tertiary)}
 .dsh-orc-route{display:flex;gap:8px;color:var(--dsw-alias-label-tertiary)}
 .dsh-orc-routeValue{color:var(--dsw-alias-label-primary-dimmed)}
+.dsh-orc-activity{color:var(--dsw-alias-label-primary-dimmed);font-variant-numeric:tabular-nums}
+.dsh-orc-tools{display:flex;flex-wrap:wrap;gap:5px;margin-top:2px}
+.dsh-orc-toolPill{border-radius:999px;padding:0 8px;font-size:11px;line-height:18px;background:color-mix(in srgb,var(--dsw-alias-label-primary) 8%,transparent);color:var(--dsw-alias-label-primary-dimmed);font-variant-numeric:tabular-nums}
+.dsh-orc-mutedRow{display:flex;gap:8px;align-items:baseline;min-width:0;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px}
+.dsh-orc-mutedKind{flex:none;font-size:11px;color:var(--dsw-alias-label-tertiary);opacity:.8}
+.dsh-orc-mutedText{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 @media (prefers-reduced-motion:reduce){.dsh-orc-chevron{transition:none}}
 `
 
@@ -1238,35 +1379,93 @@ window.__ModuleLoader__.load({
       document.head.appendChild(tag)
     }
 
+    /** `data-chat-flow-kind` of a row, or null. */
+    function flowKindOf(row) {
+      return typeof row.getAttribute === 'function' ? row.getAttribute('data-chat-flow-kind') : null
+    }
+
     /**
-     * Silence the executor's intermediate replies while its phase is running.
+     * Collapse EVERYTHING a phase produced, so after a user message the only
+     * rows left are the user row, the role rows and the status card.
      *
-     * The transcript is a flat row of `[data-chat-flow-kind]` wrappers. A
-     * handoff row opens an executor phase and the next role row (review,
-     * progress, tool-failures, off, …) closes it. Only `assistant-step` rows
-     * with group part `response` are muted: reasoning and tool calls stay
-     * untouched, and the final answer after the closing row stays visible.
-     * Idempotent: every call clears prior marks and recomputes all ranges.
+     * The transcript is a flat list of `[data-chat-flow-kind]` rows (the role
+     * rows are ours, kind `orchestrator-role`). A PHASE opens at a role row or
+     * at a user message row (`user` / `steering`), and closes at the next such
+     * row. Inside a phase these rows are muted, whichever phase state it is in:
+     *   - `assistant-step` with group part `response`  (the replies, including
+     *     the phase's FINAL report: the card is the only thing the user reads)
+     *   - `assistant-step` with group part `reasoning` (the thinking blocks)
+     *   - `tool-call`                                  (the command rows)
+     * `context` / `turn-process` / `turn-tail` are empty or pure metadata and
+     * stay untouched, as do the user row and the role rows themselves.
+     *
+     * A phase that starts at a user row counts only when a role row exists
+     * later in the transcript: a plain conversation with no orchestrator rows
+     * mutes nothing at all.
+     * The host folds tool/reasoning rows into a turn's process disclosure
+     * (`hidden="until-found"` + `data-turn-process-hidden`) only AFTER the turn
+     * ends, so this rule must mark them itself — during a run they are visible.
+     * Idempotent: recomputes every range, then only toggles marks that changed.
      */
-    function muteExecutorReplies(container) {
+    function mutePhaseReplies(container) {
       if (!container || typeof container.querySelectorAll !== 'function') return
-      const handoffs = Array.from(container.querySelectorAll('.dsh-orc-node[data-kind="handoff"]'))
-      const marked = Array.from(container.querySelectorAll('[data-orchestrator-muted]'))
-      for (const node of marked) node.removeAttribute('data-orchestrator-muted')
-      for (const handoff of handoffs) {
-        const wrapper = typeof handoff.closest === 'function'
-          ? handoff.closest('[data-chat-flow-kind]')
-          : null
-        if (!wrapper) continue
-        let cursor = wrapper.nextElementSibling
-        while (cursor) {
-          if (typeof cursor.querySelectorAll === 'function' && cursor.querySelectorAll('.dsh-orc-node').length > 0) break
-          const kind = typeof cursor.getAttribute === 'function' ? cursor.getAttribute('data-chat-flow-kind') : null
-          const part = typeof cursor.getAttribute === 'function' ? cursor.getAttribute('data-chat-group-part') : null
-          if (kind === 'assistant-step' && part === 'response') cursor.setAttribute('data-orchestrator-muted', '')
-          cursor = cursor.nextElementSibling
+      const rows = Array.from(container.querySelectorAll('[data-chat-flow-kind]') ?? [])
+      const isRoleRow = row => flowKindOf(row) === 'orchestrator-role'
+        || (typeof row.querySelectorAll === 'function' && row.querySelectorAll('.dsh-orc-node').length > 0)
+      const isUserRow = row => flowKindOf(row) === 'user' || flowKindOf(row) === 'steering'
+      /** Rows the status card replaces: replies, reasoning blocks, tool calls. */
+      const isPhaseOutput = row => {
+        const kind = flowKindOf(row)
+        if (kind === 'tool-call') return true
+        if (kind !== 'assistant-step') return false
+        if (typeof row.getAttribute !== 'function') return false
+        const part = row.getAttribute('data-chat-group-part')
+        return part === 'response' || part === 'reasoning'
+      }
+      // hasRoleFrom[i]: a role row exists at index i or later.
+      const hasRoleFrom = new Array(rows.length).fill(false)
+      let suffix = false
+      for (let index = rows.length - 1; index >= 0; index -= 1) {
+        hasRoleFrom[index] = suffix
+        if (isRoleRow(rows[index])) suffix = true
+      }
+      const boundaries = []
+      rows.forEach((row, index) => { if (isRoleRow(row) || isUserRow(row)) boundaries.push(index) })
+      const targets = new Set()
+      for (let at = 0; at < boundaries.length; at += 1) {
+        const start = boundaries[at]
+        const startIsRole = isRoleRow(rows[start])
+        if (!startIsRole && !hasRoleFrom[start]) continue
+        const end = at + 1 < boundaries.length ? boundaries[at + 1] : rows.length
+        for (let index = start + 1; index < end; index += 1) {
+          if (isPhaseOutput(rows[index])) targets.add(rows[index])
         }
       }
+      const marked = Array.from(container.querySelectorAll('[data-orchestrator-muted]') ?? [])
+      for (const node of marked) if (!targets.has(node)) node.removeAttribute('data-orchestrator-muted')
+      for (const node of targets) {
+        if (node.getAttribute('data-orchestrator-muted') !== '') node.setAttribute('data-orchestrator-muted', '')
+      }
+    }
+
+    /**
+     * A mutation can change the mute ranges only when it adds or removes a
+     * transcript row. Match stable data attributes: `.flowItem` is a hashed
+     * CSS-module class at runtime (0 matches in a real renderer) and only
+     * `.dsh-orc-node` would trip the old predicate, before the replies mount.
+     */
+    function isTranscriptMutation(records) {
+      const hasRow = (node) => {
+        if (!node || typeof node !== 'object') return false
+        if (typeof node.getAttribute === 'function'
+          && (node.getAttribute('data-chat-flow-kind') !== null
+            || node.getAttribute('data-chat-node-key') !== null)) return true
+        if (typeof node.querySelectorAll !== 'function') return false
+        return node.querySelectorAll('[data-chat-flow-kind]').length > 0
+          || node.querySelectorAll('[data-chat-node-key]').length > 0
+      }
+      return records.some(record =>
+        Array.from(record.addedNodes).some(hasRow) || Array.from(record.removedNodes).some(hasRow))
     }
 
     /** Chevron glyph. */
@@ -1285,6 +1484,40 @@ window.__ModuleLoader__.load({
      * the body carries the plan's steps and the review notes. Role transitions
      * live in the transcript itself (see `timelineDefinition`), not in the dock.
      */
+    /**
+     * Locale key of the dock's status word for a role + reason pair.
+     *
+     * The dock phrase follows what the role is actually doing: a planner that
+     * just picked up a user message or activation is planning / auditing, a
+     * planner that came back from the executor is reviewing; the executor is
+     * always executing the plan.
+     */
+    function statusKeyOf(role, reason) {
+      if (reason === 'done') return 'statusDone'
+      if (role === 'executor') return 'statusExecuting'
+      if (reason === 'user' || reason === 'activate') return 'statusPlanning'
+      return 'statusReviewing'
+    }
+
+    /**
+     * Up to `limit` collapsed rows, as `{ kind, text }`, read from the live DOM.
+     * The dock mounts outside the transcript, so this is a plain query; a
+     * deployment without the rows yields an empty list.
+     */
+    function mutedSummaries(limit) {
+      const out = []
+      if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return out
+      const rows = Array.from(document.querySelectorAll('[data-orchestrator-muted]') ?? [])
+      for (const row of rows) {
+        if (out.length >= limit) break
+        const kind = flowKindOf(row)
+        const part = typeof row.getAttribute === 'function' ? row.getAttribute('data-chat-group-part') : null
+        const text = typeof row.innerText === 'string' ? row.innerText.replace(/\s+/g, ' ').trim() : ''
+        out.push({ kind: part === null || part === undefined ? (kind ?? 'unknown') : `${kind ?? 'unknown'}·${part}`, text })
+      }
+      return out
+    }
+
     function OrchestratorDock(props) {
       ensureDockCss()
       const t = (typeof props.t === 'function' ? props.t : (key) => key)
@@ -1296,10 +1529,19 @@ window.__ModuleLoader__.load({
       const model = modelLabel(raw.selection)
       const switches = Number.isInteger(raw.switches) ? raw.switches : 0
       const roleKey = role === 'executor' ? 'roleExecutor' : 'rolePlanner'
+      const statusKey = statusKeyOf(role, raw.reason)
       const metrics = []
       if (raw.plan !== null && raw.plan !== undefined) metrics.push({ text: t('reviewRound', { round: String(raw.reviewRound ?? 0) }) })
       if (Number.isInteger(raw.executorSteps) && raw.executorSteps > 0) metrics.push({ text: t('steps', { steps: String(raw.executorSteps) }) })
-      if (Number.isInteger(raw.consecutiveFailures) && raw.consecutiveFailures > 0) metrics.push({ text: t('failures', { count: String(raw.consecutiveFailures) }), warn: true })
+      // The activity counters (commands / failures / thinking blocks) live on
+      // the phase cards in the transcript, not on this line: each role-switch
+      // card shows what the role it closed did, frozen at the switch. This
+      // line keeps only the loop's live state; the expandable panel below
+      // still carries the since-last-message totals and the per-tool pills.
+      const activity = activityOf(raw)
+      if (Number.isInteger(raw.consecutiveFailures) && raw.consecutiveFailures > 0) {
+        metrics.push({ text: t('consecutive', { count: String(raw.consecutiveFailures) }), warn: true })
+      }
 
       return h('div', { className: 'dsh-orc-dock', 'data-orchestrator-dock': '' },
         h('button', {
@@ -1317,6 +1559,7 @@ window.__ModuleLoader__.load({
             h('path', { d: 'M21 13v1a4 4 0 0 1-4 4H3' }))),
         h('span', { className: 'dsh-orc-title' }, t('dockTitle')),
         h('span', { className: 'dsh-orc-chip', 'data-role': role }, t(roleKey)),
+        h('span', { className: 'dsh-orc-status' }, t(statusKey)),
         ...metrics.map((metric, index) => h('span', { key: `m${index}`, className: 'dsh-orc-metric', ...(metric.warn === true ? { 'data-warn': '1' } : {}) }, metric.text)),
         h('span', { className: 'dsh-orc-model' }, model),
         switches > 0
@@ -1330,6 +1573,24 @@ window.__ModuleLoader__.load({
 
         open
           ? h('div', { className: 'dsh-orc-panel', 'data-orchestrator-panel': '' },
+            h('div', { className: 'dsh-orc-section' },
+              h('span', { className: 'dsh-orc-heading' }, t('activityTitle')),
+              h('span', { className: 'dsh-orc-activity' },
+                t('activityTotal', {
+                  commands: String(activity.toolCalls),
+                  failures: String(activity.toolFailures),
+                  blocks: String(activity.reasoningBlocks),
+                })),
+              activity.toolCalls === 0
+                ? h('span', { className: 'dsh-orc-empty' }, t('activityEmpty'))
+                : h('div', { className: 'dsh-orc-section' },
+                  h('span', { className: 'dsh-orc-heading' }, t('activityByTool')),
+                  h('div', { className: 'dsh-orc-tools' },
+                    ...toolPairs(activity).map(([name, calls]) => h('span', {
+                      key: name,
+                      className: 'dsh-orc-toolPill',
+                      'data-tool': name,
+                    }, `${name} ${calls}`))))),
             h('div', { className: 'dsh-orc-section' },
               h('span', { className: 'dsh-orc-heading' }, t('plan')),
               steps.length === 0
@@ -1345,8 +1606,26 @@ window.__ModuleLoader__.load({
                 h('div', { className: 'dsh-orc-notes' }, raw.notes)),
             h('div', { className: 'dsh-orc-route' },
               h('span', null, t('current')),
-              h('span', { className: 'dsh-orc-routeValue' }, model === '' ? t('unavailable') : model)))
+              h('span', { className: 'dsh-orc-routeValue' }, model === '' ? t('unavailable') : model)),
+            mutedSection(open, t))
           : null)
+    }
+
+    /**
+     * The collapsed-content section: what the card replaced, as one short line
+     * per row. Read lazily while the panel is open, so a closed dock never
+     * touches the transcript.
+     */
+    function mutedSection(open, t) {
+      if (!open) return null
+      const summaries = mutedSummaries(MUTED_LIMIT)
+      return h('div', { className: 'dsh-orc-section', 'data-orchestrator-muted-list': '' },
+        h('span', { className: 'dsh-orc-heading' }, t('activityMutedTitle')),
+        summaries.length === 0
+          ? h('span', { className: 'dsh-orc-empty' }, t('activityMutedEmpty'))
+          : summaries.map((entry, index) => h('div', { key: `mut${index}`, className: 'dsh-orc-mutedRow', 'data-kind': entry.kind },
+            h('span', { className: 'dsh-orc-mutedKind' }, entry.kind),
+            h('span', { className: 'dsh-orc-mutedText' }, entry.text === '' ? '…' : entry.text.slice(0, MUTED_CHARS)))))
     }
 
 
@@ -1445,29 +1724,27 @@ window.__ModuleLoader__.load({
       // Inject the stylesheet even when the dock is inactive: old sessions can
       // still replay switch rows after `/orchestrator off`.
       ensureDockCss()
-      if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined') {
-        const observer = new MutationObserver((records) => {
-          // Streaming chunks mutate text nodes every frame; only a structural
-          // change can open or close an executor phase or add a reply row.
-          const structural = records.some((record) => {
-            for (const node of Array.from(record.addedNodes)) {
-              if (node && typeof node === 'object' && typeof node.querySelectorAll === 'function'
-                && (node.querySelectorAll('.flowItem, .dsh-orc-node').length > 0
-                  || (typeof node.matches === 'function' && node.matches('.flowItem, .dsh-orc-node')))) return true
-            }
-            for (const node of Array.from(record.removedNodes)) {
-              if (node && typeof node === 'object' && typeof node.querySelectorAll === 'function'
-                && (node.querySelectorAll('.flowItem, .dsh-orc-node').length > 0
-                  || (typeof node.matches === 'function' && node.matches('.flowItem, .dsh-orc-node')))) return true
-            }
-            return false
-          })
-          if (structural) muteExecutorReplies(document.body)
-        })
-        ctx.effect(() => {
-          observer.observe(document.body, { childList: true, subtree: true })
-          return () => observer.disconnect()
-        }, 'dsh-orchestrator: mute executor replies')
+      if (typeof document !== 'undefined') {
+        let scheduled = false
+        const recompute = () => mutePhaseReplies(document.body)
+        // Row insertion is batched by React; coalesce every mutation in a
+        // frame into one recompute so streaming text never triggers work.
+        const schedule = () => {
+          if (scheduled) return
+          scheduled = true
+          if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => { scheduled = false; recompute() })
+          else queueMicrotask(() => { scheduled = false; recompute() })
+        }
+        // Replay a session with ⌘R: replayed rows need muting immediately,
+        // without waiting for a later role row or another transcript change.
+        schedule()
+        if (typeof MutationObserver !== 'undefined') {
+          const observer = new MutationObserver((records) => { if (isTranscriptMutation(records)) schedule() })
+          ctx.effect(() => {
+            observer.observe(document.body, { childList: true, subtree: true })
+            return () => observer.disconnect()
+          }, 'dsh-orchestrator: mute executor replies')
+        }
       }
       const conversation = ctx.uiConversation
       if (conversation && conversation.events && typeof conversation.events.register === 'function') {
@@ -1494,7 +1771,8 @@ window.__ModuleLoader__.load({
       inject: ['slots', 'locale', 'remote', 'remote.session', 'uiConversation'],
       apply,
       __test: {
-        NS, ROW_KEY, VIRTUAL, ROLE_RECORD, LIMITS, DOCK_CSS, dictionaries, normalize, routeText, sameRoute, routeReady, validate, diffOps, planSteps, stepChips, muteExecutorReplies, modelLabel, REASON_KEYS, clockOf, timelineDefinition,
+        NS, ROW_KEY, VIRTUAL, ROLE_RECORD, LIMITS, DOCK_CSS, dictionaries, normalize, routeText, sameRoute, routeReady, validate, diffOps, planSteps, stepChips, mutePhaseReplies, isTranscriptMutation, modelLabel, REASON_KEYS, clockOf, timelineDefinition, statusKeyOf, RoleSwitchRow,
+        activityOf, phaseOf, toolPairs, mutedSummaries, MUTED_LIMIT, MUTED_CHARS,
         effortIds, modelOf, createCatalog, scopedOf, overridesOf, applied, workspaceOps, leafAt, LEAF_PATHS, GLOBAL_SCOPE,
       },
     }

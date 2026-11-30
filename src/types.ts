@@ -22,6 +22,7 @@ export type RoleReason
     | 'tool-failures'
     | 'user'
     | 'model-changed'
+    | 'done'
 
 /** The route the role expects the next step to run on; `null` while inactive. */
 export type RoleSelection = Readonly<ModelSelection>
@@ -47,6 +48,22 @@ export interface RoleEvent {
   prev: Role | null
   /** Model the role runs on; `null` while inactive. */
   selection: RoleSelection | null
+  /**
+   * Counters of the phase this record CLOSES (the `prev` role's work), frozen
+   * at the moment of the switch. Optional because older logs predate it; an
+   * absent `phase` simply means the card carries no metrics row.
+   */
+  phase?: RoleActivity
+  /**
+   * Executor steps of the closing phase (the fold resets `executorSteps` on
+   * every record, so this freezes the same value the card's step metric
+   * shows). On a `'done'` record this freezes `turnSteps` (total executor
+   * steps since the last user message). Optional like `phase`; present only
+   * when `phase` is.
+   */
+  phaseSteps?: number
+  /** Planner's final summary text frozen into a `'done'` record. */
+  summary?: string
 }
 
 /** One folded role transition, kept for diagnostics (the transcript timeline reads records directly). */
@@ -57,24 +74,57 @@ export interface RoleTransition {
   at: number
 }
 
+/**
+ * Activity folded from the log since the last user message: what the loop did
+ * while the transcript stayed collapsed to the status card. Reset by every
+ * event that starts a fresh turn for the user (`user` / `activate` / `off`),
+ * so the card answers "what happened since I typed".
+ */
+export interface RoleActivity {
+  /** `tool/call` events of any role and any tool name. */
+  toolCalls: number
+  /** `tool/result` events that `isExecutorFailure` counts as failed. */
+  toolFailures: number
+  /**
+   * `reasoning` blocks inside `assistant/message` content. A message usually
+   * carries one block, so this counts blocks, not separate thinking sessions.
+   */
+  reasoningBlocks: number
+  /** Per-tool call counts, keyed by `tool/call.data.name`. */
+  byTool: Record<string, number>
+}
+
 /** Projection state: the last event plus log-derived counters. */
 export interface RoleUnitState extends RoleEvent {
   consecutiveFailures: number
   executorSteps: number
+  /** Total executor steps since the last user-turn reset (`user` / `activate` / `off`). */
+  turnSteps: number
   /** `callId`s of bash calls in the current executor step (exit-code text matching). */
   bashCallIds: string[]
+  /** Text of the latest planner `assistant/message` in the current step (host-only, for `'done'` summary capture). */
+  lastStepText: string
   /** Role changes since activation (planner ⇄ executor), for the status bar. */
   switches: number
   /** Last transitions, oldest first, capped by the projection. */
   history: RoleTransition[]
+  /** Tool / failure / reasoning counts since the last user message. */
+  activity: RoleActivity
+  /**
+   * The same counters for the CURRENT phase only: reset by every role record
+   * (a switch, a review return, a fresh user turn). When the next role record
+   * is written its `phase` snapshot freezes these numbers into that card, so
+   * each transcript card answers "what did the role it closed actually do".
+   */
+  phase: RoleActivity
 }
 
 /**
- * Client view of the projection: the state minus the host-only bookkeeping
- * (`bashCallIds`). This is what crosses the wire and what the conversation dock
- * reads, so every dock field must be present here.
+ * Client view of the projection: the state minus host-only bookkeeping
+ * (`bashCallIds`, `lastStepText`). This is what crosses the wire and what the
+ * conversation dock reads, so every dock field must be present here.
  */
-export type OrchestratorView = Omit<RoleUnitState, 'bashCallIds'>
+export type OrchestratorView = Omit<RoleUnitState, 'bashCallIds' | 'lastStepText'>
 
 /**
  * The client projection table entry. Without this declaration the registration
@@ -110,6 +160,9 @@ declare module '@deepseek-ai/dsh-session/types' {
 
 /** Plan text longer than this is cut (the executor gets the head). */
 export const PLAN_MAX_CHARS = 8000
+
+/** Final summary text longer than this is cut when frozen into a `'done'` record. */
+export const SUMMARY_MAX_CHARS = 4000
 
 /**
  * The planner's tool policy lives in `policy.ts` (ticket 013). The boundary is

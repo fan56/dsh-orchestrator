@@ -2,7 +2,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { isExecutorFailure, nextReviewRound, roleDataOf, roleEvent, roleProjectionDefinition, sameSelection } from '../projection.js'
-import { ROLE_RECORD } from '../types.js'
+import { ROLE_RECORD, SUMMARY_MAX_CHARS } from '../types.js'
+import { formatSummary } from '../index.js'
 import type { RoleEvent, RoleUnitState } from '../types.js'
 
 const PLANNER = { provider: 'p', model: 'planner' }
@@ -163,16 +164,80 @@ test('the projection publishes a client view: wire schema, host-only fields drop
   assert.throws(() => wire.viewSchema.parse({ ...view, role: 'nonsense' }))
 })
 
-test('a tool call that only extends the host-only bash ids keeps the same client view', () => {
+/**
+ * Old criterion (verbatim, round 2 of the status-card task):
+ *   "a tool call that only extends the host-only bash ids keeps the same client view"
+ * It asserted `wire.view(state) === stepView` after a `tool/call`. That is now
+ * FALSE BY DESIGN: the card shows how many commands ran, so a tool call must
+ * produce a new view. The host-only `bashCallIds` half still must not leak.
+ */
+test('a tool call reaches the client view as an activity count, never as bash ids', () => {
   const wire = roleProjectionDefinition.wire
   let state = fold([roleEv({ role: 'executor', reason: 'handoff', plan: '# p', notes: null, reviewRound: 0, prev: 'planner', selection: EXECUTOR })])
   state = roleProjectionDefinition.apply(state, ev('step/start', { turn: 1, step: 1 }))
   const stepView = wire.view(state)
   const beforeCall = state
   state = roleProjectionDefinition.apply(state, ev('tool/call', { turn: 1, step: 1, name: 'bash', callId: 'c1' }))
-  // The fold changed (bashCallIds grew) but nothing the client renders did.
+  const afterView = wire.view(state)
+  // The fold changed and so did the client view: the card must count the call.
   assert.notEqual(state, beforeCall)
-  assert.equal(wire.view(state), stepView)
+  assert.notEqual(afterView, stepView)
+  assert.equal(afterView.activity.toolCalls, 1)
+  assert.deepEqual(afterView.activity.byTool, { bash: 1 })
+  // The host-only bookkeeping still never crosses the wire.
+  assert.equal('bashCallIds' in afterView, false)
+})
+
+test('activity counts every role and every tool name, not just executor bash', () => {
+  let state = fold([roleEv({ role: 'planner', reason: 'activate', plan: null, notes: null, reviewRound: 0, prev: null, selection: PLANNER })])
+  state = fold([ev('tool/call', { turn: 1, step: 1, name: 'orchestrator_handoff', callId: 'h1' })], state)
+  state = fold([ev('tool/call', { turn: 1, step: 1, name: 'git_inspect', callId: 'g1' })], state)
+  state = fold([ev('tool/call', { turn: 1, step: 1, name: 'git_inspect', callId: 'g2' })], state)
+  assert.equal(state.activity.toolCalls, 3)
+  assert.deepEqual(state.activity.byTool, { orchestrator_handoff: 1, git_inspect: 2 })
+})
+
+test('replayed or compaction-replaced events never count toward activity', () => {
+  let state = fold([roleEv({ role: 'executor', reason: 'handoff', plan: '# p', notes: null, reviewRound: 0, prev: 'planner', selection: EXECUTOR })])
+  const replace = { op: 'replace' as const, startSeq: 1, endSeq: 2 }
+  // A replaced assistant message and a replaced tool result are not new work.
+  state = fold([ev('assistant/message', { message: { role: 'assistant', content: [{ type: 'reasoning', text: 'x' }] } }, replace)], state)
+  state = fold([result('c1', { isError: true, op: 'replace' })], state)
+  assert.equal(state.activity.reasoningBlocks, 0)
+  assert.equal(state.activity.toolFailures, 0)
+  // An append of the same shapes does count.
+  state = fold([ev('assistant/message', { message: { role: 'assistant', content: [{ type: 'reasoning', text: 'x' }] } }, 'append')], state)
+  state = fold([result('c1', { isError: true })], state)
+  assert.equal(state.activity.reasoningBlocks, 1)
+  assert.equal(state.activity.toolFailures, 1)
+})
+
+test('reasoning counts the reasoning blocks inside one message, not the message', () => {
+  let state = fold([roleEv({ role: 'executor', reason: 'handoff', plan: '# p', notes: null, reviewRound: 0, prev: 'planner', selection: EXECUTOR })])
+  // The real shapes from 09b: [reasoning, tool-call], [tool-call], [reasoning, text].
+  state = fold([ev('assistant/message', { message: { role: 'assistant', content: [{ type: 'reasoning', text: 'a' }, { type: 'tool-call' }] } }, 'append')], state)
+  state = fold([ev('assistant/message', { message: { role: 'assistant', content: [{ type: 'tool-call' }] } }, 'append')], state)
+  state = fold([ev('assistant/message', { message: { role: 'assistant', content: [{ type: 'reasoning', text: 'b' }, { type: 'text', text: 'done' }] } }, 'append')], state)
+  assert.equal(state.activity.reasoningBlocks, 2)
+  // A message with no content array must not throw.
+  state = fold([ev('assistant/message', { message: { role: 'assistant' } }, 'append')], state)
+  assert.equal(state.activity.reasoningBlocks, 2)
+})
+
+test('a user message resets activity; a handoff or review keeps it', () => {
+  let state = fold([roleEv({ role: 'planner', reason: 'activate', plan: null, notes: null, reviewRound: 0, prev: null, selection: PLANNER })])
+  state = fold([
+    ev('tool/call', { turn: 1, step: 1, name: 'bash', callId: 'c1' }),
+    ev('assistant/message', { message: { role: 'assistant', content: [{ type: 'reasoning', text: 'r' }] } }, 'append'),
+  ], state)
+  assert.equal(state.activity.toolCalls, 1)
+  assert.equal(state.activity.reasoningBlocks, 1)
+  // Handoff continues the same user turn.
+  state = fold([roleEv({ role: 'executor', reason: 'handoff', plan: '# p', notes: null, reviewRound: 0, prev: 'planner', selection: EXECUTOR })], state)
+  assert.equal(state.activity.toolCalls, 1)
+  // A new user message starts the card over.
+  state = fold([roleEv({ role: 'planner', reason: 'user', plan: null, notes: null, reviewRound: 0, prev: 'executor', selection: PLANNER })], state)
+  assert.deepEqual(state.activity, { toolCalls: 0, toolFailures: 0, reasoningBlocks: 0, byTool: {} })
 })
 
 test('counters describe the current activation: activate resets them and off is not a switch', () => {
@@ -184,4 +249,160 @@ test('counters describe the current activation: activate resets them and off is 
   state = fold([roleEv({ role: 'planner', reason: 'activate', plan: null, notes: null, reviewRound: 0, prev: null, selection: PLANNER })], state)
   assert.equal(state.switches, 0)
   assert.deepEqual(state.history.map(entry => entry.reason), ['activate'])
+})
+
+/**
+ * The phase counters are the card's numbers: each role record freezes what the
+ * role it closes did, then the running phase restarts at zero.
+ */
+test('the phase counters reset at every role record, and each snapshot is its own phase', () => {
+  let state = fold([roleEv({ role: 'planner', reason: 'activate', plan: null, notes: null, reviewRound: 0, prev: null, selection: PLANNER })])
+  state = fold([
+    ev('tool/call', { turn: 1, step: 1, name: 'read', callId: 'r1' }),
+    ev('tool/call', { turn: 1, step: 1, name: 'grep', callId: 'g1' }),
+    ev('assistant/message', { message: { role: 'assistant', content: [{ type: 'reasoning', text: 'p' }] } }, 'append'),
+  ], state)
+  // The handoff record carries the planner phase as its snapshot...
+  const handoff = roleEvent(state, 'executor', 'handoff', { plan: '# p', selection: EXECUTOR })
+  assert.deepEqual(handoff.phase, { toolCalls: 2, toolFailures: 0, reasoningBlocks: 1, byTool: { read: 1, grep: 1 } })
+  // ...and the fold restarts the running phase for the executor.
+  state = fold([roleEv(handoff)], state)
+  assert.deepEqual(state.phase, { toolCalls: 0, toolFailures: 0, reasoningBlocks: 0, byTool: {} })
+  state = fold([
+    ev('step/start', { turn: 1, step: 1 }),
+    ev('tool/call', { turn: 1, step: 1, name: 'bash', callId: 'b1' }),
+    result('b1', { text: '[exit code: 5]' }),
+  ], state)
+  assert.deepEqual(state.phase, { toolCalls: 1, toolFailures: 1, reasoningBlocks: 0, byTool: { bash: 1 } })
+  // Two stages, two DIFFERENT snapshots: this is what "this phase, not
+  // cumulative" means. The cumulative `activity` is strictly larger.
+  const progress = roleEvent(state, 'planner', 'progress', { selection: PLANNER })
+  assert.deepEqual(progress.phase, { toolCalls: 1, toolFailures: 1, reasoningBlocks: 0, byTool: { bash: 1 } })
+  assert.equal(progress.phaseSteps, 1)
+  assert.equal(state.activity.toolCalls, 3)
+  assert.equal(state.activity.toolFailures, 1)
+  assert.equal(state.activity.reasoningBlocks, 1)
+  state = fold([roleEv(progress)], state)
+  assert.deepEqual(state.phase, { toolCalls: 0, toolFailures: 0, reasoningBlocks: 0, byTool: {} })
+  assert.equal(state.executorSteps, 0)
+})
+
+test('phaseSteps freezes the executor step count the record closes', () => {
+  let state = fold([roleEv({ role: 'executor', reason: 'handoff', plan: '# p', notes: null, reviewRound: 0, prev: 'planner', selection: EXECUTOR })])
+  state = fold([
+    ev('step/start', { turn: 1, step: 1 }),
+    ev('step/start', { turn: 1, step: 2 }),
+    ev('step/start', { turn: 1, step: 3 }),
+  ], state)
+  assert.equal(state.executorSteps, 3)
+  const record = roleEvent(state, 'planner', 'progress', { selection: PLANNER })
+  assert.equal(record.phaseSteps, 3)
+  // The fold resets the live counter with the record.
+  state = fold([roleEv(record)], state)
+  assert.equal(state.executorSteps, 0)
+})
+
+test('an opening record carries no phase snapshot, an off record closes its phase', () => {
+  const init = roleProjectionDefinition.init({} as never, 0 as never)
+  const activate = roleEvent(init, 'planner', 'activate', { selection: PLANNER })
+  assert.equal(activate.phase, undefined, 'no role was active, so nothing closed')
+  assert.equal(activate.phaseSteps, undefined)
+  const active = fold([roleEv({ role: 'executor', reason: 'handoff', plan: '# p', notes: null, reviewRound: 0, prev: 'planner', selection: EXECUTOR })])
+  const off = roleEvent(active, null, 'off', { plan: null, selection: null })
+  assert.deepEqual(off.phase, { toolCalls: 0, toolFailures: 0, reasoningBlocks: 0, byTool: {} })
+  assert.equal(off.phaseSteps, 0)
+})
+
+test('a pre-v4 log folds fine and the next record still snapshots the phase', () => {
+  const legacy = roleEv({ role: 'executor', reason: 'handoff', plan: '# p', notes: null, reviewRound: 0, prev: 'planner', selection: EXECUTOR })
+  assert.equal(roleDataOf(legacy)?.phase, undefined, 'the old payload has no phase field')
+  let state = fold([
+    roleEv({ role: 'planner', reason: 'activate', plan: null, notes: null, reviewRound: 0, prev: null, selection: PLANNER }),
+    legacy,
+    ev('tool/call', { turn: 1, step: 1, name: 'bash', callId: 'b1' }),
+  ])
+  assert.equal(state.role, 'executor')
+  assert.equal(state.phase.toolCalls, 1)
+  const next = roleEvent(state, 'planner', 'progress', { selection: PLANNER })
+  assert.equal(next.phase?.toolCalls, 1)
+  // The record survives a log round-trip through the wire schema.
+  const reparsed = roleDataOf(roleEv(next))
+  assert.deepEqual(reparsed?.phase, next.phase)
+  assert.equal(reparsed?.phaseSteps, next.phaseSteps)
+})
+
+test('done record freezes turn-wide totals (activity + turnSteps) and summary, without incrementing switches', () => {
+  let state = fold([roleEv({ role: 'planner', reason: 'activate', plan: null, notes: null, reviewRound: 0, prev: null, selection: PLANNER })])
+  // Phase 1: planner reads, then hands off
+  state = fold([
+    ev('step/start', { turn: 1, step: 1 }),
+    ev('tool/call', { turn: 1, step: 1, name: 'read', callId: 'r1' }),
+    ev('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: 'planning draft' }] } }, 'append'),
+  ], state)
+  assert.equal(state.lastStepText, 'planning draft')
+  state = fold([roleEv(roleEvent(state, 'executor', 'handoff', { plan: '# P', selection: EXECUTOR }))], state)
+  assert.equal(state.lastStepText, '', 'role transition clears lastStepText')
+
+  // Phase 2: executor runs 2 steps, 2 calls, 1 failure, then returns on progress
+  state = fold([
+    ev('step/start', { turn: 1, step: 2 }),
+    ev('tool/call', { turn: 1, step: 2, name: 'bash', callId: 'b1' }),
+    result('b1', { text: '[exit code: 1]' }),
+    ev('step/start', { turn: 1, step: 3 }),
+    ev('tool/call', { turn: 1, step: 3, name: 'edit', callId: 'e1' }),
+  ], state)
+  state = fold([roleEv(roleEvent(state, 'planner', 'progress', { selection: PLANNER }))], state)
+  assert.equal(state.executorSteps, 0)
+  assert.equal(state.turnSteps, 2)
+
+  // Phase 3: planner sends back, executor runs 1 more step, returns for review
+  state = fold([roleEv(roleEvent(state, 'executor', 'handoff', { plan: '# P', selection: EXECUTOR }))], state)
+  state = fold([
+    ev('step/start', { turn: 1, step: 4 }),
+    ev('tool/call', { turn: 1, step: 4, name: 'bash', callId: 'b2' }),
+  ], state)
+  state = fold([roleEv(roleEvent(state, 'planner', 'review', { selection: PLANNER }))], state)
+  assert.equal(state.turnSteps, 3)
+
+  // Phase 4: planner final step outputs summary text (after clearing prior step text)
+  state = fold([
+    ev('step/start', { turn: 1, step: 5 }),
+    ev('assistant/message', { message: { role: 'assistant', content: [{ type: 'reasoning', text: 'check' }, { type: 'text', text: 'All tests passed.' }] } }, 'append'),
+  ], state)
+  assert.equal(state.lastStepText, 'All tests passed.')
+
+  // Client view strips host-only lastStepText while keeping turnSteps
+  const view = roleProjectionDefinition.wire.view(state)
+  assert.equal('lastStepText' in view, false)
+  assert.equal(view.turnSteps, 3)
+
+  const done = roleEvent(state, 'planner', 'done', { summary: 'All tests passed.' })
+  assert.equal(done.reason, 'done')
+  assert.equal(done.prev, 'planner')
+  assert.equal(done.role, 'planner')
+  assert.equal(done.summary, 'All tests passed.')
+  assert.equal(done.phaseSteps, 3, 'done freezes turnSteps across all executor phases')
+  assert.deepEqual(done.phase, { toolCalls: 4, toolFailures: 1, reasoningBlocks: 1, byTool: { read: 1, bash: 2, edit: 1 } })
+
+  const switchesBefore = state.switches
+  state = fold([roleEv(done)], state)
+  assert.equal(state.switches, switchesBefore, 'done is not a role switch')
+  assert.equal(state.reason, 'done')
+  assert.equal(state.turnSteps, 3, 'done preserves turn totals until next user turn')
+  assert.equal(roleDataOf(roleEv(done))?.summary, 'All tests passed.')
+
+  // Next user turn resets turnSteps and activity
+  state = fold([roleEv(roleEvent(state, 'planner', 'user', { plan: null, notes: null, selection: PLANNER }))], state)
+  assert.equal(state.turnSteps, 0)
+  assert.equal(state.activity.toolCalls, 0)
+})
+
+test('formatSummary trims, drops empty, and truncates to SUMMARY_MAX_CHARS', () => {
+  assert.equal(formatSummary('   \n  '), undefined)
+  assert.equal(formatSummary('  hello  '), 'hello')
+  const long = 'x'.repeat(SUMMARY_MAX_CHARS + 50)
+  const cut = formatSummary(long)
+  assert.ok(cut !== undefined)
+  assert.equal(cut.length, SUMMARY_MAX_CHARS)
+  assert.ok(cut.endsWith('…'))
 })
