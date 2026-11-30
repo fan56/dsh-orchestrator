@@ -69,8 +69,9 @@ function loadClient(): { mod: Mod, id: string } {
 }
 
 /** A context whose every effect runs immediately and whose registrations are recorded. */
-function fakeContext() {
+function fakeContext(services: { configForms?: { get: (entryId: string) => unknown } } = {}) {
   const registrations: { options: Record<string, unknown>, Component: unknown }[] = []
+  const injects: string[] = []
   const locales: string[] = []
   const events: string[] = []
   const ctx = {
@@ -97,8 +98,13 @@ function fakeContext() {
     },
     slots: {
       inject: (name: string, callback: () => unknown) => {
-        assert.equal(name, 'plugins.row.config')
-        callback()
+        injects.push(name)
+        const outcome = callback() as Iterable<unknown> | undefined
+        // A generator injection yields its disposer after registering; run it
+        // to completion, exactly like the real slot service.
+        if (outcome !== undefined && typeof outcome[Symbol.iterator] === 'function') {
+          for (const _step of outcome) { /* drain the registration */ }
+        }
         return () => {}
       },
       register: (options: Record<string, unknown>, Component: unknown) => {
@@ -106,12 +112,13 @@ function fakeContext() {
         return () => {}
       },
     },
+    get: (name: string) => (name === 'configForms' ? services.configForms : undefined),
     effect: (fn: () => unknown) => {
       const disposer = fn()
       return typeof disposer === 'function' ? disposer : () => {}
     },
   }
-  return { ctx, registrations, locales, events }
+  return { ctx, registrations, injects, locales, events }
 }
 
 const route = (provider: string, model: string, effort = ''): Route => ({ provider, model, effort })
@@ -138,7 +145,7 @@ describe('client bundle contract', () => {
     const { ctx, registrations, locales } = fakeContext()
     mod.apply(ctx)
     assert.deepEqual(locales, ['dshOrchestrator'])
-    assert.equal(registrations.length, 1)
+    assert.equal(registrations.length, 3)
     assert.equal(registrations[0]?.options.name, 'plugins.row.config')
     assert.equal(registrations[0]?.options.key, ROW_KEY)
     assert.equal(registrations[0]?.options.key, `${'@aiwayds/dsh-orchestrator'}#${'dsh-orchestrator'}`)
@@ -292,6 +299,44 @@ describe('catalog helpers', () => {
   it('collapses only on provider, model and effort together', () => {
     assert.equal(__test.sameRoute(route('p', 'm'), route('p', 'm')), true)
     assert.equal(__test.sameRoute(route('p', 'm'), route('p', 'm', 'low')), false)
+  })
+})
+
+describe('sidebar panel', () => {
+  const registered = (services?: { configForms?: { get: (entryId: string) => unknown } }) => {
+    const { ctx, registrations, injects } = fakeContext(services)
+    mod.apply(ctx)
+    return {
+      injects,
+      panel: registrations.find(entry => entry.options.name === 'main'),
+      entry: registrations.find(entry => entry.options.name === 'sidebar.panellist'),
+      injected: () => ((registrations.find(entry => entry.options.name === 'main')?.options.inject as () => Record<string, unknown>)()),
+    }
+  }
+
+  it('adds one sidebar entry that opens the main panel of the same id', () => {
+    const { injects, panel, entry, injected } = registered()
+    assert.deepEqual(injects.sort(), ['main', 'plugins.row.config', 'sidebar.panellist'])
+    assert.equal(panel?.options.key, 'orchestrator')
+    assert.equal(entry?.options.id, 'orchestrator')
+    assert.equal(typeof entry?.Component, 'function')
+    const label = entry?.options.label as () => string
+    assert.equal(label(), 'panelLabel')
+    assert.equal(injected().orchestratorForm, undefined)
+  })
+
+  it('hands the panel the same configForms entry the row page edits', () => {
+    const form = {
+      getSnapshot: () => ({ status: 'ready', value: {}, revision: 1, writable: true }),
+      subscribe: () => () => {},
+      mutate: async () => true,
+    }
+    let asked: string | undefined
+    const { injected } = registered({ configForms: { get: (entryId: string) => { asked = entryId; return form } } })
+    const face = injected().orchestratorForm as { getSnapshot: () => unknown, mutate: () => Promise<boolean> }
+    assert.equal(asked, 'dsh-orchestrator')
+    assert.deepEqual(face.getSnapshot(), { status: 'ready', value: {}, revision: 1, writable: true })
+    assert.equal(typeof face.mutate, 'function')
   })
 })
 

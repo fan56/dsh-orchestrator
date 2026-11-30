@@ -17,12 +17,14 @@ The bundle patch (`cordis.patch.yml`) mounts the Host plugin as `dsh-orchestrato
 
 ## Configure
 
+**Sidebar page** — **Orchestrator** in the left navigation column. It is a global main panel (`main` keyed `orchestrator`, paired with a `sidebar.panellist` entry of the same id), so opening it binds no Session and leaving it returns to the conversation. It reads the same `configForms` entry the Plugins page is handed, so both surfaces edit one document.
+
 **Web / Desktop settings page** — **Plugins → Orchestrator → Configure** (the row's *Configure* control). It edits this entry's `config:` live:
 
 - **planner** / **executor**: provider, model (from the live model catalog) and reasoning effort
 - **enable** switch, progress-review interval, failure threshold and plan review rounds
 
-One **Save** sends only the changed leaves as a single revision-fenced mutation. The page validates before writing: both routes are required while enabled, a provider cannot be the plugin's own virtual route, planner and executor cannot be the same model + effort, and the numbers stay in their documented bounds. Every key is `.volatile()`, so an accepted write hot-reloads the plugin without a restart; the model catalog refreshes on `llm/adapters-updated`, `settings/document-updated` and reconnect. The page is a Client half (`exports["./client"]`, `dsh.client.platform: "web"`) registering `plugins.row.config`; it also supplies the row's one-line summary.
+One **Save** sends only the changed leaves as a single revision-fenced mutation. The page validates before writing: both routes are required while enabled, a provider cannot be the plugin's own virtual route, planner and executor cannot be the same model + effort, and the numbers stay in their documented bounds. Every key is `.volatile()`, so an accepted write hot-reloads the plugin without a restart; the model catalog refreshes on `llm/adapters-updated`, `settings/document-updated` and reconnect. The page is a Client half (`exports["./client"]`, `dsh.client.platform: "web"`) registering `plugins.row.config` (the row page, which also supplies the one-line summary), `main` and `sidebar.panellist` (the sidebar page).
 
 **Command wizard** — the same writes from the conversation, for the TUI or when the page is unavailable:
 

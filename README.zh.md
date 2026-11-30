@@ -1,0 +1,84 @@
+# @aiwayds/dsh-orchestrator
+
+一个 agy 风格的 **planner → executor → review** 循环，实现在 **agent-loop 层的角色切换**（不是转发型 provider）。
+
+- **planner** —— 只读（白名单之外的工具在 `tools/pre-execute` 一律拒绝）：探索、写计划、复核 executor 的报告，然后回答用户，或带上批注把活退回去。
+- **executor** —— 用另一个更便宜的模型把计划执行掉，自检后以「不再调用工具」的消息结束，把控制权交回 planner 复核。
+
+激活永远是显式的：在模型选择器里选 **Orchestrator**，或运行 `/orchestrator on`。
+
+## 安装
+
+```bash
+dsh plugin --profile <web|desktop> add ~/github/dsh-orchestrator   # 本地 link 安装，不是 registry 包
+```
+
+组合包 patch（`cordis.patch.yml`）把 Host 插件挂成 `dsh-orchestrator`。Host 插件不热重载，重新 `pnpm build` 后要重启 App；浏览器半边（`client/index.js`）在页面加载时读取，改完刷新页面即可，只有 `dsh.client` 清单本身（首次安装或新增 `exports`）在启动时读，需要重启。
+
+## 配置
+
+**侧栏入口** —— 左侧导航栏的 **Orchestrator**，点进去就是配置页（同一条配置，两处都能改）：
+
+- **planner** / **executor**：provider、模型（来自实时模型目录）、reasoning effort
+- **启用**开关、progress review 间隔、连续失败阈值、复核轮数
+
+**插件页** —— **插件 → Orchestrator → 配置**（bundle 页里那一行的 *配置* 控件），编辑的是同一个 entry 的 `config:`。
+
+一次 **保存** 只把改动的叶子作为一次带 revision 的 mutation 提交。写入前做校验：启用时两条路由都必须有 provider 和模型；provider 不能是本插件自己的虚拟路由；planner 与 executor 不能是同一个模型 + 同一个 effort；数字必须落在区间内。所有键都是 `.volatile()`，写被接受后插件热重载、不用重启；模型目录在 `llm/adapters-updated`、`settings/document-updated` 和重连时刷新。
+
+**命令向导** —— 同一次写入的对话版，TUI 或页面不可用时用：
+
+```
+/orchestrator config
+```
+
+两个 `ask_user_question` 面板——先按角色选 provider（实时 `ctx.llm.listProviders()`），再按角色选模型 + reasoning effort（来自所选 provider 的目录和模型的 `reasoning.efforts`），外加三个阈值——最后一次性 `settings.mutate`。空答案保留当前值；全部跳过则不写入。`/orchestrator status` 打印当前角色、原因和计数器。
+
+等价的 YAML（profile 的 `cordis.patch.yml`）：
+
+```yaml
+- id: dsh-orchestrator
+  name: '@aiwayds/dsh-orchestrator'
+  config:
+    enabled: true                 # 总开关；false 隐藏路由且命令不生效
+    planner:  { provider: opencode-go, model: hy4-flash-free, effort: high }
+    executor: { provider: zai-coding-cn, model: glm-5.3-flash, effort: high }
+    executorStepCap: 30           # 每 N 个 executor 步 → 一次 progress review
+    toolFailThreshold: 2          # 连续 N 次工具失败 → 回到 planner
+    maxReviewRounds: 2            # 每个 plan 最多 send-back 几轮，之后 planner 必须汇报
+```
+
+planner 和 executor 用同一个 provider+model+effort 意味着**没有可编排的东西**：循环不激活，会给出说明；虚拟路由继续转发给 planner。
+
+## 命令
+
+| 命令 | 作用 |
+|---|---|
+| `/orchestrator on` | 在下一个被接受的 pre-step 激活（回合进行中会排队） |
+| `/orchestrator off` | 取消激活；模型保持不变 |
+| `/orchestrator status` | 角色、原因、executor 步数、连续失败次数 |
+| `/orchestrator config` | 上面的配置向导 |
+
+## 工作原理
+
+- **状态**：每次角色切换写一条 `orchestrator/role` 形态的 **plugin record**（`plugin:dsh-orchestrator/role`，`ignorable: true`，`appendPluginRecord`）。这一点很关键：harness 用自己生成的 event catalog 校验会话日志，仓库外的 `SessionEventMap` 成员会让用过循环的会话变成不可读（"unknown event type … refusing to interpret the log"）；plugin record 会被保留、可跳过、可重载。
+- **投影**：`dsh-session-projection` 把 record 与 `step/start` / `tool/call` / `tool/result` 折叠成角色、计划、复核轮次、executor 步数和连续失败数——压缩安全、重载安全、fork 安全（fork 的子代理会复制父日志，所以每个 hook 都检查 `delegationDepth === 0`）。
+- **步边界**（`agent/pre-step`）：为当前步选角色并发出提示——真实用户消息从任何角色重置回 planner；工具失败和步数上限把控制权交回 planner。
+- **路由**（虚拟路由的 `LlmAdapter`）：整个循环期间会话一直选中 `dsh-orchestrator/orchestrator`，所以徽章始终显示 *Orchestrator*。适配器把每个请求转发给当前角色的真实路由（含 planner 的 effort），`session-title` / `compaction` 请求回落到 planner。角色按请求解析，因此交接和复核返回都不需要 `agent.model.select()`，也不浪费一步。
+- **容量**：`resolveModel()` 暴露 planner 的能力，但收紧到两条路由里更小的上下文窗口和输出上限，这样无论当前谁在跑，循环的压缩阈值都成立。
+- **复核**（`agent/turn-stopping`）：executor 结束回合时，角色翻回 planner 并注入一条复核提示。
+- **选择器垫片**：选择器选的是 `dsh-orchestrator/orchestrator` 这条虚拟路由（`/orchestrator on` 也一样）。旧版本留下的真实路由会话会在下一个步被重新锚定到虚拟路由，而不是结束循环；手动选任何其他模型会取消激活并给出提示。
+- **提示词**：一段随状态变化的 planner 段（首轮 / 复核第 `n/max` 轮 / 中断 / 截断）和一段 executor 段，作为 `orchestrator:role` 系统提示分区渲染。planner 的白名单说明由实际强制的工具集生成，提示与代码不会漂移。executor 段会说明先前"planner 只读"的拒绝属于 planner——共享 transcript 否则会让 executor 在第一次工具调用前就停住。
+
+## 限制
+
+- 只有两个角色；planner 兼任复核者。没有并行 executor。
+- planner 角色下 MCP 工具一律拒绝：dsh 在 `tools/pre-execute` 不暴露 `readOnlyHint`，无法区分只读 MCP 和有副作用的 MCP。
+- DSH 不附带 TUI 设置页；那里的入口是 `/orchestrator config`。
+- Desktop/TUI：只要 Host 插件能加载就能用，但每个 profile 需要各自的 `dsh plugin add` 和 config 条目。
+
+## 测试
+
+```bash
+pnpm test
+```

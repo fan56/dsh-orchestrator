@@ -25,6 +25,10 @@ window.__ModuleLoader__.load({
 
     /** Locale namespace owned by this plugin (registered below). */
     const NS = 'dshOrchestrator'
+    /** Loader entry id this bundle mounts; the Plugins pages and the sidebar panel both address it. */
+    const ENTRY_ID = 'dsh-orchestrator'
+    /** Main-panel key and sidebar entry id: one id, so the row opens the panel the sidebar names. */
+    const PANEL_ID = 'orchestrator'
     /** Key the Plugins page dispatches for this bundle's row (see cordis.patch.yml). */
     const ROW_KEY = '@aiwayds/dsh-orchestrator#dsh-orchestrator'
     /** The plugin's own virtual route; a role must never point at it. */
@@ -40,6 +44,9 @@ window.__ModuleLoader__.load({
 
     const dictionaries = {
       zh: {
+        panelLabel: 'Orchestrator',
+        panelTitle: 'Orchestrator',
+        panelDesc: '改动保存后立即生效，无需重启。',
         summaryUnconfigured: '未配置 planner / executor',
         intro: '规划用强模型、执行用便宜模型；角色随步骤自动切换，模型徽章始终显示 Orchestrator。',
         plannerTitle: 'Planner（只读规划 + 复核）',
@@ -89,6 +96,9 @@ window.__ModuleLoader__.load({
         errRange: '需要 {min}–{max} 之间的整数。',
       },
       en: {
+        panelLabel: 'Orchestrator',
+        panelTitle: 'Orchestrator',
+        panelDesc: 'Changes apply on save; no restart needed.',
         summaryUnconfigured: 'planner / executor not configured',
         intro: 'Plan with the strong model, execute with the cheap one. Roles switch per step while the badge stays Orchestrator.',
         plannerTitle: 'Planner (read-only plan + review)',
@@ -341,6 +351,20 @@ window.__ModuleLoader__.load({
         fontSize: '12px',
         cursor: 'pointer',
       },
+      panel: {
+        height: '100%',
+        boxSizing: 'border-box',
+        overflowY: 'auto',
+        padding: '28px 32px 48px',
+        display: 'grid',
+        gap: '16px',
+        alignContent: 'start',
+        maxWidth: '980px',
+        color: 'var(--dsw-alias-label-primary)',
+      },
+      panelHead: { display: 'grid', gap: '6px', maxWidth: '72ch', marginBottom: '2px' },
+      panelTitle: { margin: 0, fontSize: '20px', fontWeight: 600, lineHeight: 1.3 },
+      panelDesc: { margin: 0, fontSize: '13px', lineHeight: 1.55, color: 'var(--dsw-alias-label-secondary)' },
     }
 
     // ---------------------------------------------------------------- components
@@ -440,11 +464,14 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function RowConfigPage(props) {
-      const t = (typeof props.t === 'function' ? props.t : (key) => key)
-      const form = props.form
-      const view = props.view
-      const snapshot = form && form.state ? form.state : undefined
+    /**
+     * The configuration body shared by the two surfaces that edit this entry:
+     * the Plugins row page (whose Host shell injects `form`) and the sidebar
+     * panel (which reads the same `configForms` entry itself). `state` is the
+     * accepted snapshot, `mutate` the revision-fenced write.
+     */
+    function FormBody({ t, state, mutate }) {
+      const snapshot = state
       const [catalog, setCatalog] = useState(() => (catalogStore !== null ? catalogStore.snapshot() : { status: 'idle', groups: [], error: null }))
       const [draft, setDraft] = useState(null)
       const [saving, setSaving] = useState(false)
@@ -491,7 +518,7 @@ window.__ModuleLoader__.load({
       }
 
       const save = async () => {
-        if (!form || saving || !writable) return
+        if (!mutate || saving || !writable) return
         const next = editing ? draft.values : accepted
         const errors = validate(next, t)
         if (errors.length > 0) {
@@ -508,7 +535,7 @@ window.__ModuleLoader__.load({
         setNotice(null)
         const revision = editing ? draft.revision : snapshot.revision
         try {
-          const acceptedWrite = await form.mutate(ops, revision)
+          const acceptedWrite = await mutate(ops, revision)
           if (acceptedWrite) {
             setDraft(null)
             setNotice({ kind: 'saved', text: t('saved') })
@@ -522,13 +549,7 @@ window.__ModuleLoader__.load({
         }
       }
 
-      if (view === 'summary') {
-        const enabled = snapshot ? snapshot.value && snapshot.value.enabled === true : false
-        if (!enabled) return t('summaryUnconfigured')
-        return `${routeText(accepted.planner, t)} → ${routeText(accepted.executor, t)}`
-      }
-
-      if (!form || snapshot === undefined) return h('p', { style: S.status }, t('unavailable'))
+      if (snapshot === undefined) return h('p', { style: S.status }, t('unavailable'))
       if (snapshot.status === 'loading') return h('p', { style: S.status }, t('loading'))
       if (snapshot.status === 'unavailable') return h('p', { style: S.status }, t('unavailable'))
       if (!usable) return h('p', { style: S.status }, t('unavailable'))
@@ -648,6 +669,72 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /**
+     * The Plugins row page the manager opens from the row's *Configure* control:
+     * it owns the shell (title, breadcrumb, navigation) and hands the Host's
+     * `form` to the shared body, so the row page keeps working unchanged.
+     */
+    function RowConfigPage(props) {
+      const t = (typeof props.t === 'function' ? props.t : (key) => key)
+      const form = props.form
+      const state = form && form.state ? form.state : undefined
+      if (props.view === 'summary') {
+        const enabled = state ? state.value && state.value.enabled === true : false
+        if (!enabled) return t('summaryUnconfigured')
+        const accepted = state && state.value && typeof state.value === 'object' ? normalize(state.value) : normalize({})
+        return `${routeText(accepted.planner, t)} → ${routeText(accepted.executor, t)}`
+      }
+      if (!form || !form.state) return h('p', { style: S.status }, t('unavailable'))
+      return h(FormBody, { t, state: form.state, mutate: form.mutate })
+    }
+
+    /** The sidebar entry's glyph: two cycling arrows, drawn in the sidebar's own color. */
+    function OrchestratorPanelIcon({ size }) {
+      return h('svg', {
+        width: size,
+        height: size,
+        viewBox: '0 0 24 24',
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 2,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': 'true',
+        focusable: 'false',
+      },
+      h('path', { d: 'm17 2 4 4-4 4' }),
+      h('path', { d: 'M3 11v-1a4 4 0 0 1 4-4h14' }),
+      h('path', { d: 'm7 22-4-4 4-4' }),
+      h('path', { d: 'M21 13v1a4 4 0 0 1-4 4H3' }),
+      )
+    }
+
+    /**
+     * The sidebar panel: the same configuration body without the Plugins page
+     * around it. The Host's `configForms` service is read here (not injected)
+     * because the panel must survive a deployment that never provides it.
+     */
+    function OrchestratorPanel(props) {
+      const t = (typeof props.t === 'function' ? props.t : (key) => key)
+      const form = props.orchestratorForm
+      const [state, setState] = useState(() => (form && typeof form.getSnapshot === 'function' ? form.getSnapshot() : undefined))
+      useEffect(() => {
+        if (!form || typeof form.subscribe !== 'function') return undefined
+        setState(form.getSnapshot())
+        return form.subscribe(() => { setState(form.getSnapshot()) })
+      }, [form])
+
+      return h('div', { style: S.panel, 'data-orchestrator-panel': '' },
+        h('header', { style: S.panelHead },
+          h('h1', { style: S.panelTitle }, t('panelTitle')),
+          h('p', { style: S.panelDesc }, t('panelDesc')),
+        ),
+        form && state
+          ? h(FormBody, { t, state, mutate: (ops, revision) => form.mutate(ops, revision) })
+          : h('p', { style: S.status }, t('unavailable')),
+      )
+    }
+
     // The route page also renders the summary view; both share the module's one
     // catalog store, loaded on apply and refreshed on Host model events.
     let catalogStore = null
@@ -669,11 +756,49 @@ window.__ModuleLoader__.load({
       ctx.effect(() => ctx.remote.$on('settings/document-updated', () => { void catalogStore.refresh() }), 'dsh-orchestrator: settings invalidations')
       ctx.effect(() => ctx.on('connection/reset', () => { void catalogStore.refresh() }), 'dsh-orchestrator: connection reset')
 
+      // The sidebar panel reads the Host mirror through the settings service
+      // instead of the Plugins page shell: the same `configForms` entry the row
+      // page is handed. Resolved lazily so a deployment that never provides
+      // ui-settings keeps this half alive and only the panel shows as
+      // unavailable.
+      const panelForm = () => {
+        const forms = typeof ctx.get === 'function' ? ctx.get('configForms') : undefined
+        const form = forms && typeof forms.get === 'function' ? forms.get(ENTRY_ID) : undefined
+        if (!form) return undefined
+        return {
+          getSnapshot: () => form.getSnapshot(),
+          subscribe: (listener) => form.subscribe(listener),
+          mutate: (ops, revision) => form.mutate(ops, revision),
+        }
+      }
+
       ctx.effect(() => ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
         name: 'plugins.row.config',
         key: ROW_KEY,
         locale: NS,
       }, RowConfigPage)), 'dsh-orchestrator: row configuration page')
+
+      // The central page behind the sidebar entry. Registered as its own main
+      // key, so selecting it never binds a Session and leaving it returns to
+      // the conversation untouched.
+      ctx.effect(() => ctx.slots.inject('main', function* () {
+        yield ctx.slots.register({
+          name: 'main',
+          key: PANEL_ID,
+          locale: NS,
+          inject: () => ({ orchestratorForm: panelForm() }),
+        }, OrchestratorPanel)
+      }), 'dsh-orchestrator: settings panel')
+
+      // One id, two seats: the panel list draws the label and owns selection,
+      // this half owns the glyph and the page.
+      ctx.effect(() => ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+        name: 'sidebar.panellist',
+        id: PANEL_ID,
+        order: 20,
+        label: () => ctx.locale.bind(NS)('panelLabel'),
+        locale: NS,
+      }, OrchestratorPanelIcon)), 'dsh-orchestrator: sidebar entry')
     }
 
     return {
