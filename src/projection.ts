@@ -7,7 +7,7 @@ import type { ZodType } from 'zod'
 import type { SessionEvent, SessionHeader, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
 import { ROLE_RECORD } from './types.js'
-import type { Role, RoleEvent, RoleSelection, RoleTransition, RoleUnitState } from './types.js'
+import type { OrchestratorView, Role, RoleEvent, RoleSelection, RoleTransition, RoleUnitState } from './types.js'
 
 const selectionSchema = z.object({
   provider: z.string(),
@@ -15,8 +15,8 @@ const selectionSchema = z.object({
   reasoningEffort: z.string().optional(),
 })
 
-/** Wire schema of the projection state (checkpoint validation). */
-export const roleUnitStateSchema = z.object({
+/** The raw object schema; the exported views cast it to a narrower type. */
+const roleUnitStateObject = z.object({
   role: z.enum(['planner', 'executor']).nullable(),
   reason: z.enum(['activate', 'off', 'handoff', 'review', 'progress', 'tool-failures', 'user', 'model-changed']),
   plan: z.string().nullable(),
@@ -34,7 +34,10 @@ export const roleUnitStateSchema = z.object({
     reason: z.enum(['activate', 'off', 'handoff', 'review', 'progress', 'tool-failures', 'user', 'model-changed']),
     at: z.number(),
   })),
-}) as unknown as ZodType<RoleUnitState>
+})
+
+/** Wire schema of the projection state (checkpoint validation). */
+export const roleUnitStateSchema = roleUnitStateObject as unknown as ZodType<RoleUnitState>
 
 /** Errors that are the user's or the harness's decision, not an executor failure. */
 const NON_FAILURE_ERRORS: ReadonlySet<string> = new Set([
@@ -99,10 +102,45 @@ export function nextReviewRound(state: RoleUnitState): number {
   return state.plan !== null ? state.reviewRound + 1 : 0
 }
 
+/**
+ * Wire schema of the client view: the state without the host-only
+ * `bashCallIds`. Registered as the definition's `wire.viewSchema`, so a payload
+ * that drifts from the dock's contract fails on the host rather than rendering
+ * an empty bar.
+ */
+export const orchestratorViewSchema = roleUnitStateObject.omit({
+  bashCallIds: true,
+}) as unknown as ZodType<OrchestratorView>
+
+/**
+ * Memoized `state → view`. The registry compares consecutive views with
+ * `Object.is`, so an object-valued view must reuse its reference while the
+ * state is unchanged, or the dock re-renders on every unrelated session event.
+ */
+const viewCache = new WeakMap<RoleUnitState, OrchestratorView>()
+
+export function orchestratorView(state: RoleUnitState): OrchestratorView {
+  const cached = viewCache.get(state)
+  if (cached !== undefined) return cached
+  const { bashCallIds: _hostOnly, ...view } = state
+  viewCache.set(state, view)
+  return view
+}
+
 export const roleProjectionDefinition = {
   key: 'orchestrator',
   stateVersion: 2,
   stateSchema: roleUnitStateSchema,
+  /**
+   * Publish the fold to the client. Without `wire` the unit is host-only: the
+   * conversation dock's `useProjection('orchestrator')` then resolves to
+   * undefined and the dock renders nothing at all.
+   */
+  wire: {
+    viewSchema: orchestratorViewSchema,
+    view: orchestratorView,
+    summary: false,
+  },
   init: (_header: SessionHeader, _inheritedEventCount: SessionLogOffset): RoleUnitState => ({
     role: null,
     reason: 'off',

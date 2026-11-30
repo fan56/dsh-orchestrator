@@ -9,6 +9,7 @@
  */
 import type { ModelSelection } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-session'
+import type { SessionProjectionSummaryExcluded } from '@deepseek-ai/dsh-session-projection/types'
 
 export type Role = 'planner' | 'executor'
 
@@ -66,6 +67,28 @@ export interface RoleUnitState extends RoleEvent {
   switches: number
   /** Last transitions, oldest first, capped by the projection. */
   history: RoleTransition[]
+}
+
+/**
+ * Client view of the projection: the state minus the host-only bookkeeping
+ * (`bashCallIds`). This is what crosses the wire and what the conversation dock
+ * reads, so every dock field must be present here.
+ */
+export type OrchestratorView = Omit<RoleUnitState, 'bashCallIds'>
+
+/**
+ * The client projection table entry. Without this declaration the registration
+ * resolves to the host-only overload, the client never sees a face named
+ * `orchestrator`, and the dock's `useProjection('orchestrator')` returns
+ * undefined — no error, just a silently empty dock.
+ *
+ * Excluded from Session summaries: the plan can be 8k chars per session, and
+ * the dock reads the live projection rather than the list row.
+ */
+declare module '@deepseek-ai/dsh-session-projection/types' {
+  interface SessionProjectionMap {
+    orchestrator: SessionProjectionSummaryExcluded<OrchestratorView>
+  }
 }
 
 /** Record type of the role state event, in the `plugin:` namespace. */

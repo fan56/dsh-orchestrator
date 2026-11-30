@@ -145,3 +145,20 @@ test('switches and the timeline fold from the role records, capped at twenty', (
   assert.equal(state.history.length, 20)
   assert.equal(state.history.at(-1)?.role, 'executor')
 })
+
+test('the projection publishes a client view: wire schema, host-only fields dropped, identity kept', () => {
+  const wire = roleProjectionDefinition.wire
+  // Registered host-only (no wire) the dock's useProjection returns undefined.
+  assert.equal(roleProjectionDefinition.key, 'orchestrator')
+  assert.equal(wire.summary, false)
+  let state = roleProjectionDefinition.init({} as never, 0 as never)
+  state = fold([roleEv({ role: 'planner', reason: 'activate', plan: null, notes: null, reviewRound: 0, prev: null, selection: PLANNER })], state)
+  const view = wire.view(state)
+  assert.equal('bashCallIds' in view, false)
+  assert.equal(view.role, 'planner')
+  assert.deepEqual(view.history.map(entry => entry.reason), ['activate'])
+  // The registry diffs views with Object.is, so an unchanged state must reuse the object.
+  assert.equal(wire.view(state), view)
+  assert.doesNotThrow(() => wire.viewSchema.parse(view))
+  assert.throws(() => wire.viewSchema.parse({ ...view, role: 'nonsense' }))
+})
