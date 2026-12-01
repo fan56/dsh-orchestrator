@@ -29,8 +29,8 @@
  * itself — 339 self-referential links, `require.resolve` failing with
  * ELOOP, until a full `npm install -g @deepseek-ai/dsh` restored it. The
  * script now refuses to run when the closure resolves to the same tree as
- * the scope dir (or a path inside it), and refuses per-entry sources that
- * resolve inside the closure itself.
+ * the scope dir (or a path inside it), and refuses a per-entry target that
+ * already resolves back to its own source (the self-reference shape).
  */
 
 import { execFileSync } from 'node:child_process'
@@ -113,16 +113,18 @@ for (const name of readdirSync(closure)) {
   const target = join(scopeDir, name)
   const source = join(closure, name)
   try {
-    // Belt and suspenders for the incident guard above: a source must be a
-    // real directory, and never resolve back onto the closure itself (a
-    // pre-existing self-referential link must be replaced, not re-created).
-    const sourceReal = existsSync(source) ? realpathSync(source) : undefined
-    if (sourceReal === undefined) {
+    // Every legitimate source lives INSIDE the closure (that is what a
+    // closure entry is), so "source is under the closure" is not the test.
+    // The only self-reference that matters is a target that already resolves
+    // back to its own source — the shape the 2026-12-01 incident left behind
+    // (entry → itself, ELOOP on resolve). Replace such a link; refuse only
+    // when replacing would re-create it.
+    if (!existsSync(source)) {
       console.warn(`[link-dsh-closure] skipping ${name}: closure source does not exist`)
       continue
     }
-    if (sourceReal === closureReal || sourceReal.startsWith(closureReal + '/')) {
-      console.warn(`[link-dsh-closure] skipping ${name}: source resolves inside the closure itself — refusing self-reference`)
+    if (existsSync(target) && realpathSync(target) === realpathSync(source)) {
+      console.warn(`[link-dsh-closure] skipping ${name}: target already resolves to the source — refusing self-reference`)
       continue
     }
     // Replace any existing entry (stale symlink, or a local .pnpm copy a

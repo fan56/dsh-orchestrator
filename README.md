@@ -4,10 +4,14 @@
 
 An agy-style **planner → executor → review** loop for DeepSeek Harness, implemented as **role switching at the agent-loop layer** (not a forwarding provider).
 
+![Planner phase: web research, asking the user, done](docs/screenshots/orchestrator-3.png)
+
 - **planner** — plans and reviews; it does not run the work (a capability allowlist is enforced at `tools/pre-execute`): reads files/web/sessions/memory, inspects the repo with `git_inspect`, may write long-term memory (`topic_save` / `topic_observe`), but shell, file writes, and agent dispatch are denied; then it answers the user or sends the work back with notes.
 - **executor** — a second model that carries the plan out, verifies it, and stops with a no-tool-call message; that hands control back to the planner for review.
 
 Activation is always explicit: pick **Orchestrator** in the model picker, or run `/orchestrator on`.
+
+![Executor phase: the plan's todos, tool calls, and the one-line dock](docs/screenshots/orchestrator-2.png)
 
 ## Install
 
@@ -18,6 +22,8 @@ dsh plugin --profile <web|desktop> add @aiwayds/dsh-orchestrator
 The bundle patch (`cordis.patch.yml`) mounts the Host plugin as `dsh-orchestrator`. The first install (and any new `exports` entry) is read at boot — restart the app after installing. The browser half is fetched on page load, so a rebuilt `client/index.js` needs only a page refresh. Host plugins are not hot-reloaded, so restart after `pnpm build` when developing from source.
 
 ## Configure
+
+![Orchestrator configuration page](docs/screenshots/orchestrator-1.png)
 
 **Sidebar page** — **Orchestrator** in the left navigation column. It is a global main panel (`main` keyed `orchestrator`, paired with a `sidebar.panellist` entry of the same id), so opening it binds no Session and leaving it returns to the conversation. It reads the same `configForms` entry the Plugins page is handed, so both surfaces edit one document.
 

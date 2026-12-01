@@ -4,10 +4,14 @@
 
 一个 agy 风格的 **planner → executor → review** 循环，实现在 **agent-loop 层的角色切换**（不是转发型 provider）。
 
+![Planner 阶段：检索、向用户确认、完成](docs/screenshots/orchestrator-3.png)
+
 - **planner** —— 规划与复核，不干活（`tools/pre-execute` 按能力白名单拦截）：读文件/网页/会话/记忆、可用 `git_inspect` 看仓库状态、可写长期记忆（`topic_save` / `topic_observe`），但 shell、文件写入、派子代理一律拒绝；然后回答用户，或带上批注把活交给 executor。
 - **executor** —— 用另一个更便宜的模型把计划执行掉，自检后以「不再调用工具」的消息结束，把控制权交回 planner 复核。
 
 激活永远是显式的：在模型选择器里选 **Orchestrator**，或运行 `/orchestrator on`。
+
+![Executor 阶段：计划 todo、工具调用与底部状态栏](docs/screenshots/orchestrator-2.png)
 
 ## 安装
 
@@ -18,6 +22,8 @@ dsh plugin --profile <web|desktop> add @aiwayds/dsh-orchestrator
 组合包 patch（`cordis.patch.yml`）把 Host 插件挂成 `dsh-orchestrator`。首次安装（以及新增 `exports` 条目）在启动时读取——装完要重启 App；浏览器半边（`client/index.js`）在页面加载时读取，重新构建后刷新页面即可。Host 插件不热重载，从源码开发时重新 `pnpm build` 后要重启。
 
 ## 配置
+
+![Orchestrator 配置页](docs/screenshots/orchestrator-1.png)
 
 **侧栏入口** —— 左侧导航栏的 **Orchestrator**，点进去就是配置页（同一条配置，两处都能改）：
 
