@@ -1,5 +1,7 @@
 # @aiwayds/dsh-orchestrator
 
+[![CI](https://github.com/fan56/dsh-orchestrator/actions/workflows/ci.yml/badge.svg)](https://github.com/fan56/dsh-orchestrator/actions/workflows/ci.yml) [![npm](https://img.shields.io/npm/v/@aiwayds/dsh-orchestrator)](https://www.npmjs.com/package/@aiwayds/dsh-orchestrator)
+
 An agy-style **planner → executor → review** loop for DeepSeek Harness, implemented as **role switching at the agent-loop layer** (not a forwarding provider).
 
 - **planner** — plans and reviews; it does not run the work (a capability allowlist is enforced at `tools/pre-execute`): reads files/web/sessions/memory, inspects the repo with `git_inspect`, may write long-term memory (`topic_save` / `topic_observe`), but shell, file writes, and agent dispatch are denied; then it answers the user or sends the work back with notes.
@@ -10,10 +12,10 @@ Activation is always explicit: pick **Orchestrator** in the model picker, or run
 ## Install
 
 ```bash
-dsh plugin --profile <web|desktop> add ~/github/dsh-orchestrator   # link, not a registry install
+dsh plugin --profile <web|desktop> add @aiwayds/dsh-orchestrator
 ```
 
-The bundle patch (`cordis.patch.yml`) mounts the Host plugin as `dsh-orchestrator`. Restart the app after a rebuild (`pnpm build`), because Host plugins are not hot-reloaded. The browser half is fetched on page load, so editing `client/index.js` needs only a page refresh; adding the `dsh.client` manifest itself (first install, or a new `exports` entry) is read at boot and needs the restart.
+The bundle patch (`cordis.patch.yml`) mounts the Host plugin as `dsh-orchestrator`. The first install (and any new `exports` entry) is read at boot — restart the app after installing. The browser half is fetched on page load, so a rebuilt `client/index.js` needs only a page refresh. Host plugins are not hot-reloaded, so restart after `pnpm build` when developing from source.
 
 ## Configure
 
@@ -99,3 +101,23 @@ pnpm test        # build + node --test lib/test/
 ```
 
 Covers the projection fold (step counting, failure classification, the review-round bound, same-selection comparison), the config schema contract, the wizard's answers→settings-ops fold, the prompt shapes, and the browser half's contract (slot key, locale dictionary parity, draft normalization, validation and diffed settings ops).
+
+## Development
+
+```bash
+pnpm install     # resolve from the committed lockfile (zod 4.6.6 pinned)
+pnpm build       # tsc → lib/
+pnpm test        # build + node --test lib/test/
+```
+
+`src/` imports the `@deepseek-ai/*` host packages as *peers*: for typecheck and tests they must resolve to the **same physical copy** the host uses, or `declare module` augmentations and zod's nominal type identities break in half (two zod copies = exponentially deep type errors). `scripts/link-dsh-closure.mjs` exists for that: it re-points `node_modules/@deepseek-ai/*` at the installed dsh CLI's own closure (`$(realpath $(which dsh))/../node_modules/@deepseek-ai`) via plain symlinks.
+
+- `DSH_CLOSURE_DIR=<path>` overrides the closure discovery (e.g. a scratch install of an unreleased dsh line: `npm i --prefix ~/tmp/dsh-alpha-closure @deepseek-ai/dsh@alpha`).
+- **Flat global layout guard**: when the global dsh install is a flat npm tree, `<npm root -g>/@deepseek-ai` IS the closure — and if that same tree is also the link target the script must do nothing. It detects closure == target (same or nested realpath) and exits 0 ("nothing to link"); it also refuses per-entry sources that resolve inside the closure itself. This guard exists because the unguarded script once replaced every global closure entry with a self-referential symlink (2026-12-01 incident).
+- To rebuild the links by hand instead: `ln -s "$(realpath $(which dsh))/../node_modules/@deepseek-ai" node_modules/@deepseek-ai`.
+
+## CI / Release
+
+Every push to `master` and every PR runs [CI](.github/workflows/ci.yml): install (frozen lockfile) → install the rolling dsh CLI into a scratch prefix (newest of `latest`/`next`, wave-pinned closure with fallback) → link the closure → `tsc` → unit + integration tests → a real-host **boot smoke** (`scripts/smoke-boot.mjs` packs the tarball into a scratch profile, boots it under the real `dsh`, and requires mount + clean load + clean removal).
+
+Releases are tag-driven: push an annotated `v*` tag and [Release](.github/workflows/release.yml) re-runs the same gate, stamps `package.json` to the tag version, publishes to npm with **OIDC provenance** (requires the `NPM_TOKEN` secret in repo settings), verifies the landing on the registry with retries, then creates the GitHub Release from the tag message. Prerelease routing: `*-alpha.*` → the `alpha` dist-tag, any other `-*` → `next`, otherwise `latest`. Details: [docs/ci-release.md](docs/ci-release.md).

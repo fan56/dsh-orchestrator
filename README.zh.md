@@ -1,5 +1,7 @@
 # @aiwayds/dsh-orchestrator
 
+[![CI](https://github.com/fan56/dsh-orchestrator/actions/workflows/ci.yml/badge.svg)](https://github.com/fan56/dsh-orchestrator/actions/workflows/ci.yml) [![npm](https://img.shields.io/npm/v/@aiwayds/dsh-orchestrator)](https://www.npmjs.com/package/@aiwayds/dsh-orchestrator)
+
 一个 agy 风格的 **planner → executor → review** 循环，实现在 **agent-loop 层的角色切换**（不是转发型 provider）。
 
 - **planner** —— 规划与复核，不干活（`tools/pre-execute` 按能力白名单拦截）：读文件/网页/会话/记忆、可用 `git_inspect` 看仓库状态、可写长期记忆（`topic_save` / `topic_observe`），但 shell、文件写入、派子代理一律拒绝；然后回答用户，或带上批注把活交给 executor。
@@ -10,10 +12,10 @@
 ## 安装
 
 ```bash
-dsh plugin --profile <web|desktop> add ~/github/dsh-orchestrator   # 本地 link 安装，不是 registry 包
+dsh plugin --profile <web|desktop> add @aiwayds/dsh-orchestrator
 ```
 
-组合包 patch（`cordis.patch.yml`）把 Host 插件挂成 `dsh-orchestrator`。Host 插件不热重载，重新 `pnpm build` 后要重启 App；浏览器半边（`client/index.js`）在页面加载时读取，改完刷新页面即可，只有 `dsh.client` 清单本身（首次安装或新增 `exports`）在启动时读，需要重启。
+组合包 patch（`cordis.patch.yml`）把 Host 插件挂成 `dsh-orchestrator`。首次安装（以及新增 `exports` 条目）在启动时读取——装完要重启 App；浏览器半边（`client/index.js`）在页面加载时读取，重新构建后刷新页面即可。Host 插件不热重载，从源码开发时重新 `pnpm build` 后要重启。
 
 ## 配置
 
@@ -97,3 +99,22 @@ planner 和 executor 用同一个 provider+model+effort 意味着**没有可编�
 ```bash
 pnpm test
 ```
+
+## 开发
+
+```bash
+pnpm install     # 按提交的 lockfile 安装（zod 4.6.6 精确锁定）
+pnpm build       # tsc → lib/
+pnpm test        # build + node --test lib/test/
+```
+
+`src/` 以 *peer* 形式引入 `@deepseek-ai/*` 宿主包：做类型检查和测试时，它们必须解析到宿主实际使用的那**一份**物理拷贝，否则 `declare module` 增强与 zod 的名义类型身份会一分为二（两份 zod = 指数级深的类型错误）。`scripts/link-dsh-closure.mjs` 就是为此存在：把 `node_modules/@deepseek-ai/*` 用普通符号链接重新指向已安装 dsh CLI 自己的闭包（`$(realpath $(which dsh))/../node_modules/@deepseek-ai`）。
+
+- `DSH_CLOSURE_DIR=<path>` 覆盖闭包发现（例如对未发布的 dsh 线做检查：`npm i --prefix ~/tmp/dsh-alpha-closure @deepseek-ai/dsh@alpha`）。
+- **flat 全局布局防护**：全局 dsh 安装若是 flat npm 树，`<npm root -g>/@deepseek-ai` 本身就是闭包——若这棵树同时又是链接目标，脚本必须什么都不做。脚本检测 closure == target（相同或嵌套的 realpath）并以 exit 0 退出（"nothing to link"）；同时拒绝解析后落在闭包内部的逐条源。此防护源于 2026-12-01 的事故：无防护版本曾把全局闭包的每一条目替换成自引用符号链接。
+
+## CI / 发布
+
+每次 push 到 `master` 以及每个 PR 都会跑 [CI](.github/workflows/ci.yml)：安装（frozen lockfile）→ 把滚动的 dsh CLI 装进临时前缀（`latest`/`next` 中最新者，波次锁定闭包并带回退）→ 链接闭包 → `tsc` → 单元 + 集成测试 → 真实宿主 **boot smoke**（`scripts/smoke-boot.mjs` 把 tarball 装进临时 profile，在真实 `dsh` 下启动，要求挂载成功 + 干净加载 + 干净卸载）。
+
+发布由 tag 驱动：推送带注释的 `v*` tag，[Release](.github/workflows/release.yml) 会重跑同一套门禁、把 `package.json` 盖成 tag 版本、带 **OIDC provenance** 发布到 npm（需要在仓库设置里配置 `NPM_TOKEN` secret）、带重试地校验 registry 落地，然后用 tag message 创建 GitHub Release。预发布分流：`*-alpha.*` → `alpha` dist-tag，其他 `-*` → `next`，否则 `latest`。详见 [docs/ci-release.md](docs/ci-release.md)。

@@ -2,10 +2,31 @@
   "name": "@aiwayds/dsh-orchestrator",
   "version": "0.1.0",
   "description": "DSH plugin: agy-style planner → executor → review loop as loop-layer role switching, activated from the model picker or /orchestrator on.",
-  "private": true,
   "type": "module",
   "main": "./lib/index.js",
   "types": "./lib/index.d.ts",
+  "icon": "./icon.svg",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "orchestrator",
+    "planner-executor",
+    "agent-loop",
+    "multi-agent"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fan56/dsh-orchestrator.git"
+  },
+  "homepage": "https://github.com/fan56/dsh-orchestrator#readme",
+  "bugs": {
+    "url": "https://github.com/fan56/dsh-orchestrator/issues"
+  },
+  "author": "fliu56",
+  "engines": {
+    "node": ">=22.19.0"
+  },
   "exports": {
     ".": {
       "types": "./lib/index.d.ts",
@@ -17,11 +38,12 @@
   },
   "files": [
     "lib",
-    "src",
     "client",
     "locale/*.json",
     "cordis.patch.yml",
-    "README.md"
+    "README.md",
+    "README.zh.md",
+    "icon.svg"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
@@ -40,8 +62,10 @@
     "@deepseek-ai/dsh-system-prompt": "^0.2.2-rc.5",
     "@deepseek-ai/dsh-tools": "^0.2.2-rc.5",
     "@deepseek-ai/schemastery": "^3.18.4",
-    "zod": "^4.6.6",
     "@deepseek-ai/cosmokit": "^1.9.0"
+  },
+  "dependencies": {
+    "zod": "4.6.6"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis": {
@@ -77,9 +101,6 @@
     "@deepseek-ai/dsh-user-questions": {
       "optional": true
     },
-    "zod": {
-      "optional": true
-    },
     "@deepseek-ai/cosmokit": {
       "optional": true
     }
@@ -102,5 +123,8 @@
       ]
     }
   },
-  "license": "Apache-2.0"
+  "license": "Apache-2.0",
+  "publishConfig": {
+    "access": "public"
+  }
 }
