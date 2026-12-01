@@ -321,8 +321,25 @@ export default class Orchestrator extends Service {
     })
 
     ctx.on('agent/turn-stopping', ({ agent, signal }) => {
-      if (signal.aborted) return
       const session = agent.session
+      // An aborted turn still owes the user a closing card when the loop had
+      // reached its review phase: the executor already finished and handed
+      // back, so the plan's work is done even if the planner's final reply was
+      // cut off. Without this the next user message clears `plan` and the
+      // completion card can never appear for that loop.
+      if (signal.aborted) {
+        if (depthOf(session) !== 0) return
+        const aborted = this.state(session)
+        if (aborted.role === 'planner' && aborted.plan !== null && aborted.reason === 'review') {
+          try {
+            if (!this.values(session).enabled || this.pendingOff.has(session)) return
+            this.transition(session, 'planner', 'done', { summary: NOTICES.abortedSummary })
+          } catch (error: unknown) {
+            ctx.logger.warn('dsh-orchestrator: aborted-turn completion failed: %o', error)
+          }
+        }
+        return
+      }
       if (depthOf(session) !== 0) return
       const state = this.state(session)
       if (state.role === null) return

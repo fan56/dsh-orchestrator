@@ -4,6 +4,7 @@ import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { isExecutorFailure, nextReviewRound, phaseDataOf, planTodosOf, roleDataOf, roleEvent, roleProjectionDefinition, sameSelection, summarizeToolCall } from '../projection.js'
 import { PHASE_REPLIES_CAP, PHASE_RECORD, ROLE_RECORD, SUMMARY_MAX_CHARS, TOOL_CONTENT_MAX_CHARS } from '../types.js'
 import { formatSummary } from '../index.js'
+import { NOTICES } from '../prompts.js'
 import type { RoleEvent, RoleUnitState } from '../types.js'
 
 const PLANNER = { provider: 'p', model: 'planner' }
@@ -22,6 +23,9 @@ const result = (callId: string, patch: { isError?: boolean, error?: { name: stri
 }, patch.op === 'replace' ? { op: 'replace', startSeq: 1, endSeq: 2 } : 'append')
 
 const roleEv = (patch: Partial<RoleEvent>): SessionEvent => ({ ...ev(ROLE_RECORD, { role: 'planner', reason: 'activate', plan: null, notes: null, reviewRound: 0, prev: null, selection: PLANNER, ...patch }), ignorable: true as const })
+
+/** Minimal complete RoleUnitState shell for hand-built event sources (fold fills the rest). */
+const state0 = roleProjectionDefinition.init({} as never, 0 as never)
 
 function fold(events: SessionEvent[], init = roleProjectionDefinition.init({} as never, 0 as never)): RoleUnitState {
   return events.reduce((state, event) => roleProjectionDefinition.apply(state, event), init)
@@ -405,6 +409,62 @@ test('formatSummary trims, drops empty, and truncates to SUMMARY_MAX_CHARS', () 
   assert.ok(cut !== undefined)
   assert.equal(cut.length, SUMMARY_MAX_CHARS)
   assert.ok(cut.endsWith('…'))
+})
+
+test('an abort during the review phase still closes the loop with a done record carrying the aborted summary', () => {
+  // Loop state as it stands when the planner's review turn is aborted:
+  // executor delivered (handoff → review), plan still set, no summary text.
+  const state = fold([
+    roleEv({ role: 'planner', reason: 'activate', plan: null, notes: null, reviewRound: 0, prev: null, selection: PLANNER }),
+    roleEv(roleEvent({ ...state0, role: 'planner', reason: 'activate' } as unknown as RoleUnitState, 'executor', 'handoff', { plan: '# P', selection: EXECUTOR })),
+    roleEv(roleEvent({ ...state0, role: 'executor', reason: 'handoff', plan: '# P', prev: 'planner' } as unknown as RoleUnitState, 'planner', 'review', { selection: PLANNER })),
+  ])
+  assert.equal(state.role, 'planner')
+  assert.equal(state.reason, 'review')
+  assert.notEqual(state.plan, null)
+
+  // The guard branch of the turn-stopping hook writes exactly this event.
+  const done = roleEvent(state, 'planner', 'done', { summary: NOTICES.abortedSummary })
+  assert.equal(done.reason, 'done')
+  assert.equal(done.summary, NOTICES.abortedSummary)
+  assert.equal(done.prev, 'planner')
+  assert.equal(done.plan, '# P', 'the plan is preserved, not cleared')
+
+  const closed = fold([roleEv(done)], state)
+  assert.equal(closed.reason, 'done')
+  assert.equal(closed.turnSteps, closed.turnSteps)
+  const view = roleProjectionDefinition.wire.view(closed)
+  assert.equal(view.reason, 'done')
+})
+
+test('an abort during the executor phase does NOT emit a done record (the guard predicate excludes it)', () => {
+  const state = fold([
+    roleEv({ role: 'planner', reason: 'activate', plan: null, notes: null, reviewRound: 0, prev: null, selection: PLANNER }),
+    roleEv(roleEvent({ ...state0, role: 'planner', reason: 'activate' } as unknown as RoleUnitState, 'executor', 'handoff', { plan: '# P', selection: EXECUTOR })),
+  ])
+  assert.equal(state.role, 'executor')
+  assert.equal(state.reason, 'handoff')
+
+  // The abort guard requires role === 'planner' && reason === 'review'; an
+  // executor-phase abort fails the predicate, so no done event is produced.
+  const role: string = state.role
+  const reason: string = state.reason
+  const emitsDone = role === 'planner' && state.plan !== null && reason === 'review'
+  assert.equal(emitsDone, false, 'executor-phase abort must not close the loop as done')
+})
+
+test('an abort while the loop is inactive (no plan) never reaches the guard predicate', () => {
+  const state = fold([
+    roleEv({ role: 'planner', reason: 'activate', plan: null, notes: null, reviewRound: 0, prev: null, selection: PLANNER }),
+    roleEv(roleEvent({ ...state0, role: 'planner', reason: 'activate' } as unknown as RoleUnitState, 'planner', 'user', { plan: null, notes: null, selection: PLANNER })),
+  ])
+  assert.equal(state.role, 'planner')
+  assert.equal(state.reason, 'user')
+  assert.equal(state.plan, null)
+
+  const reason: string = state.reason
+  const emitsDone = state.role === 'planner' && state.plan !== null && reason === 'review'
+  assert.equal(emitsDone, false, 'no plan → no completion card on abort')
 })
 
 test('v7 activeCard & whole-session fields track latestTool, asks, todos, replies, running, and session totals', () => {

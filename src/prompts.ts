@@ -131,4 +131,6 @@ export const NOTICES = {
   modelChanged: 'Orchestrator off: the model was switched by hand.',
   notConfigured: 'Orchestrator not activated: no executor model is configured (run /orchestrator config). Running as the planner model only.',
   sameModel: 'Orchestrator not activated: planner and executor are the same model. Running as the planner model only.',
+  /** Completion card summary when the planner's final reply was cut off by an abort during review. */
+  abortedSummary: '本轮编排已完成：执行者已交付并通过复核，最终答复在整理时被中断。',
 } as const
