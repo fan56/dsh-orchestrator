@@ -34,7 +34,7 @@ import type { Config as OrchestratorConfig } from './config.js'
 import { nextReviewRound, roleEvent, roleProjectionDefinition, sameSelection } from './projection.js'
 import { baseValues, resolveValues } from './workspace.js'
 import type { ConfigValues, RouteValues } from './workspace.js'
-import { PLAN_MAX_CHARS, ROLE_RECORD, SUMMARY_MAX_CHARS } from './types.js'
+import { PHASE_RECORD, PLAN_MAX_CHARS, ROLE_RECORD, SUMMARY_MAX_CHARS } from './types.js'
 import type { Role, RoleEvent, RoleSelection, RoleUnitState } from './types.js'
 import { NOTICES, executorSection, plannerSection } from './prompts.js'
 import { plannerDenialReason } from './policy.js'
@@ -350,6 +350,16 @@ export default class Orchestrator extends Service {
         if (state.role === 'planner' && state.plan !== null && state.reason !== 'done') {
           const summary = formatSummary(state.lastStepText)
           this.transition(session, 'planner', 'done', summary === undefined ? {} : { summary })
+          return
+        }
+
+        // Direct answer without a plan: freeze the Planner phase card in the log
+        // without emitting a `done` completion card.
+        if (state.role === 'planner' && state.plan === null && state.activeCard !== null) {
+          appendPluginRecord(session, PHASE_RECORD, {
+            openSeq: state.activeCard.openSeq,
+            card: state.activeCard,
+          })
         }
       } catch (error: unknown) {
         ctx.logger.warn('dsh-orchestrator: turn-stopping hook failed: %o', error)
@@ -600,6 +610,14 @@ export default class Orchestrator extends Service {
       if (planner === undefined) {
         this.off(session)
         return decision
+      }
+      // Seal an open Planner phase card before opening the next user turn's
+      // Planner card so the closing & opening records stay distinct in timeline.
+      if (state.role === 'planner' && state.activeCard !== null) {
+        appendPluginRecord(session, PHASE_RECORD, {
+          openSeq: state.activeCard.openSeq,
+          card: state.activeCard,
+        })
       }
       this.transition(session, 'planner', 'user', { plan: null, notes: null, selection: planner })
       this.adapter.setRole(session, 'planner', this.routesOf(values))

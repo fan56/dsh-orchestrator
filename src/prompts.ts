@@ -104,6 +104,7 @@ Carry out the plan below exactly. Never re-plan on your own.
 - This step is yours: you are the executor now. Earlier steps in this transcript were the planner's — its refusals and any "The planner role does not run the work" denial belong to the planner, not to you. You have the full toolset.
 - A handoff confirmation above ("the executor takes over from the next step") addressed the planner: the step that follows it is this one.
 - Work step by step; run each step's verification before moving on.
+- Keep your progress synced with \`todo_write\` matching the plan's steps (set the current step \`in_progress\` and each finished step \`completed\`) so the phase card reflects live progress.
 ${notes === null ? '' : `- The last review sent the work back; fix exactly those points first, then re-verify everything the acceptance criteria list.`}
 - Blocked, or a re-plan trigger fires → stop immediately with no tool call and report what happened; the planner decides next.
 - Do not call \`orchestrator_handoff\` (planner only).

@@ -36,6 +36,10 @@ interface Mod {
     stepChips: (plan: unknown) => { no: number, text: string }[]
     mutePhaseReplies: (container: unknown) => void
     activityOf: (raw: unknown) => { toolCalls: number, toolFailures: number, reasoningBlocks: number, byTool: Record<string, number> }
+    sessionActivityOf: (raw: unknown) => { toolCalls: number, toolFailures: number, reasoningBlocks: number, byTool: Record<string, number> }
+    sessionTodosOf: (raw: unknown) => { no: number, text: string, status: string }[]
+    selectionPartsOf: (selection: unknown) => { model: string, effort: string }
+    dockTaskBadgeOf: (raw: unknown, todos: unknown[], isRunning: boolean, t: Translate) => { kind: string, state: string, text: string }
     phaseOf: (data: unknown) => { toolCalls: number, toolFailures: number, reasoningBlocks: number } | null
     toolPairs: (activity: { toolCalls: number, toolFailures: number, reasoningBlocks: number, byTool: Record<string, number> }) => [string, number][]
     mutedSummaries: (limit: number) => { kind: string, text: string }[]
@@ -47,30 +51,32 @@ interface Mod {
     REASON_KEYS: Record<string, string>
     clockOf: (at: unknown) => string
     ROLE_RECORD: string
-    RoleSwitchRow: (props: { t: Translate, node: { data: unknown } }) => unknown
-    timelineDefinition: {
+    PHASE_RECORD: string
+    stripMarkdownLine: (text: unknown) => string
+    cardOf: (raw: unknown) => unknown
+    OrchestratorPhaseCard: (props: { t: Translate, node: { data: unknown }, useProjection?: (name: string) => unknown }) => unknown
+    FinalReplyCard: (props: { t: Translate, node: { data: unknown } }) => unknown
+    CardMarkdown: (props: { t: Translate, text: unknown, variant?: string }) => unknown
+    plannerTimelineDefinition: PhaseTimelineDefinition
+    executorTimelineDefinition: PhaseTimelineDefinition
+    finalTimelineDefinition: {
       kind: string
       target: string
       match: (event: unknown) => { id: string, role: string } | null
-      start: (context: unknown, match: unknown) => RoleSwitchState
-      update: (context: { state: RoleSwitchState }, match: unknown) => RoleSwitchState
-      buildViewNode: (context: { key: string, id: string, state: RoleSwitchState, matches: { location: unknown }[] }) => Record<string, unknown> | null
+      start: (context: unknown, match: unknown) => Record<string, unknown>
+      update: (context: { state: Record<string, unknown> }, match: unknown) => Record<string, unknown>
+      buildViewNode: (context: { key: string, id: string, state: Record<string, unknown>, matches: { location: unknown }[] }) => Record<string, unknown> | null
     }
   }
 }
 
-interface RoleSwitchState {
-  seq: number
-  time: number
-  role: string
-  prev: string
-  reason: string
-  reviewRound: number
-  plan: string
-  model: string
-  summary: string
-  phase: { toolCalls: number, toolFailures: number, reasoningBlocks: number } | null
-  phaseSteps: number | null
+interface PhaseTimelineDefinition {
+  kind: string
+  target: string
+  match: (event: unknown) => { id: string, role: string } | null
+  start: (context: unknown, match: unknown) => Record<string, unknown>
+  update: (context: { state?: Record<string, unknown> }, match: unknown) => Record<string, unknown> | undefined
+  buildViewNode: (context: { key: string, id: string, state?: Record<string, unknown>, matches: { location: unknown }[] }) => Record<string, unknown> | null
 }
 
 interface Route { provider: string, model: string, effort: string }
@@ -90,8 +96,23 @@ const ROW_KEY = '@aiwayds/dsh-orchestrator#dsh-orchestrator'
 /** A fake `t` that returns the key so assertions never depend on copy. */
 const t: Translate = (key) => key
 
+let currentFakeState: unknown[] = []
+let fakeStateCursor = 0
+
+/** Reset fake React state slots before rendering a stateful component across re-renders. */
+function resetFakeState() {
+  currentFakeState = []
+  fakeStateCursor = 0
+}
+
+/** Re-render one component starting at hook slot 0, preserving updated state across clicks. */
+function renderWithState<T>(render: () => T): T {
+  fakeStateCursor = 0
+  return render()
+}
+
 /** Evaluate client/index.js and return its factory module. */
-function loadClient(): { mod: Mod, id: string } {
+function loadClient(opts: { MarkdownText?: unknown } = {}): { mod: Mod, id: string } {
   const source = readFileSync(new URL('../../client/index.js', import.meta.url), 'utf8')
   let captured: { id: string, factory: (require: (id: string) => unknown) => Mod } | undefined
   const react = {
@@ -101,7 +122,20 @@ function loadClient(): { mod: Mod, id: string } {
       type, props: props ?? {}, children,
     }),
     useEffect: () => {},
-    useState: (initial: unknown) => [typeof initial === 'function' ? (initial as () => unknown)() : initial, () => {}],
+    useMemo: (fn: () => unknown) => fn(),
+    useState: (initial: unknown) => {
+      const idx = fakeStateCursor
+      fakeStateCursor += 1
+      if (!(idx in currentFakeState)) {
+        currentFakeState[idx] = typeof initial === 'function' ? (initial as () => unknown)() : initial
+      }
+      const setState = (next: unknown) => {
+        currentFakeState[idx] = typeof next === 'function'
+          ? (next as (prev: unknown) => unknown)(currentFakeState[idx])
+          : next
+      }
+      return [currentFakeState[idx], setState]
+    },
   }
   const fakeWindow = {
     __ModuleLoader__: {
@@ -114,6 +148,9 @@ function loadClient(): { mod: Mod, id: string } {
   assert.ok(captured, 'client module must register itself with the module loader')
   const mod = captured.factory((id: string) => {
     if (id === 'react') return react
+    if (id === '@deepseek-ai/dsh-client-ui-primitives' && opts.MarkdownText !== undefined) {
+      return { MarkdownText: opts.MarkdownText }
+    }
     throw new Error(`unexpected require(${id})`)
   })
   return { mod, id: captured.id }
@@ -198,16 +235,20 @@ describe('client bundle contract', () => {
     assert.deepEqual(mod.inject, ['slots', 'locale', 'remote', 'remote.session', 'uiConversation'])
   })
 
-  it('registers the row configuration page under the key the Plugins page dispatches', () => {
+  it('registers the row configuration page, sidebar, dock, and all three transcript card renderers', () => {
     const { ctx, registrations, locales } = fakeContext()
     mod.apply(ctx)
     assert.deepEqual(locales, ['dshOrchestrator'])
-    assert.equal(registrations.length, 5)
+    assert.equal(registrations.length, 7)
     assert.equal(registrations[0]?.options.name, 'plugins.row.config')
     assert.equal(registrations[0]?.options.key, ROW_KEY)
     assert.equal(registrations[0]?.options.key, `${'@aiwayds/dsh-orchestrator'}#${'dsh-orchestrator'}`)
     assert.equal(registrations[0]?.options.locale, 'dshOrchestrator')
     assert.equal(typeof registrations[0]?.Component, 'function')
+    const chatKeys = registrations
+      .filter(entry => entry.options.name === 'conversation.chat.node')
+      .map(entry => entry.options.key)
+    assert.deepEqual(chatKeys, ['orchestrator-planner', 'orchestrator-executor', 'orchestrator-final'])
   })
 
   it('refreshes the model catalog on the Host events that can change routes', () => {
@@ -383,7 +424,7 @@ describe('sidebar panel', () => {
 
   it('adds one sidebar entry that opens the main panel of the same id', () => {
     const { injects, panel, entry, injected } = registered()
-    assert.deepEqual(injects.sort(), ['conversation.chat.node', 'conversation.input.dock', 'main', 'plugins.row.config', 'sidebar.panellist'])
+    assert.deepEqual([...new Set(injects)].sort(), ['conversation.chat.node', 'conversation.input.dock', 'main', 'plugins.row.config', 'sidebar.panellist'])
     assert.equal(panel?.options.key, 'orchestrator')
     assert.equal(entry?.options.id, 'orchestrator')
     assert.equal(typeof entry?.Component, 'function')
@@ -407,7 +448,31 @@ describe('sidebar panel', () => {
   })
 })
 
-describe('transcript role timeline', () => {
+describe('transcript phase cards timeline', () => {
+  const plannerCardSnapshot = (over: Record<string, unknown> = {}) => ({
+    openSeq: 10,
+    role: 'planner',
+    startedAt: 1_700_000_000_000,
+    latestTool: { callId: 't1', name: 'grep', content: 'src/index.ts', status: 'done' },
+    asks: [{ callId: 'a1', items: [{ id: 'q1', question: 'Confirm scope?', answer: 'Current repo', status: 'answered' }] }],
+    todos: [],
+    replies: [{ seq: 15, text: '## Findings\n\nChecked `ask_user_question` and `todo_write` paths.' }],
+    ...over,
+  })
+  const executorCardSnapshot = (over: Record<string, unknown> = {}) => ({
+    openSeq: 42,
+    role: 'executor',
+    startedAt: 1_700_000_010_000,
+    latestTool: { callId: 'b1', name: 'bash', content: 'pnpm test', status: 'running' },
+    asks: [],
+    todos: [
+      { no: 1, text: 'Build module', status: 'completed' },
+      { no: 2, text: 'Run test suite', status: 'in_progress' },
+      { no: 3, text: 'Summarize changes', status: 'pending' },
+    ],
+    replies: [{ seq: 48, text: 'First step done; verifying **Markdown** output.' }],
+    ...over,
+  })
   const roleEvent = (over: Record<string, unknown> = {}) => ({
     type: __test.ROLE_RECORD,
     seq: 42,
@@ -415,66 +480,120 @@ describe('transcript role timeline', () => {
     data: {
       role: 'executor', prev: 'planner', reason: 'handoff', reviewRound: 1,
       plan: null, notes: null, selection: { model: 'cheap', reasoningEffort: 'low' },
+      closedCard: plannerCardSnapshot(),
     },
     ...over,
   })
 
-  it('registers one node definition for role records, exposed to chat', () => {
+  it('registers three timeline definitions (planner, executor, final) exposed to chat', () => {
     const own = fakeContext()
     mod.apply(own.ctx)
-    assert.equal(own.registeredDefinitions.length, 1)
-    assert.equal(__test.timelineDefinition.kind, 'orchestrator-role')
-    assert.equal(__test.timelineDefinition.target, 'chat')
-    assert.equal(typeof __test.timelineDefinition.match, 'function')
+    assert.equal(own.registeredDefinitions.length, 3)
+    assert.equal(__test.plannerTimelineDefinition.kind, 'orchestrator-planner')
+    assert.equal(__test.executorTimelineDefinition.kind, 'orchestrator-executor')
+    assert.equal(__test.finalTimelineDefinition.kind, 'orchestrator-final')
+    assert.equal(__test.plannerTimelineDefinition.target, 'chat')
   })
 
-  it('matches only real role changes (plus same-role done) on the plugin record type', () => {
-    const def = __test.timelineDefinition
-    assert.deepEqual(def.match(roleEvent()), { id: '42', role: 'start' })
-    assert.equal(def.match(roleEvent({ data: { role: 'executor', prev: 'executor', reason: 'progress' } })), null)
-    assert.equal(def.match(roleEvent({ data: { role: 'planner', prev: 'planner', reason: 'user' } })), null)
-    assert.deepEqual(def.match(roleEvent({ seq: 88, data: { role: 'planner', prev: 'planner', reason: 'done', summary: 'ok' } })), { id: '88', role: 'start' })
-    assert.equal(def.match(roleEvent({ type: 'user/message' })), null)
-    assert.equal(def.match(roleEvent({ data: null })), null)
-    assert.deepEqual(def.match(roleEvent({ seq: 7, data: { role: null, prev: 'executor', reason: 'off', reviewRound: 0, selection: null } })), { id: '7', role: 'start' })
-  })
+  it('matches start/end lifecycle cleanly across Planner, Executor, PHASE_RECORD, and Final definitions', () => {
+    const pDef = __test.plannerTimelineDefinition
+    const eDef = __test.executorTimelineDefinition
+    const fDef = __test.finalTimelineDefinition
 
-  it('folds the record into a chat node carrying model and round', () => {
-    const def = __test.timelineDefinition
-    const match = { id: '42', role: 'start', event: roleEvent(), location: { kind: 'session' } }
-    const state = def.start({}, match)
-    assert.deepEqual(state, {
-      seq: 42, time: 1_700_000_000_000, role: 'executor', prev: 'planner',
-      reason: 'handoff', reviewRound: 1, plan: '', model: 'cheap · low', summary: '',
-      // A pre-v4 record carries no phase snapshot: the card renders no metrics.
-      phase: null, phaseSteps: null,
+    // Activate -> starts planner only
+    const activateEv = roleEvent({
+      seq: 10,
+      data: { role: 'planner', prev: null, reason: 'activate', reviewRound: 0, plan: null, notes: null, selection: { model: 'strong' } },
     })
-    assert.deepEqual(def.update({ state }, match), state)
-    const withPlan = def.start({}, { ...match, event: roleEvent({ data: { role: 'executor', prev: 'planner', reason: 'handoff', reviewRound: 0, plan: '# P\n\n## Steps\n1. do it', notes: null, selection: null } }) })
-    assert.equal(withPlan.plan, '# P\n\n## Steps\n1. do it')
-    const location = { kind: 'turn', turn: 1 }
-    const node = def.buildViewNode({ key: 'k', id: '42', state, matches: [{ location }] })!
-    assert.equal(node.kind, 'orchestrator-role')
-    assert.equal(node.target, 'chat')
-    assert.equal(node.anchorSeq, 42)
-    assert.deepEqual(node.location, location)
-    assert.equal(node.data, state)
-  })
+    assert.deepEqual(pDef.match(activateEv), { id: '10', role: 'start' })
+    assert.equal(eDef.match(activateEv), null)
+    assert.equal(fDef.match(activateEv), null)
 
-  it('folds the phase snapshot and step count of a v4 record into the node state', () => {
-    const def = __test.timelineDefinition
-    const event = roleEvent({
+    // Handoff -> closes planner(10) via closedCard and starts executor(42)
+    const handoffEv = roleEvent()
+    assert.deepEqual(pDef.match(handoffEv), { id: '10', role: 'end' })
+    assert.deepEqual(eDef.match(handoffEv), { id: '42', role: 'start' })
+    assert.equal(fDef.match(handoffEv), null)
+
+    // Review -> closes executor(42) and starts planner(60)
+    const reviewEv = roleEvent({
+      seq: 60,
       data: {
-        role: 'planner', prev: 'executor', reason: 'progress', reviewRound: 1,
-        plan: null, notes: null,
-        selection: { model: 'cheap', reasoningEffort: 'low' },
-        phase: { toolCalls: 9, toolFailures: 2, reasoningBlocks: 4 },
-        phaseSteps: 6,
+        role: 'planner', prev: 'executor', reason: 'review', reviewRound: 1,
+        plan: '# P', notes: null, selection: { model: 'strong' },
+        closedCard: executorCardSnapshot({ openSeq: 42 }),
       },
     })
-    const state = def.start({}, { id: '43', role: 'start', event, location: { kind: 'session' } })
-    assert.deepEqual(state.phase, { toolCalls: 9, toolFailures: 2, reasoningBlocks: 4 })
-    assert.equal(state.phaseSteps, 6)
+    assert.deepEqual(eDef.match(reviewEv), { id: '42', role: 'end' })
+    assert.deepEqual(pDef.match(reviewEv), { id: '60', role: 'start' })
+
+    // Done -> closes review planner(60) and starts Final(75)
+    const doneEv = roleEvent({
+      seq: 75,
+      data: {
+        role: 'planner', prev: 'planner', reason: 'done', reviewRound: 1,
+        plan: '# P', notes: null, selection: { model: 'strong' },
+        summary: 'All checks passed.',
+        closedCard: plannerCardSnapshot({ openSeq: 60 }),
+      },
+    })
+    assert.deepEqual(pDef.match(doneEv), { id: '60', role: 'end' })
+    assert.equal(eDef.match(doneEv), null)
+    assert.deepEqual(fDef.match(doneEv), { id: '75', role: 'start' })
+
+    // Direct answer seal (PHASE_RECORD) closes open planner without opening Final
+    const sealEv = {
+      type: __test.PHASE_RECORD,
+      seq: 18,
+      time: 1_700_000_005_000,
+      data: { openSeq: 10, card: plannerCardSnapshot({ openSeq: 10 }) },
+    }
+    assert.deepEqual(pDef.match(sealEv), { id: '10', role: 'end' })
+    assert.equal(eDef.match(sealEv), null)
+    assert.equal(fDef.match(sealEv), null)
+  })
+
+  it('folds open + close updates on phase cards and builds turn-grouped chat nodes', () => {
+    const pDef = __test.plannerTimelineDefinition
+    const openEv = roleEvent({
+      seq: 10,
+      data: { role: 'planner', prev: null, reason: 'activate', reviewRound: 0, plan: null, notes: null, selection: { model: 'strong' } },
+    })
+    const opened = pDef.start({}, { id: '10', role: 'start', event: openEv, location: { kind: 'session' } })
+    assert.equal(opened.closed, false)
+    assert.equal(opened.model, 'strong')
+
+    const closeEv = roleEvent({
+      seq: 42,
+      time: 1_700_000_010_000,
+      data: {
+        role: 'executor', prev: 'planner', reason: 'handoff', reviewRound: 1,
+        plan: '# P', notes: null, selection: { model: 'cheap', reasoningEffort: 'low' },
+        phase: { toolCalls: 3, toolFailures: 0, reasoningBlocks: 2 },
+        phaseSteps: 0,
+        closedCard: plannerCardSnapshot({ openSeq: 10 }),
+      },
+    })
+    const closed = pDef.update({ state: opened }, { id: '10', role: 'end', event: closeEv, location: { kind: 'session' } })!
+    assert.equal(closed.closed, true)
+    assert.equal(closed.closedReason, 'handoff')
+    assert.deepEqual(closed.phase, { toolCalls: 3, toolFailures: 0, reasoningBlocks: 2 })
+    assert.equal((closed.closedCard as { openSeq: number }).openSeq, 10)
+
+    const location = { kind: 'turn', turn: 1 }
+    const node = pDef.buildViewNode({ key: 'k', id: '10', state: closed, matches: [{ location }] })!
+    assert.equal(node.kind, 'orchestrator-planner')
+    assert.equal(node.groupTree, 'turn')
+    assert.equal(node.anchorSeq, 10)
+    assert.deepEqual(node.location, location)
+  })
+
+  it('stripMarkdownLine flattens markdown formatting to one line while preserving snake_case names', () => {
+    assert.equal(
+      __test.stripMarkdownLine('### Summary\n\n- Checked `ask_user_question` and **todo_write**\n- See [guide](https://example.com)'),
+      'Summary Checked ask_user_question and todo_write See guide',
+    )
+    assert.equal(__test.stripMarkdownLine('```ts\nconst __test = 1\n```'), 'const __test = 1')
   })
 
   it('tolerates malformed phase payloads as zeroed or absent snapshots', () => {
@@ -489,176 +608,289 @@ describe('transcript role timeline', () => {
   })
 })
 
-/** Walk a captured element tree: all texts, and elements with a className. */
+/** Expand fake React elements (invoking custom components like CardMarkdown when inspecting). */
 interface FakeElement { type: unknown, props: Record<string, unknown>, children: unknown[] }
-const textsOf = (node: unknown): string[] => {
-  if (node === null || node === undefined || node === false || node === true) return []
-  if (typeof node === 'string' || typeof node === 'number') return [String(node)]
+const expandNode = (node: unknown): unknown => {
+  if (node === null || node === undefined || typeof node !== 'object') return node
   const element = node as FakeElement
+  if (typeof element.type === 'function') {
+    const rendered = (element.type as (p: Record<string, unknown>) => unknown)(element.props ?? {})
+    return expandNode(rendered)
+  }
+  return element
+}
+const textsOf = (node: unknown): string[] => {
+  const expanded = expandNode(node)
+  if (expanded === null || expanded === undefined || expanded === false || expanded === true) return []
+  if (typeof expanded === 'string' || typeof expanded === 'number') return [String(expanded)]
+  const element = expanded as FakeElement
   if (!Array.isArray(element.children)) return []
   return element.children.flatMap(textsOf)
 }
 const classNamesOf = (node: unknown): string[] => {
-  const element = node as FakeElement
+  const expanded = expandNode(node)
+  const element = expanded as FakeElement
   if (!element || !Array.isArray(element.children)) return []
   const own = typeof element.props?.className === 'string' ? [element.props.className as string] : []
   return [...own, ...element.children.flatMap(classNamesOf)]
 }
 const propsOf = (node: unknown, className: string): Record<string, unknown>[] => {
-  const element = node as FakeElement
+  const expanded = expandNode(node)
+  const element = expanded as FakeElement
   if (!element || !Array.isArray(element.children)) return []
   const own = element.props?.className === className ? [element.props as Record<string, unknown>] : []
   return [...own, ...element.children.flatMap(child => propsOf(child, className))]
 }
 
-describe('the counts live on the phase cards, not on the status bar', () => {
-  /** Render the dock bar against a projection view, as its texts and class names. */
-  const renderDock = (view: unknown): { texts: string[], classes: string[] } => {
+describe('the dock displays whole-session state and phase cards live in the transcript', () => {
+  const tWithParamsDock: Translate = (key, params) => key + JSON.stringify(params ?? {})
+
+  /** Render the dock bar against a projection view + session state. */
+  const renderDock = (
+    view: unknown,
+    opts: { sessionRunning?: boolean, useSession?: boolean, translate?: Translate } = {},
+  ): { texts: string[], classes: string[], element: unknown } => {
+    resetFakeState()
     const { ctx, registrations } = fakeContext()
     mod.apply(ctx)
     const dock = registrations.find(entry => entry.options.name === 'conversation.input.dock')
-    const element = (dock?.Component as (props: unknown) => unknown)({
-      t,
+    const element = renderWithState(() => (dock?.Component as (props: unknown) => unknown)({
+      t: opts.translate ?? tWithParamsDock,
       useProjection: (name: string) => {
         assert.equal(name, 'orchestrator')
         return view
       },
-    })
-    return { texts: textsOf(element), classes: classNamesOf(element) }
+      ...(opts.useSession === false ? {} : {
+        useSession: (selector: (s: { running: boolean }) => unknown) => selector({ running: opts.sessionRunning ?? false }),
+      }),
+    }))
+    return { texts: textsOf(element), classes: classNamesOf(element), element }
   }
 
   const barView = {
-    role: 'planner', reason: 'review', plan: '# p', reviewRound: 1,
-    executorSteps: 24, consecutiveFailures: 0, switches: 21,
-    selection: { model: 'deepseek-v4.1-flash', reasoningEffort: 'high' },
-    activity: { toolCalls: 33, toolFailures: 1, reasoningBlocks: 0, byTool: { bash: 30 } },
+    role: 'executor', reason: 'handoff', plan: '# p', reviewRound: 0,
+    executorSteps: 4, turnSteps: 4, sessionSteps: 9, running: false,
+    consecutiveFailures: 0, switches: 3,
+    selection: { model: 'glm-5.3-flash', reasoningEffort: 'high' },
+    activity: { toolCalls: 7, toolFailures: 0, reasoningBlocks: 1, byTool: { bash: 7 } },
+    sessionActivity: { toolCalls: 14, toolFailures: 1, reasoningBlocks: 3, byTool: { read: 6, bash: 8 } },
+    sessionTodos: [
+      { no: 1, text: 'Step one', status: 'completed' },
+      { no: 2, text: 'Step two', status: 'in_progress' },
+      { no: 3, text: 'Step three', status: 'pending' },
+    ],
+    activeCard: null,
   }
 
-  it('the status bar keeps the loop state and carries no per-phase count lines', () => {
-    const { texts, classes } = renderDock(barView)
-    const bar = texts.join(' ')
-    // Back to the original line: review round, steps, model, switches…
-    for (const key of ['reviewRound', 'steps', 'switches', 'dockTitle']) {
-      assert.ok(bar.includes(String(key)), `bar keeps ${key}`)
-    }
-    // …and none of the phase counters the cards own now.
-    for (const banned of ['commands', 'failures', 'thinkBlocks']) {
-      assert.equal(texts.includes(banned), false, `bar must not render ${banned}`)
-    }
-    for (const word of ['命令', '思考块']) {
-      assert.equal(bar.includes(word), false, `bar must not render ${word}`)
-    }
-    // The failures wording appears ONLY inside the closed panel (never mounted here).
-    assert.equal(classes.includes('dsh-orc-panel'), false)
+  it('the status bar renders role, animated running state, task x/x or plan status, session tools/steps, model, and think level', () => {
+    const runningDock = renderDock(barView, { sessionRunning: true })
+    const barProps = propsOf(runningDock.element, 'dsh-orc-bar')[0]
+    assert.equal(barProps?.['data-running'], '1')
+    assert.equal(barProps?.['data-role'], 'executor')
+    assert.ok(runningDock.classes.includes('dsh-orc-spinner'), 'running dock renders spinning animation icon')
+    const textJoined = runningDock.texts.join(' ')
+    assert.ok(textJoined.includes('dockTitle'))
+    assert.ok(runningDock.classes.includes('dsh-orc-title'), 'brand header renders bold Orchestrator title')
+    assert.ok(runningDock.classes.includes('dsh-orc-brand'))
+    assert.ok(runningDock.classes.includes('dsh-orc-modelWrap'))
+    assert.match(__test.DOCK_CSS, /\.dsh-orc-title\{[^}]*font-weight:700/)
+    assert.ok(propsOf(runningDock.element, 'dsh-orc-ico').length >= 6, 'every dock category renders an icon')
+    assert.ok(textJoined.includes('dockRoleExecutor'))
+    assert.ok(textJoined.includes('dockRunning'))
+    assert.ok(textJoined.includes('dockTaskProgress{"done":"1","total":"3"}'))
+    assert.ok(textJoined.includes('dockTotalTools{"count":"14"}'))
+    assert.ok(textJoined.includes('dockTotalSteps{"steps":"9"}'))
+    assert.ok(textJoined.includes('glm-5.3-flash'))
+    assert.ok(textJoined.includes('high'))
+    assert.equal(propsOf(runningDock.element, 'dsh-orc-modelWrap')[0]?.title, 'glm-5.3-flash')
+    assert.equal(propsOf(runningDock.element, 'dsh-orc-modelTip')[0]?.role, 'tooltip')
+    assert.equal(textsOf(runningDock.element).filter(x => x === 'glm-5.3-flash').length, 2, 'rendered in both truncated label and tooltip')
+    assert.equal(barProps?.['aria-expanded'], undefined, 'single-line dock bar must not be expandable')
+    assert.equal(runningDock.classes.includes('dsh-orc-chevron'), false)
+    assert.equal(runningDock.classes.includes('dsh-orc-panel'), false)
+
+    // Tool failure turns the tools metric red
+    const toolMetric = propsOf(runningDock.element, 'dsh-orc-metric').find(p => p['data-metric'] === 'tools')
+    assert.equal(toolMetric?.['data-warn'], '1')
+
+    // Idle done + no tasks falls back to plan status (`dockPlanPlanning` when planning live, `dockDone` on done)
+    const planningView = { ...barView, role: 'planner', reason: 'activate', plan: null, sessionTodos: [], selection: { model: 'glm-5.4', reasoningEffort: '' }, running: true }
+    const planningDock = renderDock(planningView, { useSession: false })
+    assert.equal(propsOf(planningDock.element, 'dsh-orc-bar')[0]?.['data-running'], '1')
+    assert.ok(planningDock.texts.join(' ').includes('dockRolePlan'))
+    assert.ok(planningDock.texts.join(' ').includes('dockPlanPlanning'))
+    assert.ok(planningDock.texts.join(' ').includes('dockThinkDefault'))
+
+    const doneNoTodos = renderDock({ ...planningView, reason: 'done', running: false }, { sessionRunning: false })
+    assert.equal(propsOf(doneNoTodos.element, 'dsh-orc-bar')[0]?.['data-running'], '0')
+    assert.ok(doneNoTodos.texts.join(' ').includes('dockDone'))
   })
 
-  /** A v4 record: the executor phase it closes did 7 steps, 30 commands, 1 failure. */
-  const executorClose = {
-    seq: 5, time: 1_700_000_000_000, role: 'planner', prev: 'executor',
-    reason: 'progress', reviewRound: 1, plan: '', model: 'glm · high',
-    phase: { toolCalls: 30, toolFailures: 1, reasoningBlocks: 4 },
-    phaseSteps: 7,
-  }
-  /** A v4 record closing a planner phase: commands but no steps by policy. */
-  const plannerClose = {
-    seq: 6, time: 1_700_000_000_000, role: 'executor', prev: 'planner',
-    reason: 'handoff', reviewRound: 1, plan: '', model: 'glm · high',
-    phase: { toolCalls: 2, toolFailures: 0, reasoningBlocks: 1 },
-    phaseSteps: 0,
-  }
-  /** A pre-v4 record: no snapshot at all. */
-  const legacyClose = {
-    seq: 7, time: 1_700_000_000_000, role: 'executor', prev: 'planner',
-    reason: 'handoff', reviewRound: 0, plan: '', model: '',
-    phase: null, phaseSteps: null,
-  }
-
-  const renderCard = (data: unknown, translate: Translate = t): { texts: string[], warn: number, classes: string[] } => {
-    const element = __test.RoleSwitchRow({ t: translate, node: { data } })
-    const metricProps = propsOf(element, 'dsh-orc-nodeMetric')
-    return { texts: textsOf(element), warn: metricProps.filter(props => props['data-warn'] === '1').length, classes: classNamesOf(element) }
-  }
-
-  /** A `t` that keeps the interpolated numbers: `cardSteps{"steps":"7"}`. */
   const tWithParams: Translate = (key, params) => key + JSON.stringify(params ?? {})
 
-  it('the phase card renders inline metrics in detail and aligns with scheme 4 (no chips, no step pills, valid tokens)', () => {
-    const { texts, warn, classes } = renderCard(executorClose, tWithParams)
-    for (const key of ['cardSteps', 'cardCommands', 'cardFailures', 'cardThinkBlocks']) {
-      assert.ok(texts.some(text => text.startsWith(key)), `card renders ${key}`)
+  it('Planner phase card shows latest tool (1 line), ask_user_question Q->A, and click-to-expand Markdown replies', () => {
+    resetFakeState()
+    const plannerClosed = {
+      seq: 10, time: 1_700_000_000_000, closeTime: 1_700_000_005_000,
+      role: 'planner', prev: 'off', reason: 'activate', reviewRound: 0,
+      plan: '', model: 'glm-5.4', closed: true, closedReason: 'handoff',
+      closedCard: {
+        openSeq: 10, role: 'planner', startedAt: 1_700_000_000_000,
+        latestTool: { callId: 'c2', name: 'grep', content: 'src/projection.ts', status: 'done' },
+        asks: [{ callId: 'a1', items: [{ id: 'q1', question: 'Target scope?', answer: 'Phase cards', status: 'answered' }] }],
+        todos: [],
+        replies: [{ seq: 15, text: '## Findings\n\nChecked `src/projection.ts`.' }],
+      },
+      phase: { toolCalls: 2, toolFailures: 0, reasoningBlocks: 1 },
+      phaseSteps: 0,
     }
-    // The numbers come from the record's frozen snapshot, not the live state.
-    assert.ok(texts.some(text => text.includes('"7"')), 'the 7 frozen steps render')
-    assert.ok(texts.some(text => text.includes('"30"')), 'the 30 frozen commands render')
-    assert.equal(warn, 1, 'the one failure turns its metric red')
-    // Scheme 4 alignment: plain-text role names, inline metrics, no step chips row
-    assert.ok(classes.includes('dsh-orc-nodeWho'))
-    assert.equal(classes.includes('dsh-orc-chip'), false)
-    assert.equal(classes.includes('dsh-orc-nodeMetrics'), false)
-    assert.equal(classes.includes('dsh-orc-steps'), false)
-    // CSS fixes: real host tokens + border-box icon + bare row max-width 92%
+    const render = () => renderWithState(() => __test.OrchestratorPhaseCard({ t: tWithParams, node: { data: plannerClosed } }))
+    const collapsed = render()
+    const collapsedClasses = classNamesOf(collapsed)
+    const collapsedTexts = textsOf(collapsed)
+
+    assert.ok(collapsedClasses.includes('dsh-orc-tool'))
+    assert.ok(collapsedTexts.includes('grep'))
+    assert.ok(collapsedTexts.includes('Target scope?'))
+    assert.ok(collapsedTexts.includes('Phase cards'))
+    assert.equal(collapsedClasses.includes('dsh-orc-todoBox'), false)
+    assert.equal(collapsedClasses.includes('dsh-orc-replyBody'), false, 'reply starts collapsed to 1 line')
+    assert.equal(collapsedTexts.some(text => text.startsWith('cardSteps')), false, 'planner has no step metric')
+
+    const btn = propsOf(collapsed, 'dsh-orc-replyBtn')[0]
+    assert.equal(btn?.['aria-expanded'], 'false')
+    ;(btn?.onClick as () => void)()
+
+    const expanded = render()
+    const expandedClasses = classNamesOf(expanded)
+    assert.equal(propsOf(expanded, 'dsh-orc-replyBtn')[0]?.['aria-expanded'], 'true')
+    assert.ok(expandedClasses.includes('dsh-orc-replyBody'), 'clicking 1-line reply expands full Markdown body')
+    assert.ok(textsOf(expanded).includes('## Findings\n\nChecked `src/projection.ts`.'))
+  })
+
+  it('Executor phase card shows live Todo checklist, latest tool, replies, and closed failure metrics', () => {
+    resetFakeState()
+    const executorOpen = {
+      seq: 42, time: 1_700_000_010_000, closeTime: null,
+      role: 'executor', prev: 'planner', reason: 'handoff', reviewRound: 1,
+      plan: '# P', model: 'cheap · low', closed: false, closedReason: '', closedCard: null,
+      phase: null, phaseSteps: null,
+    }
+    const liveView = {
+      activeCard: {
+        openSeq: 42, role: 'executor', startedAt: 1_700_000_010_000,
+        latestTool: { callId: 'b1', name: 'bash', content: 'pnpm test', status: 'running' },
+        asks: [],
+        todos: [
+          { no: 1, text: 'Build module', status: 'completed' },
+          { no: 2, text: 'Run test suite', status: 'in_progress' },
+          { no: 3, text: 'Summarize changes', status: 'pending' },
+        ],
+        replies: [{ seq: 48, text: 'Build succeeded.' }],
+      },
+    }
+    const liveEl = renderWithState(() => __test.OrchestratorPhaseCard({
+      t: tWithParams,
+      node: { data: executorOpen },
+      useProjection: () => liveView,
+    }))
+    assert.ok(classNamesOf(liveEl).includes('dsh-orc-todoBox'))
+    assert.equal(propsOf(liveEl, 'dsh-orc-todoItem').map(p => p['data-state']).join(','), 'done,live,pending')
+    assert.ok(textsOf(liveEl).some(text => text.includes('"done":"1"') && text.includes('"total":"3"')))
+    assert.ok(textsOf(liveEl).includes('bash'))
+    assert.ok(textsOf(liveEl).includes('pnpm test'))
+
+    resetFakeState()
+    const executorClosed = {
+      ...executorOpen,
+      closed: true,
+      closeTime: 1_700_000_020_000,
+      closedReason: 'review',
+      closedCard: liveView.activeCard,
+      phase: { toolCalls: 30, toolFailures: 1, reasoningBlocks: 4 },
+      phaseSteps: 7,
+    }
+    const closedEl = renderWithState(() => __test.OrchestratorPhaseCard({ t: tWithParams, node: { data: executorClosed } }))
+    const closedTexts = textsOf(closedEl)
+    for (const key of ['cardSteps', 'cardCommands', 'cardFailures', 'cardThinkBlocks']) {
+      assert.ok(closedTexts.some(text => text.startsWith(key)), `executor card renders ${key}`)
+    }
+    assert.equal(propsOf(closedEl, 'dsh-orc-nodeMetric').filter(p => p['data-warn'] === '1').length, 1)
+  })
+
+  it('FinalReplyCard renders Markdown via host MarkdownText when available and falls back safely in Node tests', () => {
+    resetFakeState()
+    const doneNode = {
+      seq: 75, time: 1_700_000_030_000, role: 'final', reason: 'done',
+      reviewRound: 1, model: 'glm · high',
+      summary: '## Final\n\n- Ran `pnpm test` (**130/130** passed).',
+      phase: { toolCalls: 12, toolFailures: 0, reasoningBlocks: 3 },
+      phaseSteps: 5,
+    }
+    const fallbackEl = renderWithState(() => __test.FinalReplyCard({ t: tWithParams, node: { data: doneNode } }))
+    assert.ok(classNamesOf(fallbackEl).includes('dsh-orc-finalBody'))
+    assert.ok(textsOf(fallbackEl).some(text => text.includes('"5"')))
+    assert.ok(textsOf(fallbackEl).some(text => text.includes('"12"')))
+    assert.ok(textsOf(fallbackEl).includes(doneNode.summary))
+
+    resetFakeState()
+    const emptyEl = renderWithState(() => __test.FinalReplyCard({ t: tWithParams, node: { data: { ...doneNode, summary: '' } } }))
+    assert.ok(textsOf(emptyEl).some(text => text.startsWith('doneFallbackSummary')))
+
+    // With host MarkdownText provided: verify MarkdownText receives { text, streaming: false, variant: 'body', labels }
+    const capturedCalls: Record<string, unknown>[] = []
+    const FakeMarkdownText = (props: Record<string, unknown>) => {
+      capturedCalls.push(props)
+      return { type: 'div', props: { className: 'mock-dsw-md' }, children: [props.text] }
+    }
+    const rich = loadClient({ MarkdownText: FakeMarkdownText })
+    resetFakeState()
+    const richEl = renderWithState(() => rich.mod.__test.FinalReplyCard({ t: tWithParams, node: { data: doneNode } }))
+    assert.ok(classNamesOf(richEl).includes('mock-dsw-md'))
+    assert.equal(capturedCalls.length, 1)
+    assert.equal(capturedCalls[0]?.text, doneNode.summary)
+    assert.equal(capturedCalls[0]?.streaming, false)
+    assert.equal(capturedCalls[0]?.variant, 'body')
+    assert.ok((capturedCalls[0]?.labels as { code?: unknown, footnotes?: unknown })?.code)
+  })
+
+  it('DOCK_CSS enforces valid host theme tokens, Light/Dark overrides, running animation keyframes, and single-line ellipsis on toolContent & replyPreview', () => {
     assert.equal(__test.DOCK_CSS.includes('--dsw-alias-state-info-primary'), false)
     assert.equal(__test.DOCK_CSS.includes('--dsw-alias-state-warning-primary'), false)
     assert.match(__test.DOCK_CSS, /--dsw-alias-state-business-primary/)
     assert.match(__test.DOCK_CSS, /--dsw-alias-state-warn-primary/)
-    assert.match(__test.DOCK_CSS, /\.dsh-orc-nodeIcon\{[^}]*box-sizing:border-box/)
-    assert.match(__test.DOCK_CSS, /\.dsh-orc-node\{[^}]*max-width:92%/)
-  })
+    assert.match(__test.DOCK_CSS, /--dsw-alias-state-success-primary/)
+    assert.match(__test.DOCK_CSS, /body\{[^}]*--orc-surface-sub:var\(--dsw-alias-bg-module-platform\)/)
+    assert.match(__test.DOCK_CSS, /body\[data-ds-dark-theme\]\{[^}]*--orc-ok:var\(--dsw-alias-state-success-secondary\)/)
+    assert.match(__test.DOCK_CSS, /body\[data-ds-dark-theme\]\{[^}]*--orc-warn:var\(--dsw-alias-state-warn-secondary\)/)
+    assert.match(__test.DOCK_CSS, /@keyframes dsh-orc-spin/)
+    assert.match(__test.DOCK_CSS, /@keyframes dsh-orc-barSweep/)
+    assert.match(__test.DOCK_CSS, /@media \(prefers-reduced-motion:reduce\)\{[^}]*\.dsh-orc-spinner/)
+    assert.match(__test.DOCK_CSS, /\.dsh-orc-replyPreview\{[^}]*white-space:nowrap[^}]*overflow:hidden[^}]*text-overflow:ellipsis/)
+    assert.match(__test.DOCK_CSS, /\.dsh-orc-toolContent\{[^}]*white-space:nowrap[^}]*overflow:hidden[^}]*text-overflow:ellipsis/)
+    assert.match(__test.DOCK_CSS, /\.dsh-orc-right\{[^}]*flex:1 1 0%[^}]*min-width:0/)
+    assert.match(__test.DOCK_CSS, /\.dsh-orc-model\{[^}]*text-overflow:ellipsis;white-space:nowrap;overflow:hidden/)
+    assert.match(__test.DOCK_CSS, /\.dsh-orc-modelWrap:hover \.dsh-orc-modelTip[^}]*opacity:1/)
 
-  it('the completion card renders doneTitle, turn totals including steps, and the planner summary', () => {
-    const doneNode = {
-      seq: 10, time: 1_700_000_000_000, role: 'planner', prev: 'planner',
-      reason: 'done', reviewRound: 1, plan: '# P', model: 'glm · high',
-      summary: 'Implemented completion card and ran 130 tests.',
-      phase: { toolCalls: 12, toolFailures: 0, reasoningBlocks: 3 },
-      phaseSteps: 5,
-    }
-    const { texts, warn, classes } = renderCard(doneNode, tWithParams)
-    assert.ok(classes.includes('dsh-orc-nodeSummary'))
-    assert.ok(texts.some(text => text.startsWith('doneTitle')))
-    assert.ok(texts.some(text => text.includes('"5"')), 'done card shows turn total steps')
-    assert.ok(texts.some(text => text.includes('"12"')), 'done card shows turn total commands')
-    assert.ok(texts.includes('Implemented completion card and ran 130 tests.'))
-    assert.equal(warn, 0)
-
-    const emptySummary = renderCard({ ...doneNode, summary: '' })
-    assert.ok(emptySummary.texts.includes('doneFallbackSummary'))
-  })
-
-  it('a planner phase card has no step metric, and a zero-failure card has no warn', () => {
-    const { texts, warn } = renderCard(plannerClose)
-    assert.equal(texts.includes('cardSteps'), false, 'a planner phase has no steps by policy')
-    for (const key of ['cardCommands', 'cardFailures', 'cardThinkBlocks']) {
-      assert.ok(texts.includes(key), `card renders ${key}`)
-    }
-    assert.equal(warn, 0)
-  })
-
-  it('a pre-v4 record renders no metric row at all (legacy replay)', () => {
-    const { texts } = renderCard(legacyClose)
-    for (const key of ['cardSteps', 'cardCommands', 'cardFailures', 'cardThinkBlocks']) {
-      assert.equal(texts.includes(key), false, `legacy card must not render ${key}`)
-    }
-  })
-
-  it('start() folds phase and phaseSteps so the card numbers exist on replay', () => {
-    const def = __test.timelineDefinition
-    const event = {
-      type: __test.ROLE_RECORD, seq: 9, time: 1_700_000_000_000, ignorable: true,
-      data: {
-        role: 'planner', prev: 'executor', reason: 'progress', reviewRound: 1,
-        plan: null, notes: null, selection: { model: 'm' },
-        phase: { toolCalls: 30, toolFailures: 1, reasoningBlocks: 4, byTool: { bash: 30 } },
-        phaseSteps: 7,
-      },
-    }
-    const state = def.start({}, { id: '9', role: 'start', event, location: { kind: 'session' } })
-    const card = __test.RoleSwitchRow({ t, node: { data: state } })
-    const texts = textsOf(card)
-    assert.ok(texts.includes('cardSteps'))
-    assert.ok(texts.includes('cardCommands'))
-    assert.ok(texts.includes('cardFailures'))
-    assert.ok(texts.includes('cardThinkBlocks'))
+    // Settings primary Save button uses theme-aware foreground instead of hardcoded #fff on light-in-dark brand fill
+    const { ctx, registrations } = fakeContext()
+    mod.apply(ctx)
+    const rowPage = registrations.find(entry => entry.options.name === 'plugins.row.config')
+    resetFakeState()
+    const pageEl = renderWithState(() => (rowPage?.Component as (p: unknown) => unknown)({
+      t, view: 'page',
+      form: { state: { status: 'ready', value: { enabled: false }, revision: 1, writable: true }, mutate: async () => true },
+    }))
+    const saveBtnStyle = (function findPrimary(node: unknown): Record<string, unknown> | undefined {
+      const expanded = expandNode(node)
+      if (!expanded || typeof expanded !== 'object') return undefined
+      const el = expanded as FakeElement
+      if (el.type === 'button' && (el.props?.style as Record<string, unknown> | undefined)?.background === 'var(--dsw-alias-brand-primary)') {
+        return el.props.style as Record<string, unknown>
+      }
+      return Array.isArray(el.children) ? el.children.map(findPrimary).find(Boolean) : undefined
+    })(pageEl)
+    assert.equal(saveBtnStyle?.color, 'var(--dsw-alias-label-primary-foreground)')
   })
 })
 
@@ -693,6 +925,7 @@ class FakeNode {
   matches(sel: string) {
     if (sel === '.flowItem') return this.className.split(' ').includes('flowItem')
     if (sel === '.dsh-orc-node') return this.className.split(' ').includes('dsh-orc-node')
+    if (sel === '.dsh-orc-card') return this.className.split(' ').includes('dsh-orc-card')
     if (sel === '[data-chat-flow-kind]') return this.attrs.has('data-chat-flow-kind')
     if (sel === '[data-chat-node-key]') return this.attrs.has('data-chat-node-key')
     if (sel === '[data-orchestrator-muted]') return this.attrs.has('data-orchestrator-muted')
@@ -739,7 +972,7 @@ describe('mute phase replies', () => {
   const response = () => wrap(node({}, 'assistant-body'), { 'data-chat-flow-kind': 'assistant-step', 'data-chat-group-part': 'response' })
   const reasoning = () => wrap(node({}, 'assistant-body'), { 'data-chat-flow-kind': 'assistant-step', 'data-chat-group-part': 'reasoning' })
   const tool = () => wrap(null, { 'data-chat-flow-kind': 'tool-call' })
-  const role = (kind: string) => wrap(node({ 'data-kind': kind }, 'dsh-orc-node'), { 'data-chat-flow-kind': 'orchestrator-role' })
+  const role = (kind: string) => wrap(node({ 'data-role': kind }, 'dsh-orc-card'), { 'data-chat-flow-kind': kind === 'handoff' ? 'orchestrator-executor' : kind === 'done' ? 'orchestrator-final' : 'orchestrator-planner' })
   const user = () => wrap(null, { 'data-chat-flow-kind': 'user' })
   const muted = (n: FakeNode) => n.getAttribute('data-orchestrator-muted') === ''
 
@@ -828,6 +1061,18 @@ describe('mute phase replies', () => {
     assert.equal(muted(r3), true, 'the new planner phase starts muted again')
     assert.equal(muted(r4), true, '…and stays muted once the handoff closes it')
     assert.equal(closing.getAttribute('data-orchestrator-muted'), null, 'the user row itself is never muted')
+  })
+
+  it('mutes reasoning and response after user when a Planner card precedes user (direct-answer / Turn 1)', () => {
+    const planner = role('activate')
+    const u = user()
+    const reason1 = reasoning()
+    const resp1 = response()
+    const root = siblings([planner, u, reason1, resp1])
+    __test.mutePhaseReplies(root)
+    assert.equal(muted(reason1), true)
+    assert.equal(muted(resp1), true)
+    assert.equal(planner.getAttribute('data-orchestrator-muted'), null)
   })
 
   it('mutes nothing in a conversation with no orchestrator role rows', () => {

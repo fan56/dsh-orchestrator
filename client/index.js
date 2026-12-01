@@ -21,7 +21,14 @@ window.__ModuleLoader__.load({
     'use strict'
     const React = require('react')
     const h = React.createElement
-    const { useEffect, useState } = React
+    const { useEffect, useMemo, useState } = React
+    let MarkdownText = null
+    try {
+      const uiPrimitives = require('@deepseek-ai/dsh-client-ui-primitives')
+      if (uiPrimitives && typeof uiPrimitives.MarkdownText === 'function' || (uiPrimitives && typeof uiPrimitives.MarkdownText === 'object' && uiPrimitives.MarkdownText !== null)) {
+        MarkdownText = uiPrimitives.MarkdownText
+      }
+    } catch (_missingPrimitives) { /* unit tests run without web-frontend primitives */ }
 
     /** Locale namespace owned by this plugin (registered below). */
     const NS = 'dshOrchestrator'
@@ -39,6 +46,8 @@ window.__ModuleLoader__.load({
     const SCOPE_KEY = 'dsh.orchestrator.scope'
     /** Record type written by the host half on every role change. */
     const ROLE_RECORD = 'plugin:dsh-orchestrator/role'
+    /** Record type written by the host half when sealing an open direct-answer phase card. */
+    const PHASE_RECORD = 'plugin:dsh-orchestrator/phase'
     /** Max collapsed rows listed in the panel, and their text budget. */
     const MUTED_LIMIT = 50
     const MUTED_CHARS = 160
@@ -157,6 +166,47 @@ window.__ModuleLoader__.load({
         reasonUser: '新消息',
         reasonModel: '手动切换模型',
         reasonDone: '已完成总结',
+        badgePlanner: 'Planner',
+        badgeExecutor: 'Executor',
+        badgeFinal: '最终回复',
+        cardTodoTitle: 'Planner 分配计划（Todo）',
+        cardTodoProgress: '{done}/{total} 已完成',
+        todoDone: '已完成',
+        todoLive: '进行中',
+        todoPending: '待处理',
+        toolRunning: '运行中…',
+        toolDone: '已完成',
+        toolFailed: '失败',
+        askTitlePending: 'ask_user_question · 等待用户选择',
+        askTitleDone: 'ask_user_question · 已确认 {count} 项',
+        askPending: '待用户选择…',
+        askCancelled: '已跳过/取消',
+        replyLabel: 'LLM 回复',
+        replyExpand: '点击展开',
+        replyCollapse: '收起',
+        finalStatus: '本轮编排已完成',
+        finalSummaryMeta: '全流程汇总：{summary}',
+        mdCopy: '复制',
+        mdCopied: '已复制',
+        mdCode: '代码',
+        mdWrap: '自动换行',
+        mdUnwrap: '取消换行',
+        mdFootnotes: '脚注',
+        dockRolePlan: 'Plan',
+        dockRoleExecutor: 'Executor',
+        dockRunning: '运行中',
+        dockIdle: '空闲',
+        dockDone: '已完成',
+        dockTaskProgress: '任务 {done}/{total}',
+        dockPlanPending: '待规划',
+        dockPlanPlanning: '规划中',
+        dockPlanReady: '已规划',
+        dockPlanReviewing: '复核中',
+        dockTotalTools: '工具 {count}',
+        dockTotalSteps: '{steps} 步',
+        dockThinkDefault: '默认',
+        dockSessionActivityTitle: '当前会话汇总',
+        dockSessionActivityTotal: '工具 {commands} · 失败 {failures} · 步骤 {steps} · 思考块 {blocks}',
       },
       en: {
         panelLabel: 'Orchestrator',
@@ -262,6 +312,47 @@ window.__ModuleLoader__.load({
         reasonUser: 'New message',
         reasonModel: 'Model switched by hand',
         reasonDone: 'Completed with summary',
+        badgePlanner: 'Planner',
+        badgeExecutor: 'Executor',
+        badgeFinal: 'Final reply',
+        cardTodoTitle: 'Plan checklist (Todo)',
+        cardTodoProgress: '{done}/{total} completed',
+        todoDone: 'Done',
+        todoLive: 'In progress',
+        todoPending: 'Pending',
+        toolRunning: 'Running…',
+        toolDone: 'Done',
+        toolFailed: 'Failed',
+        askTitlePending: 'ask_user_question · Waiting for reply',
+        askTitleDone: 'ask_user_question · {count} answered',
+        askPending: 'Waiting…',
+        askCancelled: 'Skipped',
+        replyLabel: 'LLM reply',
+        replyExpand: 'Expand',
+        replyCollapse: 'Collapse',
+        finalStatus: 'Orchestration completed',
+        finalSummaryMeta: 'Summary: {summary}',
+        mdCopy: 'Copy',
+        mdCopied: 'Copied',
+        mdCode: 'Code',
+        mdWrap: 'Wrap',
+        mdUnwrap: 'Unwrap',
+        mdFootnotes: 'Footnotes',
+        dockRolePlan: 'Plan',
+        dockRoleExecutor: 'Executor',
+        dockRunning: 'Running',
+        dockIdle: 'Idle',
+        dockDone: 'Done',
+        dockTaskProgress: 'Tasks {done}/{total}',
+        dockPlanPending: 'No plan',
+        dockPlanPlanning: 'Planning',
+        dockPlanReady: 'Planned',
+        dockPlanReviewing: 'Reviewing',
+        dockTotalTools: '{count} tools',
+        dockTotalSteps: '{steps} steps',
+        dockThinkDefault: 'default',
+        dockSessionActivityTitle: 'Session totals',
+        dockSessionActivityTotal: '{commands} tools · {failures} failed · {steps} steps · {blocks} thinking blocks',
       },
     }
 
@@ -537,7 +628,7 @@ window.__ModuleLoader__.load({
       page: { display: 'grid', gap: '18px', color: 'var(--dsw-alias-label-primary)', fontSize: '13px', lineHeight: '1.55' },
       intro: { margin: 0, maxWidth: '72ch', color: 'var(--dsw-alias-label-secondary)' },
       section: {
-        border: '1px solid var(--dsw-alias-border-l1)',
+        border: '1px solid var(--dsw-alias-border-l2)',
         borderRadius: '10px',
         padding: '14px 16px',
         display: 'grid',
@@ -563,11 +654,11 @@ window.__ModuleLoader__.load({
         fontSize: '13px',
       },
       switchRow: { display: 'flex', alignItems: 'flex-start', gap: '8px' },
-      switch: { marginTop: '2px', accentColor: 'var(--dsw-alias-brand-primary)' },
+      switch: { marginTop: '2px', accentColor: 'var(--dsw-alias-state-business-primary)' },
       footer: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' },
       status: { margin: 0, fontSize: '12px', color: 'var(--dsw-alias-label-secondary)', flex: '1 1 220px' },
       error: { margin: 0, fontSize: '12px', color: 'var(--dsw-alias-state-error-primary)' },
-      saved: { margin: 0, fontSize: '12px', color: 'var(--dsw-alias-state-success-primary)' },
+      saved: { margin: 0, fontSize: '12px', color: 'var(--orc-ok, var(--dsw-alias-state-success-primary))' },
       actions: { display: 'flex', gap: '8px', marginLeft: 'auto' },
       button: {
         padding: '5px 12px',
@@ -584,7 +675,7 @@ window.__ModuleLoader__.load({
         borderRadius: '6px',
         border: '1px solid var(--dsw-alias-brand-primary)',
         background: 'var(--dsw-alias-brand-primary)',
-        color: '#fff',
+        color: 'var(--dsw-alias-label-primary-foreground)',
         font: 'inherit',
         fontSize: '12px',
         cursor: 'pointer',
@@ -607,7 +698,7 @@ window.__ModuleLoader__.load({
       scopeLabel: { fontSize: '12px', color: 'var(--dsw-alias-label-secondary)', marginRight: '2px' },
       scopeActive: {
         borderColor: 'var(--dsw-alias-brand-primary)',
-        background: 'var(--dsw-alias-bg-layer-2)',
+        background: 'var(--dsw-alias-bg-module-platform)',
         fontWeight: 600,
       },
     }
@@ -1091,8 +1182,8 @@ window.__ModuleLoader__.load({
       for (const line of plan.split('\n')) {
         if (/^\s*(?:```|~~~)/.test(line)) { fenced = !fenced; continue }
         if (fenced) continue
-        if (/^##\s+steps\b/i.test(line)) { inSteps = true; continue }
-        if (inSteps && /^##\s/.test(line)) { inSteps = false; continue }
+        if (/^#{2,3}\s+(?:steps\b|.*步骤)/i.test(line)) { inSteps = true; continue }
+        if (inSteps && /^#{2,3}\s/.test(line)) { inSteps = false; continue }
         if (!inSteps) continue
         // No leading whitespace: an indented number is a sub-item of the step above.
         const match = /^(\d+)[.)]\s+(.+)$/.exec(line)
@@ -1106,13 +1197,36 @@ window.__ModuleLoader__.load({
       return planSteps(plan)
     }
 
+    /** Separate current model id and reasoning effort from a role selection. */
+    function selectionPartsOf(selection) {
+      if (!selection || typeof selection !== 'object') return { model: '', effort: '' }
+      return {
+        model: typeof selection.model === 'string' ? selection.model : '',
+        effort: typeof selection.reasoningEffort === 'string' ? selection.reasoningEffort : '',
+      }
+    }
+
     /** `model · effort`, or '' when the projection carries no route. */
     function modelLabel(selection) {
-      if (!selection || typeof selection !== 'object') return ''
-      const model = typeof selection.model === 'string' ? selection.model : ''
-      const effort = typeof selection.reasoningEffort === 'string' ? selection.reasoningEffort : ''
+      const { model, effort } = selectionPartsOf(selection)
       if (model === '') return ''
       return effort === '' ? model : `${model} · ${effort}`
+    }
+
+    function normalizeActivity(source) {
+      const src = source !== null && typeof source === 'object' ? source : {}
+      const count = value => (Number.isInteger(value) && value >= 0 ? value : 0)
+      const byTool = {}
+      const tools = src.byTool !== null && typeof src.byTool === 'object' ? src.byTool : {}
+      for (const [name, calls] of Object.entries(tools)) {
+        if (Number.isInteger(calls) && calls > 0) byTool[name] = calls
+      }
+      return {
+        toolCalls: count(src.toolCalls),
+        toolFailures: count(src.toolFailures),
+        reasoningBlocks: count(src.reasoningBlocks),
+        byTool,
+      }
     }
 
     /**
@@ -1120,21 +1234,55 @@ window.__ModuleLoader__.load({
      * that predates them (a session restored from a v2 checkpoint).
      */
     function activityOf(raw) {
-      const source = raw !== null && typeof raw === 'object' && raw.activity !== null && typeof raw.activity === 'object'
-        ? raw.activity
-        : {}
-      const count = value => (Number.isInteger(value) && value >= 0 ? value : 0)
-      const byTool = {}
-      const tools = source.byTool !== null && typeof source.byTool === 'object' ? source.byTool : {}
-      for (const [name, calls] of Object.entries(tools)) {
-        if (Number.isInteger(calls) && calls > 0) byTool[name] = calls
+      return normalizeActivity(raw !== null && typeof raw === 'object' ? raw.activity : {})
+    }
+
+    /** Whole-session activity counters (falls back to `activity` on pre-v7 payloads). */
+    function sessionActivityOf(raw) {
+      const hasSession = raw !== null && typeof raw === 'object'
+        && raw.sessionActivity !== null && typeof raw.sessionActivity === 'object'
+      return normalizeActivity(hasSession ? raw.sessionActivity : (raw !== null && typeof raw === 'object' ? raw.activity : {}))
+    }
+
+    /** Whole-session Todo list (falls back to activeCard todos or parsed plan steps). */
+    function sessionTodosOf(raw) {
+      if (raw !== null && typeof raw === 'object' && Array.isArray(raw.sessionTodos) && raw.sessionTodos.length > 0) {
+        return raw.sessionTodos
+          .filter(item => item !== null && typeof item === 'object' && typeof item.text === 'string' && item.text !== '')
+          .map((item, idx) => ({
+            no: Number.isInteger(item.no) && item.no > 0 ? item.no : idx + 1,
+            text: item.text,
+            status: item.status === 'completed' || item.status === 'in_progress' ? item.status : 'pending',
+          }))
       }
-      return {
-        toolCalls: count(source.toolCalls),
-        toolFailures: count(source.toolFailures),
-        reasoningBlocks: count(source.reasoningBlocks),
-        byTool,
+      const active = raw !== null && typeof raw === 'object' ? cardOf(raw.activeCard) : null
+      if (active && active.todos.length > 0) return active.todos
+      return planSteps(raw && raw.plan).map(step => ({ no: step.no, text: step.text, status: 'pending' }))
+    }
+
+    /** Task progress (`x/x`) when plan steps exist, otherwise current plan status. */
+    function dockTaskBadgeOf(raw, todos, isRunning, t) {
+      if (Array.isArray(todos) && todos.length > 0) {
+        const done = todos.filter(item => item.status === 'completed').length
+        return {
+          kind: 'tasks',
+          state: done === todos.length ? 'done' : isRunning ? 'live' : 'plan',
+          text: t('dockTaskProgress', { done: String(done), total: String(todos.length) }),
+        }
       }
+      const hasPlan = raw !== null && typeof raw === 'object' && typeof raw.plan === 'string' && raw.plan !== ''
+      if (hasPlan) {
+        if (raw.reason === 'review' || raw.reason === 'progress' || raw.reason === 'tool-failures') {
+          return { kind: 'plan', state: isRunning ? 'live' : 'plan', text: t('dockPlanReviewing') }
+        }
+        if (raw.reason === 'done') return { kind: 'plan', state: 'done', text: t('dockDone') }
+        return { kind: 'plan', state: isRunning ? 'live' : 'plan', text: t('dockPlanReady') }
+      }
+      if (isRunning) return { kind: 'plan', state: 'live', text: t('dockPlanPlanning') }
+      if (raw !== null && typeof raw === 'object' && raw.reason === 'done') {
+        return { kind: 'plan', state: 'done', text: t('dockDone') }
+      }
+      return { kind: 'plan', state: 'plan', text: t('dockPlanPending') }
     }
 
     /** `[name, calls]` pairs, busiest tool first, then alphabetical. */
@@ -1200,33 +1348,239 @@ window.__ModuleLoader__.load({
      * groupTree would join the surrounding step run and vanish with the
      * completed Turn's folded process.
      */
-    const timelineDefinition = {
-      kind: 'orchestrator-role',
+    /** Flatten markdown into one plain-text line for click-to-expand reply previews. */
+    function stripMarkdownLine(text) {
+      if (typeof text !== 'string' || text === '') return ''
+      return text
+        .replace(/```[^\n]*\n?/g, ' ')
+        .replace(/`([^`\n]+)`/g, '$1')
+        .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
+        .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+        .replace(/^\s{0,3}(?:#{1,6}\s+|>+\s?|(?:[-*+]|\d+\.)\s+)/gm, '')
+        .replace(/^\s*\[[ xX]\]\s+/gm, '')
+        .replace(/(\*\*|~~)([\s\S]*?)\1/g, '$2')
+        .replace(/(^|\s)__([^_\n]+?)__(?=\s|$|[.,;:!?)])/g, '$1$2')
+        .replace(/(^|\s)([*_])([^*\n_]+?)\2(?=\s|$|[.,;:!?)])/g, '$1$3')
+        .replace(/\s+/g, ' ')
+        .trim()
+    }
+
+    /** Normalize one PhaseCardSnapshot from a record or live projection, or null. */
+    function cardOf(raw) {
+      if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+      if (raw.role !== 'planner' && raw.role !== 'executor') return null
+      const openSeq = Number.isInteger(raw.openSeq) ? raw.openSeq : null
+      const rawTool = raw.latestTool
+      const latestTool = rawTool !== null && typeof rawTool === 'object' && !Array.isArray(rawTool)
+        && typeof rawTool.name === 'string' && rawTool.name !== ''
+        ? {
+          callId: typeof rawTool.callId === 'string' ? rawTool.callId : '',
+          name: rawTool.name,
+          content: typeof rawTool.content === 'string' ? rawTool.content : '',
+          status: rawTool.status === 'done' || rawTool.status === 'error' ? rawTool.status : 'running',
+        }
+        : null
+      const asks = Array.isArray(raw.asks)
+        ? raw.asks
+          .filter(b => b !== null && typeof b === 'object' && !Array.isArray(b))
+          .map(b => ({
+            callId: typeof b.callId === 'string' ? b.callId : '',
+            items: Array.isArray(b.items)
+              ? b.items
+                .filter(item => item !== null && typeof item === 'object' && typeof item.question === 'string')
+                .map(item => ({
+                  id: typeof item.id === 'string' ? item.id : item.question,
+                  question: item.question,
+                  answer: typeof item.answer === 'string' ? item.answer : null,
+                  status: item.status === 'answered' || item.status === 'cancelled' || item.status === 'error'
+                    ? item.status
+                    : 'pending',
+                }))
+              : [],
+          }))
+          .filter(b => b.items.length > 0)
+        : []
+      const todos = Array.isArray(raw.todos)
+        ? raw.todos
+          .filter(item => item !== null && typeof item === 'object' && typeof item.text === 'string' && item.text !== '')
+          .map((item, idx) => ({
+            no: Number.isInteger(item.no) && item.no > 0 ? item.no : idx + 1,
+            text: item.text,
+            status: item.status === 'completed' || item.status === 'in_progress' ? item.status : 'pending',
+          }))
+        : []
+      const replies = Array.isArray(raw.replies)
+        ? raw.replies
+          .filter(r => r !== null && typeof r === 'object' && typeof r.text === 'string' && r.text !== '')
+          .map((r, idx) => ({
+            seq: Number.isInteger(r.seq) ? r.seq : idx,
+            text: r.text,
+          }))
+        : []
+      return {
+        openSeq,
+        role: raw.role,
+        startedAt: typeof raw.startedAt === 'number' ? raw.startedAt : null,
+        latestTool,
+        asks,
+        todos,
+        replies,
+      }
+    }
+
+    function selectionModelOf(data) {
+      const selection = data && data.selection !== null && typeof data.selection === 'object' ? data.selection : {}
+      return typeof selection.model === 'string' && selection.model !== ''
+        ? selection.model + (typeof selection.reasoningEffort === 'string' && selection.reasoningEffort !== '' ? ` · ${selection.reasoningEffort}` : '')
+        : ''
+    }
+
+    function markdownLabelsOf(t) {
+      return {
+        code: {
+          copyLabel: t('mdCopy'),
+          copiedLabel: t('mdCopied'),
+          toolbarLabels: {
+            codeLabel: t('mdCode'),
+            wrapLabel: t('mdWrap'),
+            unwrapLabel: t('mdUnwrap'),
+          },
+        },
+        footnotes: t('mdFootnotes'),
+      }
+    }
+
+    /** Render full Markdown inside cards via DSH MarkdownText, falling back cleanly in unit tests. */
+    function CardMarkdown(props) {
+      const source = typeof props.text === 'string' ? props.text : ''
+      const t = typeof props.t === 'function' ? props.t : (key) => key
+      const variant = props.variant || 'compact'
+      const labels = useMemo(() => markdownLabelsOf(t), [t])
+      if (source === '') return null
+      if (MarkdownText !== null) {
+        return h('div', { className: 'dsh-orc-md' },
+          h(MarkdownText, { text: source, streaming: false, variant, labels }))
+      }
+      return h('div', { className: 'dsh-orc-mdFallback' }, source)
+    }
+
+    /**
+     * Build a timeline definition for one phase card role (`planner` or `executor`).
+     * Each phase opens at `ROLE_RECORD` (`data.role === phaseRole`) and closes
+     * in place when a subsequent `ROLE_RECORD` (carrying `closedCard`) or
+     * direct-answer `PHASE_RECORD` freezes it. `groupTree: 'turn'` keeps every
+     * card outside the Turn's folded process disclosure.
+     */
+    function makePhaseTimelineDefinition(phaseRole, kind) {
+      return {
+        kind,
+        target: 'chat',
+        match(event) {
+          const data = event && event.data
+          if (data === null || typeof data !== 'object') return null
+          if (event.type === ROLE_RECORD) {
+            if (data.role === phaseRole && data.reason !== 'done') {
+              return { id: String(event.seq), role: 'start' }
+            }
+            if (data.closedCard !== null && typeof data.closedCard === 'object'
+              && data.closedCard.role === phaseRole
+              && Number.isInteger(data.closedCard.openSeq)) {
+              return { id: String(data.closedCard.openSeq), role: 'end' }
+            }
+            return null
+          }
+          if (event.type === PHASE_RECORD) {
+            const card = data.card
+            if (card !== null && typeof card === 'object'
+              && card.role === phaseRole
+              && Number.isInteger(data.openSeq)) {
+              return { id: String(data.openSeq), role: 'end' }
+            }
+          }
+          return null
+        },
+        start(context, match) {
+          const data = match.event.data
+          return {
+            seq: Number(match.event.seq),
+            time: match.event.time,
+            closeTime: null,
+            role: phaseRole,
+            prev: data.prev === null ? 'off' : data.prev,
+            reason: typeof data.reason === 'string' ? data.reason : 'user',
+            reviewRound: Number.isInteger(data.reviewRound) ? data.reviewRound : 0,
+            plan: typeof data.plan === 'string' ? data.plan : '',
+            model: selectionModelOf(data),
+            closed: false,
+            closedReason: '',
+            closedCard: null,
+            phase: null,
+            phaseSteps: null,
+          }
+        },
+        update(context, match) {
+          if (context.state === undefined) return undefined
+          if (match.role !== 'end') return context.state
+          const data = match.event.data || {}
+          if (match.event.type === PHASE_RECORD) {
+            return {
+              ...context.state,
+              closed: true,
+              closeTime: match.event.time,
+              closedReason: 'direct',
+              closedCard: cardOf(data.card) ?? context.state.closedCard,
+            }
+          }
+          return {
+            ...context.state,
+            closed: true,
+            closeTime: match.event.time,
+            closedReason: typeof data.reason === 'string' ? data.reason : '',
+            closedCard: cardOf(data.closedCard) ?? context.state.closedCard,
+            phase: phaseOf(data) ?? context.state.phase,
+            phaseSteps: Number.isInteger(data.phaseSteps) && data.phaseSteps >= 0 ? data.phaseSteps : context.state.phaseSteps,
+          }
+        },
+        buildViewNode(context) {
+          if (context.state === undefined) return null
+          return {
+            key: context.key,
+            kind,
+            id: context.id,
+            target: 'chat',
+            anchorSeq: context.state.seq,
+            location: context.matches.length > 0 ? context.matches[0].location : { kind: 'session' },
+            visibility: 'visible',
+            groupTree: 'turn',
+            data: context.state,
+          }
+        },
+      }
+    }
+
+    const plannerTimelineDefinition = makePhaseTimelineDefinition('planner', 'orchestrator-planner')
+    const executorTimelineDefinition = makePhaseTimelineDefinition('executor', 'orchestrator-executor')
+
+    /** Final reply card opened when a planned loop closes with `reason: 'done'`. */
+    const finalTimelineDefinition = {
+      kind: 'orchestrator-final',
       target: 'chat',
       match(event) {
         if (event.type !== ROLE_RECORD) return null
         const data = event.data
-        if (data === null || typeof data !== 'object') return null
-        if (data.prev === data.role && data.reason !== 'done') return null
+        if (data === null || typeof data !== 'object' || data.reason !== 'done') return null
         return { id: String(event.seq), role: 'start' }
       },
       start(context, match) {
         const data = match.event.data
-        const selection = data.selection !== null && typeof data.selection === 'object' ? data.selection : {}
-        const model = typeof selection.model === 'string' && selection.model !== ''
-          ? selection.model + (typeof selection.reasoningEffort === 'string' && selection.reasoningEffort !== '' ? ` · ${selection.reasoningEffort}` : '')
-          : ''
         return {
-          seq: match.event.seq,
+          seq: Number(match.event.seq),
           time: match.event.time,
-          role: data.role === null ? 'off' : data.role,
-          prev: data.prev === null ? 'off' : data.prev,
-          reason: typeof data.reason === 'string' ? data.reason : 'user',
+          role: 'final',
+          reason: 'done',
           reviewRound: Number.isInteger(data.reviewRound) ? data.reviewRound : 0,
-          plan: typeof data.plan === 'string' ? data.plan : '',
-          model,
+          model: selectionModelOf(data),
           summary: typeof data.summary === 'string' ? data.summary : '',
-          // The closing phase's counters (or turn totals on `done`), or null for a pre-v4 record.
           phase: phaseOf(data),
           phaseSteps: Number.isInteger(data.phaseSteps) && data.phaseSteps >= 0 ? data.phaseSteps : null,
         }
@@ -1236,7 +1590,7 @@ window.__ModuleLoader__.load({
         if (context.state === undefined) return null
         return {
           key: context.key,
-          kind: 'orchestrator-role',
+          kind: 'orchestrator-final',
           id: context.id,
           target: 'chat',
           anchorSeq: context.state.seq,
@@ -1248,125 +1602,340 @@ window.__ModuleLoader__.load({
       },
     }
 
-    /** Transcript row for one role switch or completion (scheme 4 `.switch-node`). */
-    function RoleSwitchRow(props) {
-      const t = typeof props.t === 'function' ? props.t : (key) => key
-      const node = props.node
-      const data = node && node.data ? node.data : {}
-      const isDone = data.reason === 'done'
-      const reason = t(REASON_KEYS[data.reason] ?? 'reasonUser')
-      const baseDetails = [t('reviewRound', { round: String(data.reviewRound ?? 0) })]
-      if (data.model !== '') baseDetails.push(`${t('current')} ${data.model}`)
-      // The metrics of the phase this record CLOSES (`prev` role's work), or
-      // the full turn's totals for `done`. `null` = a pre-v4 record: no metrics.
-      const phase = phaseOf(data)
+    function renderCardMetrics(phase, phaseSteps, includeSteps, t, className) {
+      if (phase === null) return null
       const metrics = []
-      if (phase !== null) {
-        if ((data.prev === 'executor' || isDone) && Number.isInteger(data.phaseSteps) && data.phaseSteps >= 0) {
-          metrics.push({ text: t('cardSteps', { steps: String(data.phaseSteps) }) })
-        }
-        metrics.push({ text: t('cardCommands', { count: String(phase.toolCalls) }) })
-        metrics.push({
-          text: t('cardFailures', { count: String(phase.toolFailures) }),
-          ...(phase.toolFailures > 0 ? { warn: true } : {}),
-        })
-        metrics.push({ text: t('cardThinkBlocks', { count: String(phase.reasoningBlocks) }) })
+      if (includeSteps && Number.isInteger(phaseSteps) && phaseSteps >= 0) {
+        metrics.push({ text: t('cardSteps', { steps: String(phaseSteps) }) })
       }
-      const detailParts = [...baseDetails]
+      metrics.push({ text: t('cardCommands', { count: String(phase.toolCalls) }) })
+      metrics.push({
+        text: t('cardFailures', { count: String(phase.toolFailures) }),
+        ...(phase.toolFailures > 0 ? { warn: true } : {}),
+      })
+      metrics.push({ text: t('cardThinkBlocks', { count: String(phase.reasoningBlocks) }) })
+      const children = []
       metrics.forEach((metric, index) => {
-        detailParts.push(h('span', {
-          key: `pm${index}`,
+        if (index > 0) children.push(' · ')
+        children.push(h('span', {
+          key: `cm${index}`,
           className: 'dsh-orc-nodeMetric',
           ...(metric.warn === true ? { 'data-warn': '1' } : {}),
         }, metric.text))
       })
-      const detailChildren = []
-      detailParts.forEach((part, index) => {
-        if (index > 0) detailChildren.push(' · ')
-        detailChildren.push(part)
-      })
-      const iconGlyph = isDone
-        ? h('svg', { width: 12, height: 12, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2.2, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
-          h('path', { d: 'M20 6 9 17l-5-5' }))
-        : h('svg', { width: 12, height: 12, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
-          h('path', { d: 'm17 2 4 4-4 4' }),
-          h('path', { d: 'M3 11v-1a4 4 0 0 1 4-4h14' }),
-          h('path', { d: 'm7 22-4-4 4-4' }),
-          h('path', { d: 'M21 13v1a4 4 0 0 1-4 4H3' }))
-      const summaryText = isDone
-        ? (typeof data.summary === 'string' && data.summary.trim() !== '' ? data.summary.trim() : t('doneFallbackSummary'))
-        : ''
+      return h('div', { className: className || 'dsh-orc-cardMetrics' }, ...children)
+    }
 
-      return h('div', { className: 'dsh-orc-node', 'data-kind': data.reason, 'data-orchestrator-node': '' },
-        h('span', { className: 'dsh-orc-nodeIcon' }, iconGlyph),
-        h('span', { className: 'dsh-orc-nodeBody' },
-          h('span', { className: 'dsh-orc-nodeLine' },
-            ...(isDone
-              ? [h('span', { key: 'who', className: 'dsh-orc-nodeWho' }, t('doneTitle'))]
-              : [
-                h('span', { key: 'from', className: 'dsh-orc-nodeWho' }, roleText(data.prev, t)),
-                h('span', { key: 'arrow', className: 'dsh-orc-nodeArrow' }, '→'),
-                h('span', { key: 'to', className: 'dsh-orc-nodeWho' }, roleText(data.role, t)),
-              ]),
-            h('span', { className: 'dsh-orc-nodeReason' }, reason),
-            h('span', { className: 'dsh-orc-nodeTime' }, clockOf(data.time))),
-          h('span', { className: 'dsh-orc-nodeDetail' }, ...detailChildren),
-          isDone
-            ? h('div', { className: 'dsh-orc-nodeSummary' }, summaryText)
-            : null))
+    function todoMarkSvg(status) {
+      if (status === 'completed') {
+        return h('svg', { width: 12, height: 12, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2.4, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+          h('path', { d: 'M20 6 9 17l-5-5' }))
+      }
+      if (status === 'in_progress') {
+        return h('svg', { width: 12, height: 12, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2.2, 'aria-hidden': 'true' },
+          h('circle', { cx: 12, cy: 12, r: 9 }),
+          h('circle', { cx: 12, cy: 12, r: 4, fill: 'currentColor', stroke: 'none' }))
+      }
+      return h('svg', { width: 12, height: 12, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, 'aria-hidden': 'true' },
+        h('circle', { cx: 12, cy: 12, r: 8 }))
+    }
+
+    function phaseStatusText(data, t) {
+      if (!data.closed) {
+        if (data.role === 'executor') return t('statusExecuting')
+        if (data.reason === 'review' || data.reason === 'progress' || data.reason === 'tool-failures') {
+          return t('statusReviewing')
+        }
+        return t('statusPlanning')
+      }
+      const key = REASON_KEYS[data.closedReason]
+      if (key) return t(key)
+      return t('doneTitle')
+    }
+
+    /** Transcript card for one Planner or Executor phase (tool latest, ask/todo, clickable 1-line replies). */
+    function OrchestratorPhaseCard(props) {
+      const t = typeof props.t === 'function' ? props.t : (key) => key
+      const liveView = typeof props.useProjection === 'function' ? props.useProjection('orchestrator') : undefined
+      const [openReplies, setOpenReplies] = useState({})
+      const node = props.node
+      const data = node && node.data ? node.data : {}
+      const role = data.role === 'executor' ? 'executor' : 'planner'
+      const closed = data.closed === true
+      const liveCard = !closed && liveView ? cardOf(liveView.activeCard) : null
+      const card = closed
+        ? cardOf(data.closedCard)
+        : (liveCard && (liveCard.openSeq === null || liveCard.openSeq === data.seq) ? liveCard : cardOf(data.closedCard))
+
+      const metaParts = []
+      if (typeof data.model === 'string' && data.model !== '') metaParts.push(data.model)
+      if ((data.reviewRound ?? 0) > 0 || role === 'executor') {
+        metaParts.push(t('reviewRound', { round: String(data.reviewRound ?? 0) }))
+      }
+      const clock = clockOf(closed && data.closeTime !== null ? data.closeTime : data.time)
+      if (clock !== '') metaParts.push(clock)
+
+      const todos = role === 'executor' && card ? card.todos : []
+      const doneTodoCount = todos.filter(item => item.status === 'completed').length
+      const latestTool = card ? card.latestTool : null
+      const asks = card ? card.asks : []
+      const replies = card ? card.replies : []
+      const phase = closed ? phaseOf(data) : null
+      const hasBody = todos.length > 0 || latestTool !== null || asks.length > 0 || replies.length > 0 || phase !== null
+
+      return h('div', {
+        className: 'dsh-orc-card',
+        'data-role': role,
+        'data-closed': closed ? '1' : '0',
+        'data-orchestrator-node': '',
+      },
+      h('div', { className: 'dsh-orc-cardHead' },
+        h('span', { className: 'dsh-orc-badge', 'data-role': role },
+          closed ? null : h('span', { className: 'dsh-orc-pulse', 'aria-hidden': 'true' }),
+          t(role === 'executor' ? 'badgeExecutor' : 'badgePlanner')),
+        h('span', { className: 'dsh-orc-cardStatus' }, phaseStatusText(data, t)),
+        h('div', { className: 'dsh-orc-cardMeta' },
+          ...metaParts.map((part, idx) => h('span', {
+            key: `m${idx}`,
+            className: idx === 0 && data.model ? 'dsh-orc-cardModel' : undefined,
+            title: idx === 0 && data.model ? part : undefined,
+          }, part)))),
+      hasBody
+        ? h('div', { className: 'dsh-orc-cardBody' },
+          todos.length > 0
+            ? h('div', { className: 'dsh-orc-todoBox' },
+              h('div', { className: 'dsh-orc-todoHead' },
+                h('span', null, t('cardTodoTitle')),
+                h('span', { className: 'dsh-orc-todoProgress' },
+                  t('cardTodoProgress', { done: String(doneTodoCount), total: String(todos.length) }))),
+              h('ul', { className: 'dsh-orc-todoList' },
+                ...todos.map(item => {
+                  const stateAttr = item.status === 'completed' ? 'done' : item.status === 'in_progress' ? 'live' : 'pending'
+                  const tagKey = stateAttr === 'done' ? 'todoDone' : stateAttr === 'live' ? 'todoLive' : 'todoPending'
+                  return h('li', {
+                    key: `todo-${item.no}`,
+                    className: 'dsh-orc-todoItem',
+                    'data-state': stateAttr,
+                  },
+                  h('span', { className: 'dsh-orc-todoMark' }, todoMarkSvg(item.status)),
+                  h('span', { className: 'dsh-orc-todoNo' }, `${item.no}.`),
+                  h('span', { className: 'dsh-orc-todoText' }, item.text),
+                  h('span', { className: 'dsh-orc-todoTag' }, t(tagKey)))
+                })))
+            : null,
+          latestTool !== null
+            ? h('div', {
+              className: 'dsh-orc-tool',
+              'data-status': latestTool.status,
+            },
+            h('span', { className: 'dsh-orc-toolIcon', 'aria-hidden': 'true' },
+              h('svg', { width: 12, height: 12, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' },
+                h('polyline', { points: '4 17 10 11 4 5' }),
+                h('line', { x1: 12, y1: 19, x2: 20, y2: 19 }))),
+            h('span', { className: 'dsh-orc-toolName' }, latestTool.name),
+            h('span', { className: 'dsh-orc-toolContent', title: latestTool.content }, latestTool.content),
+            h('span', { className: 'dsh-orc-toolState' },
+              t(latestTool.status === 'error' ? 'toolFailed' : latestTool.status === 'done' ? 'toolDone' : 'toolRunning')))
+            : null,
+          ...asks.map((batch, batchIdx) => {
+            const answeredCount = batch.items.filter(item => item.status === 'answered').length
+            const allResolved = batch.items.every(item => item.status !== 'pending')
+            return h('div', { key: batch.callId || `ask-${batchIdx}`, className: 'dsh-orc-ask' },
+              h('div', { className: 'dsh-orc-askTitle' },
+                allResolved ? t('askTitleDone', { count: String(answeredCount) }) : t('askTitlePending')),
+              ...batch.items.map((item, itemIdx) => h('div', {
+                key: item.id || `ai-${itemIdx}`,
+                className: 'dsh-orc-askRow',
+                'data-status': item.status,
+              },
+              h('span', { className: 'dsh-orc-askQ', title: item.question }, item.question),
+              h('span', { className: 'dsh-orc-askArrow' }, '→'),
+              h('span', { className: 'dsh-orc-askA' },
+                item.answer !== null && item.answer !== ''
+                  ? item.answer
+                  : item.status === 'cancelled' || item.status === 'error'
+                    ? t('askCancelled')
+                    : t('askPending')))))
+          }),
+          replies.length > 0
+            ? h('div', { className: 'dsh-orc-replies' },
+              ...replies.map((reply) => {
+                const key = String(reply.seq)
+                const open = openReplies[key] === true
+                const preview = stripMarkdownLine(reply.text) || reply.text.trim()
+                return h('div', { key, className: 'dsh-orc-reply', 'data-open': open ? '1' : '0' },
+                  h('button', {
+                    type: 'button',
+                    className: 'dsh-orc-replyBtn',
+                    'aria-expanded': open ? 'true' : 'false',
+                    onClick: () => setOpenReplies(prev => ({ ...prev, [key]: !prev[key] })),
+                  },
+                  h('span', { className: 'dsh-orc-replyChev', 'aria-hidden': 'true' },
+                    h('svg', { width: 11, height: 11, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2.2, strokeLinecap: 'round', strokeLinejoin: 'round' },
+                      h('path', { d: 'm9 18 6-6-6-6' }))),
+                  h('span', { className: 'dsh-orc-replyTag' }, t('replyLabel')),
+                  h('span', { className: 'dsh-orc-replyPreview' }, preview),
+                  h('span', { className: 'dsh-orc-replyHint' }, t(open ? 'replyCollapse' : 'replyExpand'))),
+                  open
+                    ? h('div', { className: 'dsh-orc-replyBody' },
+                      h(CardMarkdown, { text: reply.text, variant: 'compact', t }))
+                    : null)
+              }))
+            : null,
+          renderCardMetrics(phase, data.phaseSteps, role === 'executor', t, 'dsh-orc-cardMetrics'))
+        : null)
+    }
+
+    /** Transcript card for the final completion summary rendered in Markdown. */
+    function FinalReplyCard(props) {
+      const t = typeof props.t === 'function' ? props.t : (key) => key
+      const node = props.node
+      const data = node && node.data ? node.data : {}
+      const summaryText = typeof data.summary === 'string' && data.summary.trim() !== ''
+        ? data.summary.trim()
+        : t('doneFallbackSummary')
+      const phase = phaseOf(data)
+      const metaParts = []
+      if (typeof data.model === 'string' && data.model !== '') metaParts.push(data.model)
+      if (Number.isInteger(data.reviewRound)) metaParts.push(t('reviewRound', { round: String(data.reviewRound) }))
+      const clock = clockOf(data.time)
+      if (clock !== '') metaParts.push(clock)
+
+      return h('div', {
+        className: 'dsh-orc-card',
+        'data-role': 'final',
+        'data-kind': 'done',
+        'data-orchestrator-node': '',
+      },
+      h('div', { className: 'dsh-orc-cardHead' },
+        h('span', { className: 'dsh-orc-badge', 'data-role': 'final' },
+          h('svg', { width: 11, height: 11, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+            h('path', { d: 'M20 6 9 17l-5-5' })),
+          t('badgeFinal')),
+        h('span', { className: 'dsh-orc-cardStatus' }, t('finalStatus')),
+        h('div', { className: 'dsh-orc-cardMeta' },
+          ...metaParts.map((part, idx) => h('span', {
+            key: `fm${idx}`,
+            className: idx === 0 && data.model ? 'dsh-orc-cardModel' : undefined,
+            title: idx === 0 && data.model ? part : undefined,
+          }, part)))),
+      h('div', { className: 'dsh-orc-finalBody' },
+        h(CardMarkdown, { text: summaryText, variant: 'body', t }),
+        renderCardMetrics(phase, data.phaseSteps, true, t, 'dsh-orc-finalMetrics')))
     }
 
     const DOCK_CSS = `
-.dsh-orc-node{display:flex;align-items:flex-start;gap:10px;margin:0;padding:2px 0 2px 2px;max-width:92%;border:0;border-radius:0;background:transparent;box-shadow:none;font-size:13px;line-height:20px;color:var(--dsw-alias-label-primary)}
-.dsh-orc-nodeIcon{box-sizing:border-box;flex:none;width:22px;height:22px;margin-top:1px;border-radius:7px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);display:grid;place-items:center;color:var(--dsw-alias-state-business-primary)}
-.dsh-orc-node[data-kind="review"] .dsh-orc-nodeIcon{color:var(--dsw-alias-state-warn-primary)}
-.dsh-orc-node[data-kind="tool-failures"] .dsh-orc-nodeIcon{color:var(--dsw-alias-state-error-primary)}
-.dsh-orc-node[data-kind="progress"] .dsh-orc-nodeIcon,.dsh-orc-node[data-kind="done"] .dsh-orc-nodeIcon{color:var(--dsw-alias-state-success-primary)}
-.dsh-orc-nodeBody{display:flex;flex-direction:column;gap:0;min-width:0;flex:1}
-.dsh-orc-nodeLine{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
-.dsh-orc-nodeWho{font-size:13px;font-weight:600;line-height:20px;color:var(--dsw-alias-label-primary)}
-.dsh-orc-nodeArrow{color:var(--dsw-alias-label-tertiary)}
-.dsh-orc-nodeReason{font-size:12px;color:var(--dsw-alias-label-secondary)}
-.dsh-orc-nodeTime{margin-left:auto;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums;font-size:11px}
-.dsh-orc-nodeDetail{margin-top:2px;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px;font-variant-numeric:tabular-nums}
-.dsh-orc-nodeMetric[data-warn="1"]{color:var(--dsw-alias-state-error-primary)}
-.dsh-orc-nodeSummary{margin-top:6px;padding:8px 12px;border-radius:8px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font-size:13px;line-height:1.6;white-space:pre-wrap;word-break:break-word}
+body{--orc-surface:var(--dsw-alias-bg-layer-1);--orc-surface-sub:var(--dsw-alias-bg-module-platform);--orc-surface-inset:var(--dsw-alias-markdown-code-block);--orc-border:var(--dsw-alias-border-l2);--orc-border-soft:rgba(15,17,21,.08);--orc-shadow:0 1px 2px rgba(15,17,21,.04),0 4px 12px rgba(15,17,21,.03);--orc-accent:var(--dsw-alias-state-business-primary);--orc-accent-soft:color-mix(in srgb,var(--dsw-alias-state-business-primary) 11%,transparent);--orc-accent-line:color-mix(in srgb,var(--dsw-alias-state-business-primary) 24%,transparent);--orc-ok:color-mix(in srgb,var(--dsw-alias-state-success-primary) 72%,var(--dsw-alias-label-primary));--orc-ok-soft:color-mix(in srgb,var(--dsw-alias-state-success-primary) 13%,transparent);--orc-ok-line:color-mix(in srgb,var(--dsw-alias-state-success-primary) 28%,transparent);--orc-warn:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 72%,var(--dsw-alias-label-primary));--orc-warn-soft:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 14%,transparent);--orc-warn-line:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 30%,transparent);--orc-err:var(--dsw-alias-state-error-primary);--orc-chip-bg:color-mix(in srgb,var(--dsw-alias-label-primary) 6%,transparent);--orc-final-top:var(--dsw-alias-state-success-tertiary)}
+body[data-ds-dark-theme]{--orc-surface:var(--dsw-alias-bg-layer-1);--orc-surface-sub:var(--dsw-alias-bg-layer-2);--orc-surface-inset:var(--dsw-alias-markdown-code-block);--orc-border:var(--dsw-alias-border-l2);--orc-border-soft:rgba(255,255,255,.08);--orc-shadow:0 1px 3px rgba(0,0,0,.34),0 6px 18px rgba(0,0,0,.24);--orc-accent:var(--dsw-alias-state-business-primary);--orc-accent-soft:color-mix(in srgb,var(--dsw-alias-state-business-primary) 18%,transparent);--orc-accent-line:color-mix(in srgb,var(--dsw-alias-state-business-primary) 34%,transparent);--orc-ok:var(--dsw-alias-state-success-secondary);--orc-ok-soft:color-mix(in srgb,var(--dsw-alias-state-success-secondary) 17%,transparent);--orc-ok-line:color-mix(in srgb,var(--dsw-alias-state-success-secondary) 34%,transparent);--orc-warn:var(--dsw-alias-state-warn-secondary);--orc-warn-soft:color-mix(in srgb,var(--dsw-alias-state-warn-secondary) 18%,transparent);--orc-warn-line:color-mix(in srgb,var(--dsw-alias-state-warn-secondary) 36%,transparent);--orc-err:var(--dsw-alias-state-error-primary);--orc-chip-bg:rgba(255,255,255,.08);--orc-final-top:color-mix(in srgb,var(--dsw-alias-state-success-secondary) 13%,var(--dsw-alias-bg-layer-1))}
+.dsh-orc-card{display:flex;flex-direction:column;gap:0;margin:2px 0;max-width:96%;min-width:0;overflow:hidden;border-radius:11px;border:1px solid var(--orc-border);background:var(--orc-surface);box-shadow:var(--orc-shadow);color:var(--dsw-alias-label-primary);font-size:13px;line-height:20px;box-sizing:border-box}
+.dsh-orc-card[data-role="planner"]{border-left:3px solid var(--orc-accent)}
+.dsh-orc-card[data-role="executor"]{border-left:3px solid var(--orc-ok)}
+.dsh-orc-card[data-role="final"]{border-left:3px solid var(--orc-ok);background:linear-gradient(180deg,var(--orc-final-top) 0%,var(--orc-surface) 54px)}
+.dsh-orc-cardHead{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 12px;border-bottom:1px solid var(--orc-border-soft);background:var(--orc-surface-sub)}
+.dsh-orc-badge{display:inline-flex;align-items:center;gap:5px;padding:1px 8px;border-radius:999px;font-size:11px;font-weight:600;line-height:18px;flex:none;border:1px solid transparent}
+.dsh-orc-badge[data-role="planner"]{background:var(--orc-accent-soft);border-color:var(--orc-accent-line);color:var(--orc-accent)}
+.dsh-orc-badge[data-role="executor"]{background:var(--orc-ok-soft);border-color:var(--orc-ok-line);color:var(--orc-ok)}
+.dsh-orc-badge[data-role="final"]{background:var(--orc-ok-soft);border-color:var(--orc-ok-line);color:var(--orc-ok)}
+.dsh-orc-pulse{width:6px;height:6px;border-radius:50%;background:currentColor;animation:dsh-orc-pulse 1.3s ease-in-out infinite}
+@keyframes dsh-orc-pulse{50%{opacity:.3;transform:scale(.8)}}
+.dsh-orc-cardStatus{font-size:12px;font-weight:500;color:var(--dsw-alias-label-secondary)}
+.dsh-orc-cardMeta{margin-left:auto;display:flex;align-items:center;gap:8px;font-size:11.5px;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums;min-width:0}
+.dsh-orc-cardModel{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;padding:0 6px;border-radius:5px;background:var(--orc-chip-bg);border:1px solid var(--orc-border-soft);color:var(--dsw-alias-label-secondary);line-height:18px;max-width:220px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dsh-orc-cardBody{padding:9px 12px;display:flex;flex-direction:column;gap:8px;min-width:0}
+.dsh-orc-todoBox{display:flex;flex-direction:column;gap:4px;min-width:0}
+.dsh-orc-todoHead{display:flex;align-items:center;gap:6px;font-size:11.5px;font-weight:600;color:var(--dsw-alias-label-secondary)}
+.dsh-orc-todoProgress{margin-left:auto;font-weight:500;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums}
+.dsh-orc-todoList{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:3px;min-width:0}
+.dsh-orc-todoItem{display:flex;align-items:center;gap:7px;padding:3px 7px;border-radius:6px;font-size:12.5px;line-height:18px;min-width:0}
+.dsh-orc-todoItem[data-state="live"]{background:var(--orc-ok-soft)}
+.dsh-orc-todoMark{flex:none;width:15px;height:15px;display:grid;place-items:center}
+.dsh-orc-todoItem[data-state="done"] .dsh-orc-todoMark{color:var(--orc-ok)}
+.dsh-orc-todoItem[data-state="done"] .dsh-orc-todoText{color:var(--dsw-alias-label-tertiary);text-decoration:line-through;text-decoration-color:var(--orc-border)}
+.dsh-orc-todoItem[data-state="live"] .dsh-orc-todoMark{color:var(--orc-ok)}
+.dsh-orc-todoItem[data-state="live"] .dsh-orc-todoText{color:var(--dsw-alias-label-primary);font-weight:600}
+.dsh-orc-todoItem[data-state="pending"] .dsh-orc-todoMark{color:var(--dsw-alias-label-tertiary)}
+.dsh-orc-todoItem[data-state="pending"] .dsh-orc-todoText{color:var(--dsw-alias-label-secondary)}
+.dsh-orc-todoNo{flex:none;font-size:11px;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums;width:16px}
+.dsh-orc-todoText{flex:1 1 0%;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dsh-orc-todoTag{flex:none;font-size:10.5px;padding:0 6px;border-radius:999px;line-height:16px}
+.dsh-orc-todoItem[data-state="done"] .dsh-orc-todoTag{color:var(--orc-ok);background:var(--orc-ok-soft)}
+.dsh-orc-todoItem[data-state="live"] .dsh-orc-todoTag{color:var(--orc-accent);background:var(--orc-accent-soft);font-weight:600}
+.dsh-orc-todoItem[data-state="pending"] .dsh-orc-todoTag{color:var(--dsw-alias-label-tertiary);background:var(--orc-chip-bg)}
+.dsh-orc-tool{display:flex;align-items:center;gap:7px;padding:5px 9px;border-radius:8px;background:var(--orc-surface-sub);border:1px solid var(--orc-border-soft);min-width:0;font-size:12px;line-height:18px}
+.dsh-orc-toolIcon{flex:none;display:inline-flex;align-items:center;color:var(--orc-accent)}
+.dsh-orc-card[data-role="executor"] .dsh-orc-toolIcon{color:var(--orc-ok)}
+.dsh-orc-tool[data-status="error"] .dsh-orc-toolIcon{color:var(--orc-err)}
+.dsh-orc-toolName{flex:none;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;font-weight:600;color:var(--dsw-alias-label-primary);background:var(--orc-chip-bg);padding:0 6px;border-radius:5px;line-height:18px}
+.dsh-orc-toolContent{flex:1 1 0%;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--dsw-alias-label-secondary);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px}
+.dsh-orc-toolState{flex:none;font-size:11px;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums}
+.dsh-orc-tool[data-status="running"] .dsh-orc-toolState{color:var(--orc-accent);font-weight:500}
+.dsh-orc-tool[data-status="error"] .dsh-orc-toolState{color:var(--orc-err);font-weight:500}
+.dsh-orc-ask{display:flex;flex-direction:column;gap:4px;padding:7px 10px;border-radius:8px;background:var(--orc-accent-soft);border:1px solid var(--orc-accent-line);min-width:0}
+.dsh-orc-askTitle{font-size:11.5px;font-weight:600;color:var(--orc-accent)}
+.dsh-orc-askRow{display:flex;align-items:baseline;gap:6px;font-size:12px;line-height:18px;min-width:0}
+.dsh-orc-askQ{color:var(--dsw-alias-label-secondary);flex:0 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dsh-orc-askArrow{color:var(--dsw-alias-label-tertiary);flex:none}
+.dsh-orc-askA{color:var(--dsw-alias-label-primary);font-weight:500;flex:1 1 0%;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dsh-orc-askRow[data-status="pending"] .dsh-orc-askA{color:var(--orc-warn)}
+.dsh-orc-askRow[data-status="cancelled"] .dsh-orc-askA,.dsh-orc-askRow[data-status="error"] .dsh-orc-askA{color:var(--dsw-alias-label-tertiary)}
+.dsh-orc-replies{display:flex;flex-direction:column;gap:5px;min-width:0}
+.dsh-orc-reply{border:1px solid var(--orc-border-soft);border-radius:8px;background:var(--orc-surface);min-width:0;overflow:hidden}
+body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
+.dsh-orc-replyBtn{width:100%;display:flex;align-items:center;gap:7px;padding:6px 9px;border:0;background:transparent;cursor:pointer;text-align:left;color:inherit;font:inherit;min-width:0;white-space:nowrap}
+.dsh-orc-replyBtn:hover{background:var(--dsw-alias-interactive-bg-hover)}
+.dsh-orc-replyBtn:focus-visible{outline:2px solid var(--dsw-alias-state-focus-border);outline-offset:-2px}
+.dsh-orc-replyChev{flex:none;display:inline-flex;align-items:center;color:var(--dsw-alias-label-tertiary);transition:transform .15s ease}
+.dsh-orc-reply[data-open="1"] .dsh-orc-replyChev{transform:rotate(90deg);color:var(--orc-accent)}
+.dsh-orc-replyTag{flex:none;font-size:11px;font-weight:600;color:var(--dsw-alias-label-tertiary)}
+.dsh-orc-replyPreview{flex:1 1 0%;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12.5px;line-height:18px;color:var(--dsw-alias-label-secondary)}
+.dsh-orc-reply[data-open="1"] .dsh-orc-replyPreview{color:var(--dsw-alias-label-primary);font-weight:500}
+.dsh-orc-replyHint{flex:none;font-size:11px;color:var(--dsw-alias-label-tertiary)}
+.dsh-orc-replyBody{padding:9px 12px 11px 26px;border-top:1px solid var(--orc-border-soft);background:var(--orc-surface-inset);min-width:0;overflow-wrap:anywhere}
+.dsh-orc-finalBody{padding:11px 14px 13px;min-width:0;overflow-wrap:anywhere}
+.dsh-orc-md,.dsh-orc-mdFallback{min-width:0;font-size:13px;line-height:1.6;color:var(--dsw-alias-label-primary)}
+.dsh-orc-mdFallback{white-space:pre-wrap;word-break:break-word}
+.dsh-orc-md>:first-child{margin-top:0}
+.dsh-orc-md>:last-child{margin-bottom:0}
+.dsh-orc-cardMetrics,.dsh-orc-finalMetrics{display:flex;align-items:center;gap:8px;flex-wrap:wrap;color:var(--dsw-alias-label-tertiary);font-size:11.5px;line-height:18px;font-variant-numeric:tabular-nums}
+.dsh-orc-finalMetrics{margin-top:10px;padding-top:8px;border-top:1px solid var(--orc-border-soft)}
+.dsh-orc-nodeMetric[data-warn="1"]{color:var(--orc-err)}
 [data-orchestrator-muted][data-chat-group-part="response"],[data-orchestrator-muted][data-chat-group-part="reasoning"],[data-orchestrator-muted][data-chat-flow-kind="tool-call"]{display:none!important}
-.dsh-orc-dock{box-sizing:border-box;width:calc(100% - var(--dsh-composer-side-clearance) - var(--dsh-composer-side-clearance) - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset));margin:0 auto;display:flex;flex-direction:column;gap:6px;font-size:12px}
-.dsh-orc-bar{isolation:isolate;box-sizing:border-box;width:100%;max-width:calc(var(--dsh-composer-card-max-width) - 4 * var(--dsh-composer-dock-inset));--dsw-elevation-stroke-color:var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-md);height:32px;box-shadow:var(--dsw-elevation-panel);border:0;align-items:center;gap:8px;margin:0 auto;padding:3px 6px 3px 11px;display:flex;position:relative;cursor:pointer;background:0 0;color:var(--dsw-alias-label-primary);font:inherit;text-align:left}
+.dsh-orc-dock{box-sizing:border-box;width:calc(100% - var(--dsh-composer-side-clearance) - var(--dsh-composer-side-clearance) - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset));margin:0 auto;display:flex;flex-direction:column;font-size:12px}
+.dsh-orc-bar{isolation:isolate;box-sizing:border-box;width:100%;max-width:calc(var(--dsh-composer-card-max-width) - 4 * var(--dsh-composer-dock-inset));--dsw-elevation-stroke-color:var(--orc-border);border-radius:var(--dsw-radius-md);height:32px;box-shadow:var(--dsw-elevation-panel),0 0 0 1px var(--orc-border-soft);border:0;align-items:center;gap:6px;margin:0 auto;padding:3px 9px;display:flex;position:relative;background:0 0;color:var(--dsw-alias-label-primary);font:inherit;text-align:left;min-width:0;overflow:visible}
 .dsh-orc-bar:before{z-index:-1;border-radius:inherit;background:var(--dsw-specific-menu);backdrop-filter:var(--dsw-menu-backdrop-filter);content:"";pointer-events:none;position:absolute;inset:0}
-.dsh-orc-bar:hover:before{background:var(--dsw-alias-interactive-bg-hover)}
-.dsh-orc-bar:focus-visible{outline:2px solid var(--dsw-alias-state-focus-border);outline-offset:2px}
-.dsh-orc-glyph{flex:none;display:inline-flex;color:var(--dsw-alias-label-tertiary)}
-.dsh-orc-title{flex:none;font-size:13px;font-weight:500;line-height:22px}
-.dsh-orc-chip{flex:none;border-radius:999px;padding:1px 8px;font-size:11px;line-height:16px;font-weight:500}
-.dsh-orc-chip[data-role="planner"]{background:color-mix(in srgb,var(--dsw-alias-state-business-primary) 14%,transparent);color:var(--dsw-alias-state-business-primary)}
-.dsh-orc-chip[data-role="executor"]{background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 14%,transparent);color:var(--dsw-alias-state-success-primary)}
-.dsh-orc-chip[data-role="off"]{background:color-mix(in srgb,currentColor 10%,transparent);opacity:.72}
-.dsh-orc-status{flex:none;color:var(--dsw-alias-label-primary-dimmed);line-height:20px}
-.dsh-orc-metric{flex:none;color:var(--dsw-alias-label-primary-dimmed);font-variant-numeric:tabular-nums;line-height:20px}
-.dsh-orc-metric[data-warn="1"]{color:var(--dsw-alias-state-error-primary)}
-.dsh-orc-model{min-width:0;margin-left:auto;color:var(--dsw-alias-label-tertiary);text-overflow:ellipsis;white-space:nowrap;overflow:hidden;max-width:40%;line-height:20px}
-.dsh-orc-switch{flex:none;color:var(--dsw-alias-label-tertiary);background:0 0;border:0;border-radius:999px;padding:1px 7px;cursor:pointer;font:inherit;font-size:11px}
-.dsh-orc-switch:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-secondary)}
-.dsh-orc-chevron{flex:none;display:inline-flex;color:var(--dsw-alias-label-tertiary);transition:transform .15s ease}
-.dsh-orc-chevron[data-open="1"]{transform:rotate(180deg)}
-.dsh-orc-panel{box-sizing:border-box;width:100%;max-width:calc(var(--dsh-composer-card-max-width) - 4 * var(--dsh-composer-dock-inset));margin:0 auto;border-radius:var(--dsw-radius-md);background:var(--dsw-specific-menu);box-shadow:var(--dsw-elevation-panel);padding:10px 12px;display:flex;flex-direction:column;gap:10px;max-height:38vh;overflow:auto}
-.dsh-orc-section{display:flex;flex-direction:column;gap:4px}
-.dsh-orc-heading{color:var(--dsw-alias-label-tertiary);font-size:11px;font-weight:500;letter-spacing:.02em}
-.dsh-orc-step{display:flex;gap:7px;align-items:baseline;color:var(--dsw-alias-label-primary-dimmed)}
-.dsh-orc-stepNo{flex:none;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums;font-size:11px}
-.dsh-orc-notes{white-space:pre-wrap;color:var(--dsw-alias-label-primary-dimmed);font-size:12px;line-height:18px}
-.dsh-orc-empty{color:var(--dsw-alias-label-tertiary)}
-.dsh-orc-route{display:flex;gap:8px;color:var(--dsw-alias-label-tertiary)}
-.dsh-orc-routeValue{color:var(--dsw-alias-label-primary-dimmed)}
-.dsh-orc-activity{color:var(--dsw-alias-label-primary-dimmed);font-variant-numeric:tabular-nums}
-.dsh-orc-tools{display:flex;flex-wrap:wrap;gap:5px;margin-top:2px}
-.dsh-orc-toolPill{border-radius:999px;padding:0 8px;font-size:11px;line-height:18px;background:color-mix(in srgb,var(--dsw-alias-label-primary) 8%,transparent);color:var(--dsw-alias-label-primary-dimmed);font-variant-numeric:tabular-nums}
-.dsh-orc-mutedRow{display:flex;gap:8px;align-items:baseline;min-width:0;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px}
-.dsh-orc-mutedKind{flex:none;font-size:11px;color:var(--dsw-alias-label-tertiary);opacity:.8}
-.dsh-orc-mutedText{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-@media (prefers-reduced-motion:reduce){.dsh-orc-chevron{transition:none}}
+.dsh-orc-bar[data-running="1"]:after{content:"";position:absolute;left:6px;right:6px;bottom:0;height:2px;border-radius:2px;pointer-events:none;background:linear-gradient(90deg,transparent,var(--orc-accent),var(--orc-ok),transparent);background-size:200% 100%;animation:dsh-orc-barSweep 1.8s linear infinite}
+@keyframes dsh-orc-barSweep{0%{background-position:0% 50%}100%{background-position:200% 50%}}
+@keyframes dsh-orc-spin{to{transform:rotate(360deg)}}
+.dsh-orc-ico{flex:none;display:inline-flex;align-items:center;justify-content:center}
+.dsh-orc-brand{flex:none;display:inline-flex;align-items:center;gap:5px;color:var(--dsw-alias-label-primary)}
+.dsh-orc-glyph{flex:none;display:inline-flex;color:var(--orc-accent)}
+.dsh-orc-title{flex:none;font-size:12.5px;font-weight:700;line-height:20px;color:var(--dsw-alias-label-primary);letter-spacing:.01em}
+.dsh-orc-chip{flex:none;display:inline-flex;align-items:center;gap:4px;border-radius:999px;padding:1px 7px;font-size:11px;line-height:16px;font-weight:600;border:1px solid transparent}
+.dsh-orc-chip[data-role="planner"]{background:var(--orc-accent-soft);border-color:var(--orc-accent-line);color:var(--orc-accent)}
+.dsh-orc-chip[data-role="executor"]{background:var(--orc-ok-soft);border-color:var(--orc-ok-line);color:var(--orc-ok)}
+.dsh-orc-chip[data-role="off"]{background:var(--orc-chip-bg);opacity:.72}
+.dsh-orc-run{flex:none;display:inline-flex;align-items:center;gap:4px;border-radius:999px;padding:1px 7px;font-size:11px;line-height:16px;font-weight:500;background:var(--orc-chip-bg);border:1px solid transparent;color:var(--dsw-alias-label-secondary)}
+.dsh-orc-run[data-running="1"]{background:var(--orc-accent-soft);border-color:var(--orc-accent-line);color:var(--orc-accent);font-weight:600}
+.dsh-orc-run[data-done="1"]{background:var(--orc-ok-soft);border-color:var(--orc-ok-line);color:var(--orc-ok)}
+.dsh-orc-spinner{flex:none;display:inline-flex;align-items:center;animation:dsh-orc-spin .9s linear infinite}
+.dsh-orc-runDot{flex:none;width:6px;height:6px;border-radius:50%;background:currentColor}
+.dsh-orc-run[data-running="1"] .dsh-orc-runDot{animation:dsh-orc-pulse 1.1s ease-in-out infinite}
+.dsh-orc-task{flex:none;display:inline-flex;align-items:center;gap:4px;border-radius:999px;padding:1px 7px;font-size:11px;line-height:16px;font-weight:500;font-variant-numeric:tabular-nums;background:var(--orc-chip-bg);border:1px solid transparent;color:var(--dsw-alias-label-secondary)}
+.dsh-orc-task[data-state="live"]{background:var(--orc-warn-soft);border-color:var(--orc-warn-line);color:var(--orc-warn)}
+.dsh-orc-task[data-state="done"]{background:var(--orc-ok-soft);border-color:var(--orc-ok-line);color:var(--orc-ok)}
+.dsh-orc-metric{flex:none;display:inline-flex;align-items:center;gap:3px;color:var(--dsw-alias-label-secondary);font-size:11.5px;font-variant-numeric:tabular-nums;line-height:20px;white-space:nowrap}
+.dsh-orc-metric .dsh-orc-ico{color:var(--dsw-alias-label-tertiary)}
+.dsh-orc-metric[data-warn="1"],.dsh-orc-metric[data-warn="1"] .dsh-orc-ico{color:var(--orc-err);font-weight:500}
+.dsh-orc-right{flex:1 1 0%;min-width:0;display:flex;align-items:center;justify-content:flex-end;gap:6px}
+.dsh-orc-modelWrap{position:relative;flex:0 1 auto;min-width:0;max-width:100%;display:inline-flex;align-items:center;gap:4px;color:var(--dsw-alias-label-secondary);cursor:default;outline:none}
+.dsh-orc-modelWrap:focus-visible{outline:2px solid var(--dsw-alias-state-focus-border);outline-offset:2px;border-radius:4px}
+.dsh-orc-modelWrap .dsh-orc-ico{color:var(--dsw-alias-label-tertiary)}
+.dsh-orc-model{flex:0 1 auto;min-width:0;max-width:220px;color:var(--dsw-alias-label-secondary);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;text-overflow:ellipsis;white-space:nowrap;overflow:hidden;line-height:20px}
+.dsh-orc-modelTip{position:absolute;right:0;bottom:calc(100% + 7px);z-index:40;pointer-events:none;white-space:nowrap;max-width:460px;overflow:hidden;text-overflow:ellipsis;padding:4px 8px;border-radius:6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;line-height:16px;background:var(--dsw-alias-hovercard-bg);color:var(--dsw-alias-hovercard-label-primary);box-shadow:0 4px 14px rgba(0,0,0,.24);border:1px solid var(--orc-border);opacity:0;transform:translateY(2px);transition:opacity .12s ease,transform .12s ease}
+.dsh-orc-modelWrap:hover .dsh-orc-modelTip,.dsh-orc-modelWrap:focus-visible .dsh-orc-modelTip{opacity:1;transform:translateY(0)}
+.dsh-orc-think{flex:none;display:inline-flex;align-items:center;gap:3px;border-radius:999px;padding:1px 7px;font-size:11px;line-height:16px;font-weight:500;background:var(--orc-chip-bg);border:1px solid transparent;color:var(--dsw-alias-label-secondary);white-space:nowrap}
+.dsh-orc-think[data-level="high"],.dsh-orc-think[data-level="xhigh"]{background:var(--orc-accent-soft);border-color:var(--orc-accent-line);color:var(--orc-accent)}
+@media (prefers-reduced-motion:reduce){.dsh-orc-replyChev,.dsh-orc-pulse,.dsh-orc-spinner,.dsh-orc-runDot,.dsh-orc-bar::after,.dsh-orc-modelTip{transition:none;animation:none}}
 `
 
     /** Inject the dock stylesheet once. */
@@ -1410,8 +1979,12 @@ window.__ModuleLoader__.load({
     function mutePhaseReplies(container) {
       if (!container || typeof container.querySelectorAll !== 'function') return
       const rows = Array.from(container.querySelectorAll('[data-chat-flow-kind]') ?? [])
-      const isRoleRow = row => flowKindOf(row) === 'orchestrator-role'
-        || (typeof row.querySelectorAll === 'function' && row.querySelectorAll('.dsh-orc-node').length > 0)
+      const isRoleRow = row => {
+        const kind = flowKindOf(row)
+        if (kind === 'orchestrator-planner' || kind === 'orchestrator-executor' || kind === 'orchestrator-final' || kind === 'orchestrator-role') return true
+        return typeof row.querySelectorAll === 'function'
+          && (row.querySelectorAll('.dsh-orc-card').length > 0 || row.querySelectorAll('.dsh-orc-node').length > 0)
+      }
       const isUserRow = row => flowKindOf(row) === 'user' || flowKindOf(row) === 'steering'
       /** Rows the status card replaces: replies, reasoning blocks, tool calls. */
       const isPhaseOutput = row => {
@@ -1422,20 +1995,14 @@ window.__ModuleLoader__.load({
         const part = row.getAttribute('data-chat-group-part')
         return part === 'response' || part === 'reasoning'
       }
-      // hasRoleFrom[i]: a role row exists at index i or later.
-      const hasRoleFrom = new Array(rows.length).fill(false)
-      let suffix = false
-      for (let index = rows.length - 1; index >= 0; index -= 1) {
-        hasRoleFrom[index] = suffix
-        if (isRoleRow(rows[index])) suffix = true
-      }
+      const hasAnyRole = rows.some(isRoleRow)
       const boundaries = []
       rows.forEach((row, index) => { if (isRoleRow(row) || isUserRow(row)) boundaries.push(index) })
       const targets = new Set()
       for (let at = 0; at < boundaries.length; at += 1) {
         const start = boundaries[at]
         const startIsRole = isRoleRow(rows[start])
-        if (!startIsRole && !hasRoleFrom[start]) continue
+        if (!startIsRole && !hasAnyRole) continue
         const end = at + 1 < boundaries.length ? boundaries[at + 1] : rows.length
         for (let index = start + 1; index < end; index += 1) {
           if (isPhaseOutput(rows[index])) targets.add(rows[index])
@@ -1468,22 +2035,6 @@ window.__ModuleLoader__.load({
         Array.from(record.addedNodes).some(hasRow) || Array.from(record.removedNodes).some(hasRow))
     }
 
-    /** Chevron glyph. */
-    function chevron(open) {
-      return h('span', { className: 'dsh-orc-chevron', ...(open ? { 'data-open': '1' } : {}) },
-        h('svg', { width: 12, height: 12, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2.4, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
-          h('path', { d: 'm6 9 6 6 6-6' })))
-    }
-
-    /**
-     * The conversation dock: one status line plus an expandable body.
-     *
-     * Renders nothing while the projection has no role, so an inactive session
-     * looks untouched. The line carries the role chip, the review round, the
-     * executor's step count, failures, the current route, and the switch count;
-     * the body carries the plan's steps and the review notes. Role transitions
-     * live in the transcript itself (see `timelineDefinition`), not in the dock.
-     */
     /**
      * Locale key of the dock's status word for a role + reason pair.
      *
@@ -1518,114 +2069,129 @@ window.__ModuleLoader__.load({
       return out
     }
 
+    /** Compact 11x11 inline icon per dock category (table-driven, uniform strokes). */
+    function dockIcon(kind, size = 11) {
+      const paths = {
+        orchestrator: [
+          h('path', { key: 1, d: 'm17 2 4 4-4 4' }),
+          h('path', { key: 2, d: 'M3 11v-1a4 4 0 0 1 4-4h14' }),
+          h('path', { key: 3, d: 'm7 22-4-4 4-4' }),
+          h('path', { key: 4, d: 'M21 13v1a4 4 0 0 1-4 4H3' }),
+        ],
+        plan: [
+          h('circle', { key: 1, cx: 12, cy: 12, r: 9 }),
+          h('polygon', { key: 2, points: '16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76' }),
+        ],
+        executor: [
+          h('polyline', { key: 1, points: '4 17 10 11 4 5' }),
+          h('line', { key: 2, x1: 12, y1: 19, x2: 20, y2: 19 }),
+        ],
+        tasks: [
+          h('polyline', { key: 1, points: '9 11 12 14 22 4' }),
+          h('path', { key: 2, d: 'M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11' }),
+        ],
+        planState: [
+          h('path', { key: 1, d: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z' }),
+          h('polyline', { key: 2, points: '14 2 14 8 20 8' }),
+          h('line', { key: 3, x1: 8, y1: 13, x2: 16, y2: 13 }),
+        ],
+        tools: [
+          h('path', { key: 1, d: 'M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z' }),
+        ],
+        steps: [
+          h('polygon', { key: 1, points: '12 2 2 7 12 12 22 7 12 2' }),
+          h('polyline', { key: 2, points: '2 17 12 22 22 17' }),
+          h('polyline', { key: 3, points: '2 12 12 17 22 12' }),
+        ],
+        model: [
+          h('rect', { key: 1, x: 4, y: 4, width: 16, height: 16, rx: 2 }),
+          h('rect', { key: 2, x: 9, y: 9, width: 6, height: 6 }),
+          h('path', { key: 3, d: 'M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3' }),
+        ],
+        think: [
+          h('polygon', { key: 1, points: '13 2 3 14 12 14 11 22 21 10 12 10 13 2' }),
+        ],
+      }[kind]
+      if (!paths) return null
+      return h('span', { className: 'dsh-orc-ico', 'aria-hidden': 'true' },
+        h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2.1, strokeLinecap: 'round', strokeLinejoin: 'round' }, ...paths))
+    }
+
+    /** Whole-session single-line status dock rendered above the composer. */
     function OrchestratorDock(props) {
       ensureDockCss()
       const t = (typeof props.t === 'function' ? props.t : (key) => key)
-      const [open, setOpen] = React.useState(false)
-      const raw = props.useProjection('orchestrator')
+      const raw = typeof props.useProjection === 'function' ? props.useProjection('orchestrator') : undefined
+      const hasSessionHook = typeof props.useSession === 'function'
+      const sessionRunning = hasSessionHook ? props.useSession(s => Boolean(s && s.running)) : undefined
       if (!raw || raw.role === null || raw.role === undefined) return null
-      const role = raw.role
-      const steps = planSteps(raw.plan)
-      const model = modelLabel(raw.selection)
-      const switches = Number.isInteger(raw.switches) ? raw.switches : 0
-      const roleKey = role === 'executor' ? 'roleExecutor' : 'rolePlanner'
-      const statusKey = statusKeyOf(role, raw.reason)
-      const metrics = []
-      if (raw.plan !== null && raw.plan !== undefined) metrics.push({ text: t('reviewRound', { round: String(raw.reviewRound ?? 0) }) })
-      if (Number.isInteger(raw.executorSteps) && raw.executorSteps > 0) metrics.push({ text: t('steps', { steps: String(raw.executorSteps) }) })
-      // The activity counters (commands / failures / thinking blocks) live on
-      // the phase cards in the transcript, not on this line: each role-switch
-      // card shows what the role it closed did, frozen at the switch. This
-      // line keeps only the loop's live state; the expandable panel below
-      // still carries the since-last-message totals and the per-tool pills.
-      const activity = activityOf(raw)
-      if (Number.isInteger(raw.consecutiveFailures) && raw.consecutiveFailures > 0) {
-        metrics.push({ text: t('consecutive', { count: String(raw.consecutiveFailures) }), warn: true })
-      }
+
+      const role = raw.role === 'executor' ? 'executor' : 'planner'
+      const isRunning = hasSessionHook ? Boolean(sessionRunning) : raw.running === true
+      const isDoneIdle = !isRunning && raw.reason === 'done'
+      const todos = sessionTodosOf(raw)
+      const taskBadge = dockTaskBadgeOf(raw, todos, isRunning, t)
+      const sessionAct = sessionActivityOf(raw)
+      const totalSteps = Number.isInteger(raw.sessionSteps) && raw.sessionSteps >= 0
+        ? raw.sessionSteps
+        : (Number.isInteger(raw.turnSteps) && raw.turnSteps >= 0
+          ? raw.turnSteps
+          : (Number.isInteger(raw.executorSteps) && raw.executorSteps >= 0 ? raw.executorSteps : 0))
+      const { model, effort } = selectionPartsOf(raw.selection)
+      const thinkText = effort !== '' ? effort : t('dockThinkDefault')
+
+      const runIndicator = isRunning
+        ? h('span', { className: 'dsh-orc-spinner', 'aria-hidden': 'true' },
+          h('svg', { width: 11, height: 11, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2.5, strokeLinecap: 'round' },
+            h('path', { d: 'M21 12a9 9 0 1 1-6.219-8.56' })))
+        : isDoneIdle
+          ? h('span', { className: 'dsh-orc-ico', 'aria-hidden': 'true' },
+            h('svg', { width: 11, height: 11, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2.5, strokeLinecap: 'round', strokeLinejoin: 'round' },
+              h('path', { d: 'M20 6 9 17l-5-5' })))
+          : h('span', { className: 'dsh-orc-runDot', 'aria-hidden': 'true' })
+
+      const runLabel = isRunning ? t('dockRunning') : isDoneIdle ? t('dockDone') : t('dockIdle')
 
       return h('div', { className: 'dsh-orc-dock', 'data-orchestrator-dock': '' },
-        h('button', {
-          type: 'button',
+        h('div', {
+          role: 'status',
           className: 'dsh-orc-bar',
-          'aria-expanded': open ? 'true' : 'false',
+          'data-running': isRunning ? '1' : '0',
+          'data-role': role,
           'aria-label': t('dockTitle'),
-          onClick: () => setOpen((value) => !value),
         },
-        h('span', { className: 'dsh-orc-glyph' },
-          h('svg', { width: 13, height: 13, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
-            h('path', { d: 'm17 2 4 4-4 4' }),
-            h('path', { d: 'M3 11v-1a4 4 0 0 1 4-4h14' }),
-            h('path', { d: 'm7 22-4-4 4-4' }),
-            h('path', { d: 'M21 13v1a4 4 0 0 1-4 4H3' }))),
-        h('span', { className: 'dsh-orc-title' }, t('dockTitle')),
-        h('span', { className: 'dsh-orc-chip', 'data-role': role }, t(roleKey)),
-        h('span', { className: 'dsh-orc-status' }, t(statusKey)),
-        ...metrics.map((metric, index) => h('span', { key: `m${index}`, className: 'dsh-orc-metric', ...(metric.warn === true ? { 'data-warn': '1' } : {}) }, metric.text)),
-        h('span', { className: 'dsh-orc-model' }, model),
-        switches > 0
-          ? h('span', {
-              className: 'dsh-orc-switch',
-              title: t('timeline'),
-              onClick: (event) => { event.stopPropagation(); setOpen(true) },
-            }, t('switches', { count: String(switches) }))
-          : null,
-        chevron(open)),
-
-        open
-          ? h('div', { className: 'dsh-orc-panel', 'data-orchestrator-panel': '' },
-            h('div', { className: 'dsh-orc-section' },
-              h('span', { className: 'dsh-orc-heading' }, t('activityTitle')),
-              h('span', { className: 'dsh-orc-activity' },
-                t('activityTotal', {
-                  commands: String(activity.toolCalls),
-                  failures: String(activity.toolFailures),
-                  blocks: String(activity.reasoningBlocks),
-                })),
-              activity.toolCalls === 0
-                ? h('span', { className: 'dsh-orc-empty' }, t('activityEmpty'))
-                : h('div', { className: 'dsh-orc-section' },
-                  h('span', { className: 'dsh-orc-heading' }, t('activityByTool')),
-                  h('div', { className: 'dsh-orc-tools' },
-                    ...toolPairs(activity).map(([name, calls]) => h('span', {
-                      key: name,
-                      className: 'dsh-orc-toolPill',
-                      'data-tool': name,
-                    }, `${name} ${calls}`))))),
-            h('div', { className: 'dsh-orc-section' },
-              h('span', { className: 'dsh-orc-heading' }, t('plan')),
-              steps.length === 0
-                ? h('span', { className: 'dsh-orc-empty' }, t('emptyPlan'))
-                : steps.map((step, index) => h('div', { key: `s${index}`, className: 'dsh-orc-step' },
-                  h('span', { className: 'dsh-orc-stepNo' }, `${step.no}.`),
-                  h('span', null, step.text)))),
-            raw.planTruncated === true ? h('span', { className: 'dsh-orc-empty' }, t('truncated')) : null,
-            raw.notes === null || raw.notes === undefined
-              ? null
-              : h('div', { className: 'dsh-orc-section' },
-                h('span', { className: 'dsh-orc-heading' }, t('notes')),
-                h('div', { className: 'dsh-orc-notes' }, raw.notes)),
-            h('div', { className: 'dsh-orc-route' },
-              h('span', null, t('current')),
-              h('span', { className: 'dsh-orc-routeValue' }, model === '' ? t('unavailable') : model)),
-            mutedSection(open, t))
-          : null)
-    }
-
-    /**
-     * The collapsed-content section: what the card replaced, as one short line
-     * per row. Read lazily while the panel is open, so a closed dock never
-     * touches the transcript.
-     */
-    function mutedSection(open, t) {
-      if (!open) return null
-      const summaries = mutedSummaries(MUTED_LIMIT)
-      return h('div', { className: 'dsh-orc-section', 'data-orchestrator-muted-list': '' },
-        h('span', { className: 'dsh-orc-heading' }, t('activityMutedTitle')),
-        summaries.length === 0
-          ? h('span', { className: 'dsh-orc-empty' }, t('activityMutedEmpty'))
-          : summaries.map((entry, index) => h('div', { key: `mut${index}`, className: 'dsh-orc-mutedRow', 'data-kind': entry.kind },
-            h('span', { className: 'dsh-orc-mutedKind' }, entry.kind),
-            h('span', { className: 'dsh-orc-mutedText' }, entry.text === '' ? '…' : entry.text.slice(0, MUTED_CHARS)))))
+        h('span', { className: 'dsh-orc-brand' },
+          h('span', { className: 'dsh-orc-glyph' }, dockIcon('orchestrator', 12)),
+          h('span', { className: 'dsh-orc-title' }, t('dockTitle'))),
+        h('span', { className: 'dsh-orc-chip', 'data-role': role },
+          dockIcon(role === 'executor' ? 'executor' : 'plan'),
+          t(role === 'executor' ? 'dockRoleExecutor' : 'dockRolePlan')),
+        h('span', {
+          className: 'dsh-orc-run',
+          'data-running': isRunning ? '1' : '0',
+          'data-done': isDoneIdle ? '1' : '0',
+        }, runIndicator, runLabel),
+        h('span', { className: 'dsh-orc-task', 'data-state': taskBadge.state },
+          dockIcon(taskBadge.kind === 'tasks' ? 'tasks' : 'planState'),
+          taskBadge.text),
+        h('span', {
+          className: 'dsh-orc-metric',
+          'data-metric': 'tools',
+          ...(sessionAct.toolFailures > 0 ? { 'data-warn': '1' } : {}),
+        }, dockIcon('tools'), t('dockTotalTools', { count: String(sessionAct.toolCalls) })),
+        h('span', { className: 'dsh-orc-metric', 'data-metric': 'steps' },
+          dockIcon('steps'), t('dockTotalSteps', { steps: String(totalSteps) })),
+        h('span', { className: 'dsh-orc-right' },
+          h('span', {
+            className: 'dsh-orc-modelWrap',
+            ...(model !== '' ? { tabIndex: 0, title: model } : {}),
+          },
+          dockIcon('model'),
+          h('span', { className: 'dsh-orc-model' }, model !== '' ? model : t('notConfigured')),
+          model !== '' ? h('span', { className: 'dsh-orc-modelTip', role: 'tooltip' }, model) : null),
+          h('span', { className: 'dsh-orc-think', 'data-level': effort !== '' ? effort : 'default' },
+            dockIcon('think', 10),
+            thinkText))))
     }
 
 
@@ -1748,12 +2314,26 @@ window.__ModuleLoader__.load({
       }
       const conversation = ctx.uiConversation
       if (conversation && conversation.events && typeof conversation.events.register === 'function') {
-        ctx.effect(() => ctx.uiConversation.events.register(timelineDefinition), 'dsh-orchestrator: timeline nodes')
-        ctx.effect(() => ctx.slots.inject('conversation.chat.node', () => ctx.slots.register({
-          name: 'conversation.chat.node',
-          key: 'orchestrator-role',
-          locale: NS,
-        }, RoleSwitchRow)), 'dsh-orchestrator: transcript role rows')
+        const timelineDefinitions = [
+          plannerTimelineDefinition,
+          executorTimelineDefinition,
+          finalTimelineDefinition,
+        ]
+        timelineDefinitions.forEach((definition) => {
+          ctx.effect(() => ctx.uiConversation.events.register(definition), `dsh-orchestrator: timeline ${definition.kind}`)
+        })
+        const cardRenderers = [
+          ['orchestrator-planner', OrchestratorPhaseCard],
+          ['orchestrator-executor', OrchestratorPhaseCard],
+          ['orchestrator-final', FinalReplyCard],
+        ]
+        cardRenderers.forEach(([key, component]) => {
+          ctx.effect(() => ctx.slots.inject('conversation.chat.node', () => ctx.slots.register({
+            name: 'conversation.chat.node',
+            key,
+            locale: NS,
+          }, component)), `dsh-orchestrator: transcript ${key}`)
+        })
       }
 
       // The conversation dock: one status line + an expandable body. Renders
@@ -1771,8 +2351,8 @@ window.__ModuleLoader__.load({
       inject: ['slots', 'locale', 'remote', 'remote.session', 'uiConversation'],
       apply,
       __test: {
-        NS, ROW_KEY, VIRTUAL, ROLE_RECORD, LIMITS, DOCK_CSS, dictionaries, normalize, routeText, sameRoute, routeReady, validate, diffOps, planSteps, stepChips, mutePhaseReplies, isTranscriptMutation, modelLabel, REASON_KEYS, clockOf, timelineDefinition, statusKeyOf, RoleSwitchRow,
-        activityOf, phaseOf, toolPairs, mutedSummaries, MUTED_LIMIT, MUTED_CHARS,
+        NS, ROW_KEY, VIRTUAL, ROLE_RECORD, PHASE_RECORD, LIMITS, DOCK_CSS, dictionaries, normalize, routeText, sameRoute, routeReady, validate, diffOps, planSteps, stepChips, stripMarkdownLine, cardOf, mutePhaseReplies, isTranscriptMutation, modelLabel, REASON_KEYS, clockOf, plannerTimelineDefinition, executorTimelineDefinition, finalTimelineDefinition, statusKeyOf, OrchestratorPhaseCard, FinalReplyCard, CardMarkdown,
+        activityOf, sessionActivityOf, sessionTodosOf, selectionPartsOf, dockTaskBadgeOf, phaseOf, toolPairs, mutedSummaries, MUTED_LIMIT, MUTED_CHARS,
         effortIds, modelOf, createCatalog, scopedOf, overridesOf, applied, workspaceOps, leafAt, LEAF_PATHS, GLOBAL_SCOPE,
       },
     }

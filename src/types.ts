@@ -27,6 +27,54 @@ export type RoleReason
 /** The route the role expects the next step to run on; `null` while inactive. */
 export type RoleSelection = Readonly<ModelSelection>
 
+export interface PhaseToolCall {
+  callId: string
+  name: string
+  /** Single-line summary of the latest tool invocation (`<= TOOL_CONTENT_MAX_CHARS`). */
+  content: string
+  status: 'running' | 'done' | 'error'
+}
+
+export interface PhaseAskItem {
+  id: string
+  question: string
+  answer: string | null
+  status: 'pending' | 'answered' | 'cancelled' | 'error'
+}
+
+export interface PhaseAskBatch {
+  callId: string
+  items: PhaseAskItem[]
+}
+
+export interface PhaseTodoItem {
+  no: number
+  text: string
+  status: 'pending' | 'in_progress' | 'completed'
+}
+
+export interface PhaseReply {
+  seq: number
+  text: string
+}
+
+/** Snapshot of one Planner or Executor phase card (live in projection, frozen on close). */
+export interface PhaseCardSnapshot {
+  /** Session log seq of the role record that opened this phase. */
+  openSeq: number
+  role: Role
+  startedAt: number
+  latestTool: PhaseToolCall | null
+  asks: PhaseAskBatch[]
+  todos: PhaseTodoItem[]
+  replies: PhaseReply[]
+}
+
+export interface PhaseSealEvent {
+  openSeq: number
+  card: PhaseCardSnapshot
+}
+
 export interface RoleEvent {
   /** Current role; `null` = inactive. */
   role: Role | null
@@ -64,6 +112,8 @@ export interface RoleEvent {
   phaseSteps?: number
   /** Planner's final summary text frozen into a `'done'` record. */
   summary?: string
+  /** Frozen card payload of the phase closed by this transition. */
+  closedCard?: PhaseCardSnapshot
 }
 
 /** One folded role transition, kept for diagnostics (the transcript timeline reads records directly). */
@@ -117,6 +167,16 @@ export interface RoleUnitState extends RoleEvent {
    * each transcript card answers "what did the role it closed actually do".
    */
   phase: RoleActivity
+  /** Live card state for the active Planner or Executor phase; `null` while inactive or after `done`/seal. */
+  activeCard: PhaseCardSnapshot | null
+  /** Cumulative activity across the entire session (never reset by `user` / `activate` / `off`). */
+  sessionActivity: RoleActivity
+  /** Cumulative `step/start` count across the entire session. */
+  sessionSteps: number
+  /** Current plan's todo items preserved across review/done until cleared by a new plan/user reset. */
+  sessionTodos: PhaseTodoItem[]
+  /** Live turn running flag between `turn/start` and `turn/end`. */
+  running: boolean
 }
 
 /**
@@ -144,6 +204,9 @@ declare module '@deepseek-ai/dsh-session-projection/types' {
 /** Record type of the role state event, in the `plugin:` namespace. */
 export const ROLE_RECORD = 'plugin:dsh-orchestrator/role' as const
 
+/** Record type sealing an open Planner/Executor phase card at turn stop when no role transition occurred. */
+export const PHASE_RECORD = 'plugin:dsh-orchestrator/phase' as const
+
 /**
  * Out-of-repo plugins must NOT add `SessionEventMap` members: the persistence
  * read path refuses a log whose event type is outside the harness's generated
@@ -155,6 +218,8 @@ declare module '@deepseek-ai/dsh-session/types' {
   interface PluginRecordMap {
     /** Orchestrator role from this point on; whole-value replace, last wins. */
     'plugin:dsh-orchestrator/role': RoleEvent
+    /** Seals the active phase card at direct-answer turn stop without emitting a role switch. */
+    'plugin:dsh-orchestrator/phase': PhaseSealEvent
   }
 }
 
@@ -163,6 +228,15 @@ export const PLAN_MAX_CHARS = 8000
 
 /** Final summary text longer than this is cut when frozen into a `'done'` record. */
 export const SUMMARY_MAX_CHARS = 4000
+
+/** Maximum single-line summary chars for `latestTool.content`. */
+export const TOOL_CONTENT_MAX_CHARS = 240
+
+/** Maximum reply text chars retained per phase reply entry. */
+export const REPLY_MAX_CHARS = 4000
+
+/** Maximum replies retained per phase card. */
+export const PHASE_REPLIES_CAP = 12
 
 /**
  * The planner's tool policy lives in `policy.ts` (ticket 013). The boundary is

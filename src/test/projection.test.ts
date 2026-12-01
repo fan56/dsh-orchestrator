@@ -1,8 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import { isExecutorFailure, nextReviewRound, roleDataOf, roleEvent, roleProjectionDefinition, sameSelection } from '../projection.js'
-import { ROLE_RECORD, SUMMARY_MAX_CHARS } from '../types.js'
+import { isExecutorFailure, nextReviewRound, phaseDataOf, planTodosOf, roleDataOf, roleEvent, roleProjectionDefinition, sameSelection, summarizeToolCall } from '../projection.js'
+import { PHASE_REPLIES_CAP, PHASE_RECORD, ROLE_RECORD, SUMMARY_MAX_CHARS, TOOL_CONTENT_MAX_CHARS } from '../types.js'
 import { formatSummary } from '../index.js'
 import type { RoleEvent, RoleUnitState } from '../types.js'
 
@@ -405,4 +405,185 @@ test('formatSummary trims, drops empty, and truncates to SUMMARY_MAX_CHARS', () 
   assert.ok(cut !== undefined)
   assert.equal(cut.length, SUMMARY_MAX_CHARS)
   assert.ok(cut.endsWith('…'))
+})
+
+test('v7 activeCard & whole-session fields track latestTool, asks, todos, replies, running, and session totals', () => {
+  assert.equal(roleProjectionDefinition.stateVersion, 7)
+  const initState = roleProjectionDefinition.init({} as never, 0 as never)
+  assert.equal(initState.activeCard, null)
+  assert.equal(initState.sessionSteps, 0)
+  assert.equal(initState.running, false)
+  assert.deepEqual(initState.sessionTodos, [])
+  assert.deepEqual(initState.sessionActivity, { toolCalls: 0, toolFailures: 0, reasoningBlocks: 0, byTool: {} })
+
+  // planTodosOf parses ## Steps and Chinese ## 执行步骤, ignoring missing/unplanned headings
+  assert.deepEqual(planTodosOf('# P\n\n## Steps\n1. Inspect code\n2) Apply fix\n\n## Notes\n1. Ignored'), [
+    { no: 1, text: 'Inspect code', status: 'pending' },
+    { no: 2, text: 'Apply fix', status: 'pending' },
+  ])
+  assert.deepEqual(planTodosOf('# 计划\n\n## 执行步骤\n1. 写入 demo.txt\n2. 校验行数\n\n### 备注\n1. 忽略'), [
+    { no: 1, text: '写入 demo.txt', status: 'pending' },
+    { no: 2, text: '校验行数', status: 'pending' },
+  ])
+  assert.deepEqual(planTodosOf(null), [])
+
+  // summarizeToolCall flattens newlines into one capped line
+  const single = summarizeToolCall('bash', JSON.stringify({ command: 'echo a\necho b' }))
+  assert.equal(single.includes('\n'), false)
+  assert.ok(summarizeToolCall('bash', 'z'.repeat(TOOL_CONTENT_MAX_CHARS + 40)).length <= TOOL_CONTENT_MAX_CHARS)
+
+  // 1. Activate opens Planner activeCard
+  const actEv = roleEv({ role: 'planner', reason: 'activate', plan: null, notes: null, reviewRound: 0, prev: null, selection: PLANNER })
+  let state = fold([actEv], initState)
+  const plannerOpenSeq = Number(actEv.seq)
+  assert.equal(state.activeCard?.openSeq, plannerOpenSeq)
+  assert.equal(state.activeCard?.role, 'planner')
+  assert.deepEqual(state.activeCard?.todos, [])
+
+  // 2. tool/call overwrites latestTool (only latest retained); tool/result updates status
+  state = fold([
+    ev('tool/call', { turn: 1, step: 1, name: 'read', callId: 'c1', arguments: JSON.stringify({ path: 'a.ts' }) }),
+    ev('tool/call', { turn: 1, step: 1, name: 'grep', callId: 'c2', arguments: JSON.stringify({ query: 'foo' }) }),
+    result('c2', { text: 'matched line 1' }),
+  ], state)
+  assert.equal(state.activeCard?.latestTool?.name, 'grep')
+  assert.equal(state.activeCard?.latestTool?.status, 'done')
+
+  // 3. ask_user_question + late user-question-reply
+  state = fold([
+    ev('tool/call', {
+      turn: 1, step: 1, name: 'ask_user_question', callId: 'ask1',
+      arguments: JSON.stringify({ questions: [{ id: 'q1', question: 'Which scope?' }] }),
+    }),
+    result('ask1', { text: 'pending' }),
+  ], state)
+  assert.equal(state.activeCard?.asks.length, 1)
+  assert.equal(state.activeCard?.asks[0]?.items[0]?.status, 'pending')
+
+  state = fold([
+    ev('user/message', {
+      source: { kind: 'user-question-reply', callId: 'ask1' },
+      content: [{ type: 'text', text: JSON.stringify({ answers: [{ id: 'q1', selected: ['Current repo'] }] }) }],
+    }, 'append'),
+  ], state)
+  assert.equal(state.activeCard?.asks[0]?.items[0]?.status, 'answered')
+  assert.equal(state.activeCard?.asks[0]?.items[0]?.answer, 'Current repo')
+
+  // 4. assistant/message appends replies (deduped by seq, capped at PHASE_REPLIES_CAP)
+  const msgEv = ev('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: 'Plan ready.' }] } }, 'append')
+  state = fold([msgEv, msgEv], state)
+  assert.equal(state.activeCard?.replies.length, 1)
+  assert.equal(state.activeCard?.replies[0]?.text, 'Plan ready.')
+  const manyMsgs: SessionEvent[] = []
+  for (let i = 0; i < PHASE_REPLIES_CAP + 4; i += 1) {
+    manyMsgs.push(ev('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: `R${i}` }] } }, 'append'))
+  }
+  state = fold(manyMsgs, state)
+  assert.equal(state.activeCard?.replies.length, PHASE_REPLIES_CAP)
+
+  // 5. Running orchestrator_handoff gets marked done inside frozen closedCard
+  state = fold([
+    ev('tool/call', { turn: 1, step: 1, name: 'orchestrator_handoff', callId: 'h1', arguments: '{"plan":"# P"}' }),
+  ], state)
+  const handoffData = roleEvent(state, 'executor', 'handoff', { plan: '# P\n\n## Steps\n1. Build\n2. Test', selection: EXECUTOR })
+  assert.equal(handoffData.closedCard?.latestTool?.name, 'orchestrator_handoff')
+  assert.equal(handoffData.closedCard?.latestTool?.status, 'done')
+
+  // 6. Handoff opens Executor activeCard with todos seeded from plan; step/start marks #1 in_progress; todo/write syncs todos
+  const handoffEv = roleEv(handoffData)
+  state = fold([handoffEv], state)
+  assert.equal(state.activeCard?.openSeq, Number(handoffEv.seq))
+  assert.equal(state.activeCard?.role, 'executor')
+  assert.deepEqual(state.activeCard?.todos, [
+    { no: 1, text: 'Build', status: 'pending' },
+    { no: 2, text: 'Test', status: 'pending' },
+  ])
+  state = fold([ev('step/start', { turn: 1, step: 2 })], state)
+  assert.equal(state.activeCard?.todos[0]?.status, 'in_progress')
+
+  state = fold([ev('todo/write', { todos: [{ content: 'Build', status: 'completed' }, { content: 'Test', status: 'in_progress' }] })], state)
+  assert.equal(state.activeCard?.todos[0]?.status, 'completed')
+  assert.equal(state.activeCard?.todos[1]?.status, 'in_progress')
+
+  // tool_result failure sets latestTool status to error
+  state = fold([
+    ev('tool/call', { turn: 1, step: 2, name: 'bash', callId: 'b_err', arguments: '{"command":"exit 1"}' }),
+    result('b_err', { isError: true, text: '[exit code: 1]' }),
+  ], state)
+  assert.equal(state.activeCard?.latestTool?.status, 'error')
+
+  // 7. orchestratorView keeps activeCard and PHASE_RECORD clears it on matching openSeq
+  const viewBeforeSeal = roleProjectionDefinition.wire.view(state)
+  assert.equal(viewBeforeSeal.activeCard?.openSeq, Number(handoffEv.seq))
+  const sealEv = {
+    ...ev(PHASE_RECORD, { openSeq: Number(handoffEv.seq), card: state.activeCard }),
+    ignorable: true as const,
+  }
+  assert.ok(phaseDataOf(sealEv) !== undefined)
+  state = fold([sealEv], state)
+  assert.equal(state.activeCard, null)
+  const viewAfterSeal = roleProjectionDefinition.wire.view(state)
+  assert.equal(viewAfterSeal.activeCard, null)
+  assert.notEqual(viewBeforeSeal, viewAfterSeal)
+})
+
+test('whole-session fields accumulate across turns and roles, while sessionTodos tracks plan tasks', () => {
+  let state = roleProjectionDefinition.init({} as never, 0 as never)
+  state = fold([
+    roleEv({ role: 'planner', reason: 'activate', plan: null, notes: null, reviewRound: 0, prev: null, selection: PLANNER }),
+    ev('turn/start', { turn: 1 }),
+    ev('step/start', { turn: 1, step: 1 }),
+    ev('tool/call', { turn: 1, step: 1, name: 'read', callId: 't1', arguments: '{"path":"README.md"}' }),
+    result('t1', { text: 'ok' }),
+  ], state)
+  assert.equal(state.running, true)
+  assert.equal(state.sessionSteps, 1)
+  assert.equal(state.sessionActivity.toolCalls, 1)
+  assert.deepEqual(state.sessionTodos, [])
+
+  // Handoff seeds sessionTodos; executor step/start marks item 1 in_progress; todo/write updates across roles
+  state = fold([
+    roleEv(roleEvent(state, 'executor', 'handoff', { plan: '# P\n\n## Steps\n1. Write code\n2. Run tests', selection: EXECUTOR })),
+    ev('step/start', { turn: 1, step: 2 }),
+    ev('tool/call', { turn: 1, step: 2, name: 'bash', callId: 't2', arguments: '{"command":"npm test"}' }),
+    result('t2', { isError: true, text: '[exit code: 1]' }),
+  ], state)
+  assert.equal(state.sessionSteps, 2)
+  assert.equal(state.sessionActivity.toolCalls, 2)
+  assert.equal(state.sessionActivity.toolFailures, 1)
+  assert.equal(state.sessionTodos[0]?.status, 'in_progress')
+
+  // Review + todo/write + done preserves sessionTodos and closes running
+  state = fold([
+    roleEv(roleEvent(state, 'planner', 'review', { selection: PLANNER })),
+    ev('todo/write', { todos: [{ content: 'Write code', status: 'completed' }, { content: 'Run tests', status: 'completed' }] }),
+    ev('step/start', { turn: 1, step: 3 }),
+    ev('assistant/message', { message: { role: 'assistant', content: [{ type: 'reasoning', text: 'ok' }, { type: 'text', text: 'Done!' }] } }, 'append'),
+    roleEv(roleEvent(state, 'planner', 'done', { summary: 'Done!' })),
+    ev('turn/end', { turn: 1 }),
+  ], state)
+  assert.equal(state.running, false)
+  assert.equal(state.sessionSteps, 3)
+  assert.equal(state.sessionActivity.toolCalls, 2)
+  assert.equal(state.sessionActivity.reasoningBlocks, 1)
+  assert.deepEqual(state.sessionTodos.map(t => t.status), ['completed', 'completed'])
+
+  // View publishes whole-session fields
+  const view = roleProjectionDefinition.wire.view(state)
+  assert.equal(view.sessionSteps, 3)
+  assert.equal(view.sessionActivity.toolCalls, 2)
+  assert.equal(view.sessionTodos.length, 2)
+  assert.equal(view.running, false)
+
+  // Next user turn drops plan (clears sessionTodos), while keeping cumulative sessionSteps and sessionActivity
+  state = fold([
+    ev('turn/start', { turn: 2 }),
+    roleEv(roleEvent(state, 'planner', 'user', { plan: null, notes: null, selection: PLANNER })),
+    ev('step/start', { turn: 2, step: 4 }),
+    ev('tool/call', { turn: 2, step: 4, name: 'grep', callId: 't3', arguments: '{"query":"x"}' }),
+  ], state)
+  assert.equal(state.running, true)
+  assert.deepEqual(state.sessionTodos, [])
+  assert.equal(state.sessionSteps, 4)
+  assert.equal(state.sessionActivity.toolCalls, 3)
 })

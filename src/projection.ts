@@ -6,8 +6,11 @@ import { z } from 'zod'
 import type { ZodType } from 'zod'
 import type { SessionEvent, SessionHeader, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
-import { ROLE_RECORD } from './types.js'
-import type { OrchestratorView, Role, RoleActivity, RoleEvent, RoleSelection, RoleTransition, RoleUnitState } from './types.js'
+import { PHASE_RECORD, PHASE_REPLIES_CAP, REPLY_MAX_CHARS, ROLE_RECORD, TOOL_CONTENT_MAX_CHARS } from './types.js'
+import type {
+  OrchestratorView, PhaseAskBatch, PhaseAskItem, PhaseCardSnapshot, PhaseSealEvent,
+  PhaseTodoItem, PhaseToolCall, Role, RoleActivity, RoleEvent, RoleSelection, RoleUnitState,
+} from './types.js'
 
 const ROLE_REASONS = ['activate', 'off', 'handoff', 'review', 'progress', 'tool-failures', 'user', 'model-changed', 'done'] as const
 
@@ -23,6 +26,51 @@ const activitySchema = z.object({
   toolFailures: z.number().int().nonnegative(),
   reasoningBlocks: z.number().int().nonnegative(),
   byTool: z.record(z.string(), z.number().int().nonnegative()),
+})
+
+const phaseToolCallSchema = z.object({
+  callId: z.string(),
+  name: z.string(),
+  content: z.string(),
+  status: z.enum(['running', 'done', 'error']),
+})
+
+const phaseAskItemSchema = z.object({
+  id: z.string(),
+  question: z.string(),
+  answer: z.string().nullable(),
+  status: z.enum(['pending', 'answered', 'cancelled', 'error']),
+})
+
+const phaseAskBatchSchema = z.object({
+  callId: z.string(),
+  items: z.array(phaseAskItemSchema),
+})
+
+const phaseTodoItemSchema = z.object({
+  no: z.number().int().positive(),
+  text: z.string(),
+  status: z.enum(['pending', 'in_progress', 'completed']),
+})
+
+const phaseReplySchema = z.object({
+  seq: z.number(),
+  text: z.string(),
+})
+
+export const phaseCardSchema = z.object({
+  openSeq: z.number(),
+  role: z.enum(['planner', 'executor']),
+  startedAt: z.number(),
+  latestTool: phaseToolCallSchema.nullable(),
+  asks: z.array(phaseAskBatchSchema),
+  todos: z.array(phaseTodoItemSchema),
+  replies: z.array(phaseReplySchema),
+})
+
+export const phaseSealEventSchema = z.object({
+  openSeq: z.number(),
+  card: phaseCardSchema,
 })
 
 /** An empty activity set (a fresh user turn). */
@@ -48,6 +96,11 @@ const roleUnitStateObject = z.object({
   switches: z.number().int().nonnegative(),
   activity: activitySchema,
   phase: activitySchema,
+  activeCard: phaseCardSchema.nullable(),
+  sessionActivity: activitySchema,
+  sessionSteps: z.number().int().nonnegative(),
+  sessionTodos: z.array(phaseTodoItemSchema),
+  running: z.boolean(),
   history: z.array(z.object({
     role: z.enum(['planner', 'executor']).nullable(),
     reason: z.enum(ROLE_REASONS),
@@ -154,6 +207,190 @@ export function assistantTextOf(event: SessionEvent & { type: 'assistant/message
   return parts.join('\n\n')
 }
 
+/** Collapse newlines/spaces and cap to a clean single-line summary. */
+function capSingleLine(raw: unknown, limit = TOOL_CONTENT_MAX_CHARS): string {
+  if (typeof raw !== 'string') return ''
+  const oneLine = raw.replace(/\s+/g, ' ').trim()
+  if (oneLine.length <= limit) return oneLine
+  return `${oneLine.slice(0, limit - 1)}…`
+}
+
+/** Cap a markdown reply to `REPLY_MAX_CHARS`. */
+function capReplyText(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed.length <= REPLY_MAX_CHARS) return trimmed
+  return `${trimmed.slice(0, REPLY_MAX_CHARS - 1)}…`
+}
+
+function parseJsonObject(raw: unknown): Record<string, unknown> | undefined {
+  if (typeof raw !== 'string') return undefined
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Parse numbered `## Steps` items out of a plan markdown document. */
+export function planTodosOf(plan: string | null): PhaseTodoItem[] {
+  if (typeof plan !== 'string' || plan === '') return []
+  const out: PhaseTodoItem[] = []
+  let inSteps = false
+  let fenced = false
+  for (const line of plan.split('\n')) {
+    if (/^\s*(?:```|~~~)/.test(line)) { fenced = !fenced; continue }
+    if (fenced) continue
+    if (/^#{2,3}\s+(?:steps\b|.*步骤)/i.test(line)) { inSteps = true; continue }
+    if (inSteps && /^#{2,3}\s/.test(line)) { inSteps = false; continue }
+    if (!inSteps) continue
+    const match = /^(\d+)[.)]\s+(.+)$/.exec(line)
+    if (match) out.push({ no: parseInt(match[1], 10), text: match[2].trim(), status: 'pending' })
+  }
+  return out
+}
+
+/** Produce a compact single-line summary of one tool call's arguments. */
+export function summarizeToolCall(name: string, argsRaw: string): string {
+  const obj = parseJsonObject(argsRaw)
+  if (obj === undefined) return capSingleLine(argsRaw)
+  const str = (key: string): string | undefined => {
+    const v = obj[key]
+    return typeof v === 'string' && v.trim() !== '' ? v.trim() : undefined
+  }
+  if (name === 'ask_user_question' && Array.isArray(obj.questions)) {
+    const first = obj.questions[0] as { question?: unknown } | undefined
+    const q = typeof first?.question === 'string' ? first.question : ''
+    return capSingleLine(`${obj.questions.length} ${obj.questions.length === 1 ? 'question' : 'questions'}${q === '' ? '' : `: ${q}`}`)
+  }
+  if (name === 'todo_write' && Array.isArray(obj.todos)) {
+    const active = obj.todos.find((t): t is { content?: unknown, status?: unknown } =>
+      typeof t === 'object' && t !== null && (t as { status?: unknown }).status === 'in_progress')
+    const label = typeof active?.content === 'string' ? active.content : ''
+    return capSingleLine(`${obj.todos.length} todos${label === '' ? '' : ` · ${label}`}`)
+  }
+  if (name === 'orchestrator_handoff') {
+    const plan = str('plan') ?? ''
+    const heading = plan.split('\n').find(line => /^#\s+\S/.test(line)) ?? plan
+    const notes = str('notes')
+    return capSingleLine(notes === undefined ? heading : `${heading} (${notes})`)
+  }
+  for (const key of ['command', 'CommandLine', 'file_path', 'Path', 'path', 'pattern', 'query', 'url', 'subcommands', 'name']) {
+    const value = str(key)
+    if (value !== undefined) return capSingleLine(value)
+  }
+  if (Array.isArray(obj.argv) && obj.argv.every(x => typeof x === 'string')) {
+    return capSingleLine(obj.argv.join(' '))
+  }
+  for (const value of Object.values(obj)) {
+    if (typeof value === 'string' && value.trim() !== '') return capSingleLine(value)
+  }
+  return capSingleLine(argsRaw)
+}
+
+function parseTodoItems(raw: unknown): PhaseTodoItem[] | null {
+  if (!Array.isArray(raw)) return null
+  const out: PhaseTodoItem[] = []
+  for (const item of raw) {
+    if (typeof item !== 'object' || item === null) return null
+    const content = (item as { content?: unknown }).content
+    const status = (item as { status?: unknown }).status
+    if (typeof content !== 'string') return null
+    if (status !== 'pending' && status !== 'in_progress' && status !== 'completed') return null
+    out.push({ no: out.length + 1, text: content, status })
+  }
+  return out
+}
+
+function parseAskQuestions(argsRaw: string): PhaseAskItem[] | null {
+  const obj = parseJsonObject(argsRaw)
+  if (obj === undefined || !Array.isArray(obj.questions) || obj.questions.length === 0) return null
+  const items: PhaseAskItem[] = []
+  for (const q of obj.questions) {
+    if (typeof q !== 'object' || q === null) continue
+    const id = (q as { id?: unknown }).id
+    const question = (q as { question?: unknown }).question
+    if (typeof id !== 'string' || typeof question !== 'string') continue
+    items.push({ id, question, answer: null, status: 'pending' })
+  }
+  return items.length > 0 ? items : null
+}
+
+function answerMapOf(raw: unknown): Map<string, string> | null {
+  if (!Array.isArray(raw)) return null
+  const map = new Map<string, string>()
+  for (const entry of raw) {
+    if (typeof entry !== 'object' || entry === null) continue
+    const id = (entry as { id?: unknown }).id
+    const selected = (entry as { selected?: unknown }).selected
+    const custom = (entry as { custom?: unknown }).custom
+    if (typeof id !== 'string') continue
+    const customText = typeof custom === 'string' && custom.trim() !== '' ? custom.trim() : ''
+    const selectedList = Array.isArray(selected) ? selected.filter((s): s is string => typeof s === 'string' && s.trim() !== '') : []
+    const text = customText !== '' ? customText : selectedList.join(', ')
+    map.set(id, text)
+  }
+  return map
+}
+
+function applyAnswersToBatch(batch: PhaseAskBatch, answers: Map<string, string>): PhaseAskBatch {
+  return {
+    ...batch,
+    items: batch.items.map((item) => {
+      const val = answers.get(item.id)
+      if (val === undefined) return item
+      return {
+        ...item,
+        answer: val === '' ? null : val,
+        status: val === '' ? 'cancelled' : 'answered',
+      }
+    }),
+  }
+}
+
+function activateFirstPendingTodo(todos: PhaseTodoItem[]): PhaseTodoItem[] {
+  if (todos.length === 0 || !todos.every(t => t.status === 'pending')) return todos
+  return todos.map((item, idx) => (idx === 0 ? { ...item, status: 'in_progress' } : item))
+}
+
+function sameTodos(left: readonly PhaseTodoItem[], right: readonly PhaseTodoItem[]): boolean {
+  if (left.length !== right.length) return false
+  for (let i = 0; i < left.length; i++) {
+    const a = left[i], b = right[i]
+    if (!a || !b || a.no !== b.no || a.text !== b.text || a.status !== b.status) return false
+  }
+  return true
+}
+
+function sameCard(left: PhaseCardSnapshot | null, right: PhaseCardSnapshot | null): boolean {
+  if (left === right) return true
+  if (left === null || right === null) return false
+  if (left.openSeq !== right.openSeq || left.role !== right.role || left.startedAt !== right.startedAt) return false
+  if ((left.latestTool === null) !== (right.latestTool === null)) return false
+  if (left.latestTool !== null && right.latestTool !== null) {
+    if (left.latestTool.callId !== right.latestTool.callId
+      || left.latestTool.name !== right.latestTool.name
+      || left.latestTool.content !== right.latestTool.content
+      || left.latestTool.status !== right.latestTool.status) return false
+  }
+  if (!sameTodos(left.todos, right.todos) || left.asks.length !== right.asks.length || left.replies.length !== right.replies.length) return false
+  for (let i = 0; i < left.asks.length; i++) {
+    const a = left.asks[i], b = right.asks[i]
+    if (!a || !b || a.callId !== b.callId || a.items.length !== b.items.length) return false
+    for (let j = 0; j < a.items.length; j++) {
+      const ia = a.items[j], ib = b.items[j]
+      if (!ia || !ib || ia.id !== ib.id || ia.status !== ib.status || ia.answer !== ib.answer) return false
+    }
+  }
+  for (let i = 0; i < left.replies.length; i++) {
+    const a = left.replies[i], b = right.replies[i]
+    if (!a || !b || a.seq !== b.seq || a.text !== b.text) return false
+  }
+  return true
+}
+
 /** Next activity after one tool call: total and per-name. */
 export function addToolCall(activity: RoleActivity, name: string): RoleActivity {
   const key = name === '' ? 'unknown' : name
@@ -199,6 +436,13 @@ function sameByTool(left: Record<string, number>, right: Record<string, number>)
   return keys.every(key => right[key] === left[key])
 }
 
+function sameActivity(left: RoleActivity, right: RoleActivity): boolean {
+  return left.toolCalls === right.toolCalls
+    && left.toolFailures === right.toolFailures
+    && left.reasoningBlocks === right.reasoningBlocks
+    && sameByTool(left.byTool, right.byTool)
+}
+
 function sameView(left: OrchestratorView, right: OrchestratorView): boolean {
   return left.role === right.role
     && left.reason === right.reason
@@ -210,12 +454,14 @@ function sameView(left: OrchestratorView, right: OrchestratorView): boolean {
     && left.consecutiveFailures === right.consecutiveFailures
     && left.executorSteps === right.executorSteps
     && left.turnSteps === right.turnSteps
+    && left.sessionSteps === right.sessionSteps
+    && left.running === right.running
     && left.switches === right.switches
-    && left.activity.toolCalls === right.activity.toolCalls
-    && left.activity.toolFailures === right.activity.toolFailures
-    && left.activity.reasoningBlocks === right.activity.reasoningBlocks
-    && sameByTool(left.activity.byTool, right.activity.byTool)
+    && sameActivity(left.activity, right.activity)
+    && sameActivity(left.sessionActivity, right.sessionActivity)
+    && sameTodos(left.sessionTodos, right.sessionTodos)
     && sameSelection(left.selection, right.selection)
+    && sameCard(left.activeCard, right.activeCard)
     && left.history.length === right.history.length
     && left.history.every((entry, index) => {
       const other = right.history[index]
@@ -235,7 +481,7 @@ export function orchestratorView(state: RoleUnitState): OrchestratorView {
 
 export const roleProjectionDefinition = {
   key: 'orchestrator',
-  stateVersion: 5,
+  stateVersion: 7,
   stateSchema: roleUnitStateSchema,
   /**
    * Publish the fold to the client. Without `wire` the unit is host-only: the
@@ -264,6 +510,11 @@ export const roleProjectionDefinition = {
     history: [],
     activity: emptyActivity(),
     phase: emptyActivity(),
+    activeCard: null,
+    sessionActivity: emptyActivity(),
+    sessionSteps: 0,
+    sessionTodos: [],
+    running: false,
   }),
   apply: (state: RoleUnitState, event: SessionEvent): RoleUnitState => {
     // Plugin records are not `SessionEventMap` members, so the type below is
@@ -284,6 +535,23 @@ export const roleProjectionDefinition = {
       // A record that opens a fresh user turn restarts the activity counters;
       // handoffs and progress returns continue the same turn.
       const resetActivity = record.reason === 'user' || record.reason === 'activate' || record.reason === 'off'
+      const sessionTodos = record.plan === null
+        ? []
+        : (record.role === 'executor' && (state.sessionTodos.length === 0 || record.plan !== state.plan))
+          ? planTodosOf(record.plan)
+          : state.sessionTodos
+      const running = record.reason === 'done' || record.reason === 'off' ? false : state.running
+      const activeCard: PhaseCardSnapshot | null = record.role === null || record.reason === 'done'
+        ? null
+        : {
+          openSeq: Number(event.seq),
+          role: record.role,
+          startedAt: event.time,
+          latestTool: null,
+          asks: [],
+          todos: record.role === 'executor' ? planTodosOf(record.plan) : [],
+          replies: [],
+        }
       return {
         role: record.role,
         reason: record.reason,
@@ -305,67 +573,216 @@ export const roleProjectionDefinition = {
         // by `roleEvent` (it reads `state.phase` before this fold runs), and
         // the running phase counters restart for the next role.
         phase: emptyActivity(),
+        activeCard,
+        sessionActivity: state.sessionActivity,
+        sessionSteps: state.sessionSteps,
+        sessionTodos,
+        running,
       }
     }
+    const seal = phaseDataOf(event)
+    if (seal !== undefined) {
+      if (state.activeCard !== null && state.activeCard.openSeq === seal.openSeq) {
+        return { ...state, activeCard: null }
+      }
+      return state
+    }
+    if ((event.type as string) === 'todo/write') {
+      if (state.role === null) return state
+      const nextTodos = parseTodoItems((event.data as { todos?: unknown } | undefined)?.todos)
+      if (nextTodos === null) return state
+      const activeCard = state.role === 'executor' && state.activeCard !== null
+        ? { ...state.activeCard, todos: nextTodos }
+        : state.activeCard
+      return { ...state, sessionTodos: nextTodos, activeCard }
+    }
     switch (event.type) {
-      case 'step/start':
+      case 'turn/start': {
+        return state.running ? state : { ...state, running: true }
+      }
+      case 'turn/end': {
+        return !state.running ? state : { ...state, running: false }
+      }
+      case 'step/start': {
+        if (state.role === null) return state
+        const sessionSteps = state.sessionSteps + 1
         if (state.role !== 'executor') {
-          return state.lastStepText === '' ? state : { ...state, lastStepText: '' }
+          return { ...state, sessionSteps, lastStepText: '' }
         }
-        return { ...state, executorSteps: state.executorSteps + 1, turnSteps: state.turnSteps + 1, bashCallIds: [], lastStepText: '' }
+        const sessionTodos = activateFirstPendingTodo(state.sessionTodos)
+        const activeCard = state.activeCard !== null
+          ? (() => {
+            const nextTodos = activateFirstPendingTodo(state.activeCard.todos)
+            return nextTodos === state.activeCard.todos ? state.activeCard : { ...state.activeCard, todos: nextTodos }
+          })()
+          : null
+        return {
+          ...state,
+          executorSteps: state.executorSteps + 1,
+          turnSteps: state.turnSteps + 1,
+          sessionSteps,
+          sessionTodos,
+          bashCallIds: [],
+          lastStepText: '',
+          activeCard,
+        }
+      }
       case 'tool/call': {
         // The activity counter is role- and tool-agnostic: the planner's
         // handoff and git calls are work the user asked for too. The
         // `bashCallIds` bookkeeping below stays executor-only and unchanged.
-        const counted = isAppendOp(event)
+        const append = isAppendOp(event)
+        let activeCard = state.activeCard
+        let sessionTodos = state.sessionTodos
+        if (append) {
+          const parsedTodoList = event.data.name === 'todo_write'
+            ? (() => {
+              const parsed = parseJsonObject(event.data.arguments)
+              return parsed === undefined ? null : parseTodoItems(parsed.todos)
+            })()
+            : null
+          if (parsedTodoList !== null && state.role !== null) {
+            sessionTodos = parsedTodoList
+          }
+          if (activeCard !== null) {
+            const callId = String(event.data.callId)
+            const latestTool: PhaseToolCall = {
+              callId,
+              name: event.data.name,
+              content: summarizeToolCall(event.data.name, event.data.arguments),
+              status: 'running',
+            }
+            let asks = activeCard.asks
+            if (event.data.name === 'ask_user_question' && !asks.some(batch => batch.callId === callId)) {
+              const items = parseAskQuestions(event.data.arguments)
+              if (items !== null) asks = [...asks, { callId, items }]
+            }
+            const todos = parsedTodoList !== null && state.role === 'executor' ? parsedTodoList : activeCard.todos
+            activeCard = { ...activeCard, latestTool, asks, todos }
+          }
+        }
+        const counted = append
           ? {
             ...state,
             activity: addToolCall(state.activity, event.data.name),
+            sessionActivity: addToolCall(state.sessionActivity, event.data.name),
             // The phase counter follows the same rule, but resets at every
             // role record, so it measures the CURRENT role only.
             phase: addToolCall(state.phase, event.data.name),
+            sessionTodos,
+            activeCard,
           }
           : state
         if (state.role !== 'executor' || event.data.name !== 'bash') return counted
         return { ...counted, bashCallIds: [...state.bashCallIds, event.data.callId] }
       }
       case 'tool/result': {
+        const append = isAppendOp(event)
+        const failed = isExecutorFailure(event, state.bashCallIds)
+        const isErr = failed || event.data.message.isError === true
+        let activeCard = state.activeCard
+        if (append && activeCard !== null) {
+          const callId = String(event.data.message.source.callId)
+          let changed = false
+          let latestTool = activeCard.latestTool
+          if (latestTool !== null && latestTool.callId === callId) {
+            latestTool = { ...latestTool, status: isErr ? 'error' : 'done' }
+            changed = true
+          }
+          let asks = activeCard.asks
+          const batchIdx = asks.findIndex(b => b.callId === callId)
+          if (batchIdx !== -1) {
+            const batch = asks[batchIdx]!
+            const errCode = event.data.error?.code
+            let nextBatch: PhaseAskBatch | undefined
+            if (errCode === 'ASK_CANCELLED') {
+              nextBatch = { ...batch, items: batch.items.map(it => ({ ...it, status: 'cancelled' })) }
+            } else if (event.data.message.isError === true) {
+              nextBatch = { ...batch, items: batch.items.map(it => ({ ...it, status: 'error' })) }
+            } else {
+              const parsed = parseJsonObject(resultText(event.data.message.content))
+              if (parsed !== undefined && parsed.pending !== true) {
+                const map = answerMapOf(parsed.answers)
+                if (map !== null) nextBatch = applyAnswersToBatch(batch, map)
+              }
+            }
+            if (nextBatch !== undefined) {
+              asks = asks.map((b, i) => (i === batchIdx ? nextBatch : b))
+              changed = true
+            }
+          }
+          if (changed) activeCard = { ...activeCard, latestTool, asks }
+        }
         // A pruner/compaction replacement is not a fresh outcome: ignore it
         // entirely instead of resetting the counter (agy review #6.1).
         if (event.surfaceOp !== 'append' || state.role !== 'executor') {
           // The activity counter still follows the append rule on its own,
           // for any role; only `consecutiveFailures` stays executor-only.
-          if (!isAppendOp(event)) return state
-          if (!isExecutorFailure(event, state.bashCallIds)) return state
+          if (!append) return state
+          if (!failed && activeCard === state.activeCard) return state
           return {
             ...state,
-            activity: { ...state.activity, toolFailures: state.activity.toolFailures + 1 },
-            phase: { ...state.phase, toolFailures: state.phase.toolFailures + 1 },
+            activeCard,
+            ...(failed ? {
+              activity: { ...state.activity, toolFailures: state.activity.toolFailures + 1 },
+              sessionActivity: { ...state.sessionActivity, toolFailures: state.sessionActivity.toolFailures + 1 },
+              phase: { ...state.phase, toolFailures: state.phase.toolFailures + 1 },
+            } : {}),
           }
         }
-        const failed = isExecutorFailure(event, state.bashCallIds)
         const next = failed
-          ? { ...state, consecutiveFailures: state.consecutiveFailures + 1 }
-          : (state.consecutiveFailures === 0 ? state : { ...state, consecutiveFailures: 0 })
+          ? { ...state, consecutiveFailures: state.consecutiveFailures + 1, activeCard }
+          : (state.consecutiveFailures === 0 && activeCard === state.activeCard
+            ? state
+            : { ...state, consecutiveFailures: 0, activeCard })
         if (!failed) return next
         return {
           ...next,
           activity: { ...next.activity, toolFailures: next.activity.toolFailures + 1 },
+          sessionActivity: { ...next.sessionActivity, toolFailures: next.sessionActivity.toolFailures + 1 },
           phase: { ...next.phase, toolFailures: next.phase.toolFailures + 1 },
         }
+      }
+      case 'user/message': {
+        if (!isAppendOp(event) || state.activeCard === null || state.activeCard.asks.length === 0) return state
+        const data = event.data as { source?: { kind?: unknown, callId?: unknown }, content?: unknown } | undefined
+        if (data?.source?.kind !== 'user-question-reply' || typeof data.source.callId !== 'string') return state
+        const callId = data.source.callId
+        const batchIdx = state.activeCard.asks.findIndex(b => b.callId === callId)
+        if (batchIdx === -1) return state
+        const text = resultText(data.content)
+        const parsed = parseJsonObject(text)
+        const map = parsed === undefined ? null : answerMapOf(parsed.answers)
+        if (map === null) return state
+        const nextBatch = applyAnswersToBatch(state.activeCard.asks[batchIdx]!, map)
+        const asks = state.activeCard.asks.map((b, i) => (i === batchIdx ? nextBatch : b))
+        return { ...state, activeCard: { ...state.activeCard, asks } }
       }
       case 'assistant/message': {
         // Reasoning has no event of its own: the blocks ride inside the
         // message content, so the count folds here (09b evidence).
         if (!isAppendOp(event)) return state
         const blocks = reasoningBlocksOf(event)
-        const text = state.role === 'planner' ? assistantTextOf(event) : ''
-        if (blocks === 0 && text === '') return state
+        const text = assistantTextOf(event)
+        let activeCard = state.activeCard
+        if (text !== '' && activeCard !== null) {
+          const seq = Number(event.seq)
+          if (!activeCard.replies.some(r => r.seq === seq)) {
+            activeCard = {
+              ...activeCard,
+              replies: [...activeCard.replies, { seq, text: capReplyText(text) }].slice(-PHASE_REPLIES_CAP),
+            }
+          }
+        }
+        const plannerText = state.role === 'planner' ? text : ''
+        if (blocks === 0 && plannerText === '' && activeCard === state.activeCard) return state
         return {
           ...state,
-          ...(text === '' ? {} : { lastStepText: text }),
+          activeCard,
+          ...(plannerText === '' ? {} : { lastStepText: plannerText }),
           ...(blocks === 0 ? {} : {
             activity: { ...state.activity, reasoningBlocks: state.activity.reasoningBlocks + blocks },
+            sessionActivity: { ...state.sessionActivity, reasoningBlocks: state.sessionActivity.reasoningBlocks + blocks },
             phase: { ...state.phase, reasoningBlocks: state.phase.reasoningBlocks + blocks },
           }),
         }
@@ -391,6 +808,7 @@ export const roleEventSchema = z.object({
   phase: activitySchema.optional(),
   phaseSteps: z.number().int().nonnegative().optional(),
   summary: z.string().optional(),
+  closedCard: phaseCardSchema.optional(),
 })
 
 /**
@@ -404,6 +822,14 @@ export function roleDataOf(event: SessionEvent): RoleEvent | undefined {
   if (event.ignorable !== true) return undefined
   const parsed = roleEventSchema.safeParse(event.data)
   return parsed.success ? parsed.data as RoleEvent : undefined
+}
+
+/** The seal payload of a `plugin:dsh-orchestrator/phase` record, or undefined. */
+export function phaseDataOf(event: SessionEvent): PhaseSealEvent | undefined {
+  if ((event.type as string) !== PHASE_RECORD) return undefined
+  if (event.ignorable !== true) return undefined
+  const parsed = phaseSealEventSchema.safeParse(event.data)
+  return parsed.success ? parsed.data as PhaseSealEvent : undefined
 }
 
 /** Build the event for a role transition. */
@@ -421,6 +847,11 @@ export function roleEvent(
     : reason === 'done'
       ? { phase: { ...state.activity }, phaseSteps: state.turnSteps }
       : { phase: { ...state.phase }, phaseSteps: state.executorSteps }
+  const closedCard = state.activeCard === null
+    ? undefined
+    : reason === 'handoff' && state.activeCard.latestTool?.name === 'orchestrator_handoff' && state.activeCard.latestTool.status === 'running'
+      ? { ...state.activeCard, latestTool: { ...state.activeCard.latestTool, status: 'done' as const } }
+      : state.activeCard
   return {
     role,
     reason,
@@ -431,6 +862,7 @@ export function roleEvent(
     prev: state.role,
     selection: patch.selection === undefined ? state.selection : patch.selection,
     ...(patch.summary === undefined ? {} : { summary: patch.summary }),
+    ...(closedCard === undefined ? {} : { closedCard }),
     // Freeze the closing phase's counters (or the whole turn's totals for
     // `done`) into the card BEFORE the fold resets `state.phase`. Opening
     // records (`state.role === null`) carry no snapshot.
