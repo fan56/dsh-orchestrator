@@ -49,7 +49,7 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "check": "pnpm typecheck",
-    "test": "pnpm build && node --test lib/test/",
+    "test": "pnpm build && node --test \"lib/test/*.test.js\"",
     "pretest": "pnpm build"
   },
   "peerDependencies": {
