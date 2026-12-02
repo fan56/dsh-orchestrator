@@ -13,6 +13,7 @@
  * touch the session's model selection, which also removes the one-step delay
  * an in-`pre-step` selection change used to cost.
  */
+import { existsSync } from 'node:fs'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { LlmAdapter, ReasoningEffortId, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type {
@@ -106,6 +107,22 @@ function depthOf(session: Session): number {
  */
 const VIRTUAL: RoleSelection = { provider: ROUTE, model: 'orchestrator' }
 
+/** Single fixed chat-UI think level: role-level reasoning comes from plugin config. */
+export const AUTO_EFFORT = ReasoningEffortId('auto')
+export const ORCHESTRATOR_REASONING: NonNullable<LlmResolvedModelInfo['reasoning']> = {
+  efforts: [{ id: AUTO_EFFORT, name: 'Auto' }],
+  defaultEffort: AUTO_EFFORT,
+}
+
+/** Format an internal hook/tool failure with actionable context for logs, tools, and notices. */
+export function describeOrchestratorError(phase: string, error: unknown): string {
+  const detail = error instanceof Error ? error.message : String(error)
+  if (detail.includes('Receiver must be an instance of class Session')) {
+    return `dsh-orchestrator (${phase}) failed: ${detail} — @aiwayds/dsh-orchestrator loaded a different @deepseek-ai/dsh-session instance than the host (remove any nested node_modules/@deepseek-ai inside the plugin or cross-host pnpm link, then restart).`
+  }
+  return `dsh-orchestrator (${phase}) failed: ${detail}`
+}
+
 /** Auxiliary requests keep the planner route: larger window, strongest model. */
 const PLANNER_PURPOSES: ReadonlySet<string> = new Set(['session-title', 'compaction'])
 
@@ -130,7 +147,7 @@ function tighterCapacity(
  * selection serves the whole loop, so role switching is a lookup here rather
  * than an `agent.model.select()` that would flip the badge on every step.
  */
-class OrchestratorAdapter extends LlmAdapter {
+export class OrchestratorAdapter extends LlmAdapter {
   /** Role of each live session; requests without one fall back to the planner. */
   private readonly roles = new Map<string, Role>()
   /**
@@ -188,18 +205,18 @@ class OrchestratorAdapter extends LlmAdapter {
     if (planner !== undefined) {
       try {
         // Keep the real planner's capabilities (context, modalities, tool support);
-        // only the display identity is the virtual route's.
+        // only the display identity and fixed Auto reasoning effort belong to the virtual route.
         const info = await this.ctx.llm.resolveModelInfo(planner.provider, planner.model)
         const executor = routeOf(global.executor)
         const other = executor === undefined
           ? undefined
           : await this.ctx.llm.resolveModelInfo(executor.provider, executor.model).catch(() => undefined)
-        return { ...info, ...tighterCapacity(info, other), provider, id: model, name: 'Orchestrator' }
+        return { ...info, ...tighterCapacity(info, other), provider, id: model, name: 'Orchestrator', reasoning: ORCHESTRATOR_REASONING }
       } catch {
         // fall through to the minimal identity
       }
     }
-    return { provider, id: model, name: 'Orchestrator' }
+    return { provider, id: model, name: 'Orchestrator', reasoning: ORCHESTRATOR_REASONING }
   }
 
   override stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
@@ -253,6 +270,10 @@ export default class Orchestrator extends Service {
   private readonly stepRole = new WeakMap<Session, Role | null>()
   /** Previous `model/selection` per session, kept so an activation can record what the loop replaced. */
   private readonly lastSelection = new WeakMap<Session, ModelSelection>()
+  /** Latest async/hook error queued to surface at the next step boundary. */
+  private readonly pendingErrors = new WeakMap<Session, string>()
+  /** Last error surfaced into a session, preventing identical per-step notice spam. */
+  private readonly lastReportedErrors = new WeakMap<Session, string>()
 
   constructor(ctx: Context, config: OrchestratorConfig = Config({})) {
     super(ctx, 'orchestrator')
@@ -260,9 +281,34 @@ export default class Orchestrator extends Service {
     this.adapter = new OrchestratorAdapter(ctx, config)
   }
 
+  private hasLegacyVirtualEffort(selection: ModelSelection | undefined): boolean {
+    return selection?.provider === ROUTE
+      && selection.reasoningEffort !== undefined
+      && selection.reasoningEffort !== AUTO_EFFORT
+  }
+
   /** Keep the virtual route selected: it is the loop's badge and the adapter's entry. */
   private ensureVirtual(agent: Agent): void {
-    if (agent.model.current()?.provider !== ROUTE) agent.model.select(VIRTUAL)
+    const current = agent.model.current()
+    if (current?.provider !== ROUTE || this.hasLegacyVirtualEffort(current)) {
+      agent.model.select(VIRTUAL)
+    }
+  }
+
+  private recordFailure(session: Session, phase: string, error: unknown): string {
+    const message = describeOrchestratorError(phase, error)
+    this.ctx.logger.warn('%s: %o', message, error)
+    this.pendingErrors.set(session, message)
+    return message
+  }
+
+  private flushFailure(session: Session, decision: PreStepDecision): PreStepDecision {
+    const pending = this.pendingErrors.get(session)
+    if (pending === undefined) return decision
+    this.pendingErrors.delete(session)
+    if (this.lastReportedErrors.get(session) === pending) return decision
+    this.lastReportedErrors.set(session, pending)
+    return withNotice(decision, pending)
   }
 
   /** The configuration this session runs with: global ⊕ its workspace's overrides. */
@@ -282,7 +328,22 @@ export default class Orchestrator extends Service {
 
   protected async [Service.init](): Promise<void> {
     const ctx = this.ctx
+    if (!existsSync(new URL('../src', import.meta.url)) && existsSync(new URL('../node_modules/@deepseek-ai', import.meta.url))) {
+      ctx.logger.warn('dsh-orchestrator: nested node_modules/@deepseek-ai detected inside installed plugin; this can cause dual-closure Session errors in Desktop')
+    }
     this.handle = await ctx.sessionProjections.register(roleProjectionDefinition)
+
+    ctx.on('agent/created', ({ agent }) => {
+      try {
+        if (depthOf(agent.session) !== 0) return undefined
+        if (this.hasLegacyVirtualEffort(agent.model.current())) {
+          this.ensureVirtual(agent)
+        }
+      } catch (error: unknown) {
+        this.recordFailure(agent.session, 'agent-created', error)
+      }
+      return undefined
+    })
 
     ctx.systemPrompt.section({
       name: 'orchestrator:role',
@@ -315,10 +376,11 @@ export default class Orchestrator extends Service {
       const session = agent.session
       if (depthOf(session) !== 0) return decision
       try {
-        return this.atStepStart(agent, messages, decision)
+        const nextDecision = this.atStepStart(agent, messages, decision)
+        return this.flushFailure(session, nextDecision)
       } catch (error: unknown) {
-        ctx.logger.warn('dsh-orchestrator: step-boundary check failed: %o', error)
-        return decision
+        this.recordFailure(session, 'pre-step', error)
+        return this.flushFailure(session, decision)
       }
     })
 
@@ -343,35 +405,30 @@ export default class Orchestrator extends Service {
           if (agent === undefined) return // the pre-step path still applies it
           this.atSelectionChanged(agent, selection, previous)
         } catch (error: unknown) {
-          ctx.logger.warn('dsh-orchestrator: selection-change handling failed: %o', error)
+          this.recordFailure(session, 'selection-change', error)
         }
       })
     })
 
     ctx.on('agent/turn-stopping', ({ agent, signal }) => {
       const session = agent.session
-      // An aborted turn still owes the user a closing card when the loop had
-      // reached its review phase: the executor already finished and handed
-      // back, so the plan's work is done even if the planner's final reply was
-      // cut off. Without this the next user message clears `plan` and the
-      // completion card can never appear for that loop.
-      if (signal.aborted) {
-        if (depthOf(session) !== 0) return
-        const aborted = this.state(session)
-        if (aborted.role === 'planner' && aborted.plan !== null && aborted.reason === 'review') {
-          try {
+      if (depthOf(session) !== 0) return
+      try {
+        // An aborted turn still owes the user a closing card when the loop had
+        // reached its review phase: the executor already finished and handed
+        // back, so the plan's work is done even if the planner's final reply was
+        // cut off. Without this the next user message clears `plan` and the
+        // completion card can never appear for that loop.
+        if (signal.aborted) {
+          const aborted = this.state(session)
+          if (aborted.role === 'planner' && aborted.plan !== null && aborted.reason === 'review') {
             if (!this.values(session).enabled || this.pendingOff.has(session)) return
             this.transition(session, 'planner', 'done', { summary: NOTICES.abortedSummary })
-          } catch (error: unknown) {
-            ctx.logger.warn('dsh-orchestrator: aborted-turn completion failed: %o', error)
           }
+          return
         }
-        return
-      }
-      if (depthOf(session) !== 0) return
-      const state = this.state(session)
-      if (state.role === null) return
-      try {
+        const state = this.state(session)
+        if (state.role === null) return
         const values = this.values(session)
         if (!values.enabled) return
         // A queued /off wins over the review / completion: the next pre-step closes the loop.
@@ -407,7 +464,7 @@ export default class Orchestrator extends Service {
           })
         }
       } catch (error: unknown) {
-        ctx.logger.warn('dsh-orchestrator: turn-stopping hook failed: %o', error)
+        this.recordFailure(session, 'turn-stopping', error)
       }
     })
 
@@ -459,7 +516,12 @@ export default class Orchestrator extends Service {
       execute: async (args, exec) => {
         const agent = exec.agent
         if (agent === undefined) throw new Error(`${HANDOFF} needs an agent`)
-        const state = this.state(agent.session)
+        let state: RoleUnitState
+        try {
+          state = this.state(agent.session)
+        } catch (error: unknown) {
+          throw new Error(this.recordFailure(agent.session, 'handoff', error), { cause: error })
+        }
         if (state.role !== 'planner') {
           throw new Error('executor cannot hand off; finish or stop')
         }
@@ -478,17 +540,22 @@ export default class Orchestrator extends Service {
         }
         const truncated = plan.length > PLAN_MAX_CHARS
         const notes = args.notes?.trim() || null
-        const event = this.transition(agent.session, 'executor', 'handoff', {
-          plan: truncated ? plan.slice(0, PLAN_MAX_CHARS) : plan,
-          planTruncated: truncated,
-          notes,
-          selection: executor,
-        })
-        this.adapter.setRole(agent.session, 'executor', this.routesOf(values))
-        // The step that follows continues the same assistant message, so the
-        // role switch needs a user-side anchor: without it a model can read the
-        // handoff as the planner's own last sentence and answer as the planner.
-        agent.steer(notice(NOTICES.handoff))
+        let event: RoleEvent
+        try {
+          event = this.transition(agent.session, 'executor', 'handoff', {
+            plan: truncated ? plan.slice(0, PLAN_MAX_CHARS) : plan,
+            planTruncated: truncated,
+            notes,
+            selection: executor,
+          })
+          this.adapter.setRole(agent.session, 'executor', this.routesOf(values))
+          // The step that follows continues the same assistant message, so the
+          // role switch needs a user-side anchor: without it a model can read the
+          // handoff as the planner's own last sentence and answer as the planner.
+          agent.steer(notice(NOTICES.handoff))
+        } catch (error: unknown) {
+          throw new Error(this.recordFailure(agent.session, 'handoff', error), { cause: error })
+        }
         return { reviewRound: event.reviewRound, truncated }
       },
     }), {
@@ -647,6 +714,8 @@ export default class Orchestrator extends Service {
         this.off(session)
         return withNotice(decision, NOTICES.modelChanged)
       }
+    } else if (this.hasLegacyVirtualEffort(current)) {
+      this.ensureVirtual(agent)
     }
     if (messages.some(message => message.source.kind === 'user')) {
       const planner = routeOf(values.planner)
@@ -739,6 +808,9 @@ export default class Orchestrator extends Service {
     const session = agent.session
     const state = this.state(session)
     if (selection.provider === ROUTE) {
+      if (this.hasLegacyVirtualEffort(selection)) {
+        this.ensureVirtual(agent)
+      }
       // `ensureVirtual` also appends a virtual selection, which re-enters this
       // method once the loop is already active: the guard must come first.
       if (state.role !== null) return
@@ -766,45 +838,49 @@ export default class Orchestrator extends Service {
     // arrives as `" /orchestrator"`): strip an optional command token first.
     const [verb = ''] = input.trim().replace(/^\/?orchestrator\b/i, '').trim().split(/\s+/).filter(Boolean)
     if (verb === 'config') return this.wizard(agent, signal)
-    if (verb === 'status' || verb === '') {
-      const state = this.state(session)
-      if (state.role === null) return { kind: 'success', text: 'Orchestrator is off.' }
-      const round = state.plan === null ? '' : `, review round ${state.reviewRound}/${this.values(session).maxReviewRounds}`
-      return { kind: 'success', text: `Orchestrator: ${state.role} (${state.reason}${round}), ${state.executorSteps} executor steps, ${state.consecutiveFailures} consecutive failures.` }
-    }
-    if (verb === 'on') {
-      const values = this.values(session)
-      if (!values.enabled) return { kind: 'error', text: 'Orchestrator is disabled (config `enabled`).' }
-      const planner = routeOf(values.planner)
-      const executor = routeOf(values.executor)
-      if (planner === undefined || planner.provider === ROUTE) return { kind: 'error', text: 'No planner model configured (run /orchestrator config).' }
-      if (executor === undefined) return { kind: 'error', text: 'No executor model configured (run /orchestrator config).' }
-      if (sameSelection(planner, executor)) return { kind: 'error', text: 'Planner and executor are the same model; nothing to orchestrate.' }
-      this.pendingOff.delete(session)
-      if (this.hasOpenTurn(session)) {
-        this.pendingActivate.add(session)
-        return { kind: 'success', text: 'Activating the orchestrator from the next step.' }
+    try {
+      if (verb === 'status' || verb === '') {
+        const state = this.state(session)
+        if (state.role === null) return { kind: 'success', text: 'Orchestrator is off.' }
+        const round = state.plan === null ? '' : `, review round ${state.reviewRound}/${this.values(session).maxReviewRounds}`
+        return { kind: 'success', text: `Orchestrator: ${state.role} (${state.reason}${round}), ${state.executorSteps} executor steps, ${state.consecutiveFailures} consecutive failures.` }
       }
-      // Same restore computation as `activate`: the current real route, or
-      // the configured planner route when the virtual route already owns the
-      // selection.
-      const current = agent.model.current()
-      const restore = current === undefined || current.provider === ROUTE ? planner : current
-      this.transition(session, 'planner', 'activate', { plan: null, notes: null, selection: planner, restore })
-      this.adapter.setRole(session, 'planner', this.routesOf(values))
-      this.ensureVirtual(agent)
-      return { kind: 'success', text: 'Orchestrator on — you are the planner. Use /orchestrator off to leave.' }
-    }
-    if (verb === 'off') {
-      this.pendingActivate.delete(session)
-      if (this.hasOpenTurn(session)) {
-        this.pendingOff.add(session)
-        return { kind: 'success', text: 'Deactivating the orchestrator from the next step.' }
+      if (verb === 'on') {
+        const values = this.values(session)
+        if (!values.enabled) return { kind: 'error', text: 'Orchestrator is disabled (config `enabled`).' }
+        const planner = routeOf(values.planner)
+        const executor = routeOf(values.executor)
+        if (planner === undefined || planner.provider === ROUTE) return { kind: 'error', text: 'No planner model configured (run /orchestrator config).' }
+        if (executor === undefined) return { kind: 'error', text: 'No executor model configured (run /orchestrator config).' }
+        if (sameSelection(planner, executor)) return { kind: 'error', text: 'Planner and executor are the same model; nothing to orchestrate.' }
+        this.pendingOff.delete(session)
+        if (this.hasOpenTurn(session)) {
+          this.pendingActivate.add(session)
+          return { kind: 'success', text: 'Activating the orchestrator from the next step.' }
+        }
+        // Same restore computation as `activate`: the current real route, or
+        // the configured planner route when the virtual route already owns the
+        // selection.
+        const current = agent.model.current()
+        const restore = current === undefined || current.provider === ROUTE ? planner : current
+        this.transition(session, 'planner', 'activate', { plan: null, notes: null, selection: planner, restore })
+        this.adapter.setRole(session, 'planner', this.routesOf(values))
+        this.ensureVirtual(agent)
+        return { kind: 'success', text: 'Orchestrator on — you are the planner. Use /orchestrator off to leave.' }
       }
-      if (this.state(session).role !== null) this.off(session)
-      return { kind: 'success', text: 'Orchestrator is off.' }
+      if (verb === 'off') {
+        this.pendingActivate.delete(session)
+        if (this.hasOpenTurn(session)) {
+          this.pendingOff.add(session)
+          return { kind: 'success', text: 'Deactivating the orchestrator from the next step.' }
+        }
+        if (this.state(session).role !== null) this.off(session)
+        return { kind: 'success', text: 'Orchestrator is off.' }
+      }
+      return { kind: 'error', text: 'Usage: /orchestrator on|off|status|config' }
+    } catch (error: unknown) {
+      return { kind: 'error', text: this.recordFailure(session, 'command', error) }
     }
-    return { kind: 'error', text: 'Usage: /orchestrator on|off|status|config' }
   }
 }
 
