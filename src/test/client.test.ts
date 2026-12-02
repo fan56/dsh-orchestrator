@@ -70,6 +70,15 @@ interface Mod {
       update: (context: { state: Record<string, unknown> }, match: unknown) => Record<string, unknown>
       buildViewNode: (context: { key: string, id: string, state: Record<string, unknown>, matches: { location: unknown }[] }) => Record<string, unknown> | null
     }
+    offTimelineDefinition: {
+      kind: string
+      target: string
+      match: (event: unknown) => { id: string, role: string } | null
+      start: (context: unknown, match: unknown) => Record<string, unknown>
+      update: (context: { state: Record<string, unknown> }, match: unknown) => Record<string, unknown>
+      buildViewNode: (context: { key: string, id: string, state: Record<string, unknown>, matches: { location: unknown }[] }) => Record<string, unknown> | null
+    }
+    OffBoundaryCard: () => unknown
   }
 }
 
@@ -244,11 +253,11 @@ describe('client bundle contract', () => {
     assert.deepEqual(mod.inject, ['slots', 'locale', 'remote', 'remote.session', 'uiConversation'])
   })
 
-  it('registers the row configuration page, sidebar, dock, and all three transcript card renderers', () => {
+  it('registers the row configuration page, sidebar, dock, and all transcript card renderers', () => {
     const { ctx, registrations, locales } = fakeContext()
     mod.apply(ctx)
     assert.deepEqual(locales, ['dshOrchestrator'])
-    assert.equal(registrations.length, 8)
+    assert.equal(registrations.length, 9)
     assert.equal(registrations[0]?.options.name, 'plugins.row.config')
     assert.equal(registrations[0]?.options.key, ROW_KEY)
     assert.equal(registrations[0]?.options.key, `${'@aiwayds/dsh-orchestrator'}#${'dsh-orchestrator'}`)
@@ -257,7 +266,7 @@ describe('client bundle contract', () => {
     const chatKeys = registrations
       .filter(entry => entry.options.name === 'conversation.chat.node')
       .map(entry => entry.options.key)
-    assert.deepEqual(chatKeys, ['orchestrator-planner', 'orchestrator-executor', 'orchestrator-final'])
+    assert.deepEqual(chatKeys, ['orchestrator-planner', 'orchestrator-executor', 'orchestrator-final', 'orchestrator-off'])
   })
 
   it('refreshes the model catalog on the Host events that can change routes', () => {
@@ -469,6 +478,9 @@ describe('model-menu toggle', () => {
     projections: { modelSelection?: unknown, orchestrator?: unknown },
     opts: {
       session?: Record<string, unknown>
+      sessionId?: string
+      sessionsById?: Record<string, { origin?: string }>
+      selectModelResult?: unknown
       reportFailure?: (msg: string) => void
       configForms?: { get: (entryId: string) => unknown }
       catalogGroups?: unknown[]
@@ -476,6 +488,12 @@ describe('model-menu toggle', () => {
   ) => {
     resetFakeState()
     const { ctx, registrations, selectModelCalls } = fakeContext({ configForms: opts.configForms, catalogGroups: opts.catalogGroups })
+    if (opts.selectModelResult !== undefined) {
+      (ctx.remote.session as { selectModel: (req: Record<string, unknown>) => Promise<unknown> }).selectModel = async (req) => {
+        selectModelCalls.push(req)
+        return opts.selectModelResult
+      }
+    }
     mod.apply(ctx)
     // `catalogStore.refresh()` resolves a tick after `apply`: let it land so the
     // component's initial `useState` snapshot sees the catalog the onChange path
@@ -484,7 +502,9 @@ describe('model-menu toggle', () => {
     const entry = registrations.find(item => item.options.name === 'conversation.input.model.options')
     const element = renderWithState(() => (entry?.Component as (props: Record<string, unknown>) => unknown)({
       t,
+      ...(opts.sessionId === undefined ? {} : { sessionId: opts.sessionId }),
       ...(opts.session === undefined ? {} : { useSession: (selector: (s: Record<string, unknown>) => unknown) => selector(opts.session!) }),
+      ...(opts.sessionsById === undefined ? {} : { useSessions: (selector: (s: { byId: Record<string, { origin?: string }> }) => unknown) => selector({ byId: opts.sessionsById! }) }),
       useProjection: (name: string) => (name === 'modelSelection' ? projections.modelSelection : projections.orchestrator),
       ...(opts.reportFailure === undefined ? {} : { reportFailure: opts.reportFailure }),
     }))
@@ -548,12 +568,52 @@ describe('model-menu toggle', () => {
     assert.ok(failures[0]?.includes('toggle.restoreMissing'))
   })
 
+  it('checking resolves sessionId from SessionSnapshot.sessionId or props.sessionId and surfaces RPC { ok: false } errors', async () => {
+    const snap = await renderToggle(
+      { modelSelection: { next: { provider: 'p', model: 'm' } }, orchestrator: null },
+      { session: { sessionId: 'real-s1', running: false, subagent: null } },
+    )
+    const btn1 = propsOf(snap.element, 'dsh-orc-toggleSwitch')[0]
+    ;(btn1?.onClick as () => void)()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(snap.selectModelCalls, [{ sessionId: 'real-s1', provider: __test.VIRTUAL, model: 'orchestrator' }])
+
+    const propOnly = await renderToggle(
+      { modelSelection: { next: { provider: 'p', model: 'm' } }, orchestrator: null },
+      { sessionId: 'prop-s2', session: { running: false, subagent: null } },
+    )
+    const btn2 = propsOf(propOnly.element, 'dsh-orc-toggleSwitch')[0]
+    ;(btn2?.onClick as () => void)()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(propOnly.selectModelCalls, [{ sessionId: 'prop-s2', provider: __test.VIRTUAL, model: 'orchestrator' }])
+
+    const failures: string[] = []
+    const rpcFail = await renderToggle(
+      { modelSelection: { next: { provider: 'p', model: 'm' } }, orchestrator: null },
+      {
+        sessionId: 'fail-s3',
+        session: { sessionId: 'fail-s3', subagent: null },
+        selectModelResult: { ok: false, error: { code: 'session/model-unavailable', message: 'not ready' } },
+        reportFailure: msg => failures.push(msg),
+      },
+    )
+    const btn3 = propsOf(rpcFail.element, 'dsh-orc-toggleSwitch')[0]
+    ;(btn3?.onClick as () => void)()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(failures.length, 1)
+    assert.ok(failures[0]?.includes('toggle.failed'))
+  })
+
   it('renders nothing for subagent sessions', async () => {
     const sub = await renderToggle({}, { session: { id: 's4', origin: 'subagent', delegationDepth: 0 } })
     assert.equal(sub.element, null)
     const deep = await renderToggle({}, { session: { id: 's5', delegationDepth: 1 } })
     assert.equal(deep.element, null)
-    const top = await renderToggle({}, { session: { id: 's6', origin: 'user', delegationDepth: 0 } })
+    const addressedSub = await renderToggle({}, { session: { sessionId: 's5b', subagent: { address: { mode: 'interactive' } } } })
+    assert.equal(addressedSub.element, null)
+    const listedSub = await renderToggle({}, { sessionId: 's5c', session: { sessionId: 's5c', subagent: null }, sessionsById: { s5c: { origin: 'subagent' } } })
+    assert.equal(listedSub.element, null)
+    const top = await renderToggle({}, { session: { id: 's6', origin: 'user', delegationDepth: 0, subagent: null } })
     assert.notEqual(top.element, null)
   })
 
@@ -614,14 +674,37 @@ describe('transcript phase cards timeline', () => {
     ...over,
   })
 
-  it('registers three timeline definitions (planner, executor, final) exposed to chat', () => {
+  it('registers four timeline definitions (planner, executor, final, off) exposed to chat', () => {
     const own = fakeContext()
     mod.apply(own.ctx)
-    assert.equal(own.registeredDefinitions.length, 3)
+    assert.equal(own.registeredDefinitions.length, 4)
     assert.equal(__test.plannerTimelineDefinition.kind, 'orchestrator-planner')
     assert.equal(__test.executorTimelineDefinition.kind, 'orchestrator-executor')
     assert.equal(__test.finalTimelineDefinition.kind, 'orchestrator-final')
+    assert.equal(__test.offTimelineDefinition.kind, 'orchestrator-off')
+    assert.equal(__test.OffBoundaryCard(), null)
     assert.equal(__test.plannerTimelineDefinition.target, 'chat')
+  })
+
+  it('offTimelineDefinition matches role: null / reason: off / reason: model-changed and emits a chat node', () => {
+    const oDef = __test.offTimelineDefinition
+    const offEv = roleEvent({
+      seq: 8,
+      time: 1700000000008,
+      data: { role: null, prev: 'planner', reason: 'off', reviewRound: 0, plan: null, notes: null, selection: null },
+    })
+    assert.deepEqual(oDef.match(offEv), { id: '8', role: 'start' })
+    const modelChangedEv = roleEvent({
+      seq: 12,
+      data: { role: 'planner', prev: 'planner', reason: 'model-changed', reviewRound: 0, plan: null, notes: null, selection: null },
+    })
+    assert.deepEqual(oDef.match(modelChangedEv), { id: '12', role: 'start' })
+    assert.equal(oDef.match(roleEvent()), null)
+    const state = oDef.start({}, { id: '8', role: 'start', event: offEv })
+    const node = oDef.buildViewNode({ key: '8:orchestrator-off8', id: '8', state, matches: [{ location: { kind: 'session' } }] })
+    assert.equal(node?.kind, 'orchestrator-off')
+    assert.equal(node?.anchorSeq, 8)
+    assert.equal(node?.visibility, 'visible')
   })
 
   it('matches start/end lifecycle cleanly across Planner, Executor, PHASE_RECORD, and Final definitions', () => {
@@ -1102,6 +1185,7 @@ describe('mute phase replies', () => {
   const reasoning = () => wrap(node({}, 'assistant-body'), { 'data-chat-flow-kind': 'assistant-step', 'data-chat-group-part': 'reasoning' })
   const tool = () => wrap(null, { 'data-chat-flow-kind': 'tool-call' })
   const role = (kind: string) => wrap(node({ 'data-role': kind }, 'dsh-orc-card'), { 'data-chat-flow-kind': kind === 'handoff' ? 'orchestrator-executor' : kind === 'done' ? 'orchestrator-final' : 'orchestrator-planner' })
+  const offRow = () => wrap(null, { 'data-chat-flow-kind': 'orchestrator-off' })
   const user = () => wrap(null, { 'data-chat-flow-kind': 'user' })
   const muted = (n: FakeNode) => n.getAttribute('data-orchestrator-muted') === ''
 
@@ -1212,6 +1296,42 @@ describe('mute phase replies', () => {
     __test.mutePhaseReplies(root)
     assert.equal(r1.getAttribute('data-orchestrator-muted'), null)
     assert.equal(r2.getAttribute('data-orchestrator-muted'), null)
+  })
+
+  it('does not mute normal turns sent before first activation or after switching orchestrator off', () => {
+    // Turn 1 before activation -> visible
+    const u0 = user()
+    const r0 = response()
+    const t0 = tool()
+    // Activate -> immediately toggle off (no turn ran) -> normal Turn 2 -> visible
+    const act1 = role('activate')
+    const off1 = offRow()
+    const u1 = user()
+    const r1 = response()
+    // Re-activate -> orchestrated Turn 3 -> muted
+    const act2 = role('activate')
+    const u2 = user()
+    const reason2 = reasoning()
+    const resp2 = response()
+    const done2 = role('done')
+    // Switch back to normal model -> normal Turn 4 -> visible
+    const off2 = offRow()
+    const u3 = user()
+    const reason3 = reasoning()
+    const t3 = tool()
+    const resp3 = response()
+
+    const root = siblings([u0, r0, t0, act1, off1, u1, r1, act2, u2, reason2, resp2, done2, off2, u3, reason3, t3, resp3])
+    __test.mutePhaseReplies(root)
+
+    assert.equal(r0.getAttribute('data-orchestrator-muted'), null, 'normal reply before first activation stays visible')
+    assert.equal(t0.getAttribute('data-orchestrator-muted'), null, 'normal tool call before first activation stays visible')
+    assert.equal(r1.getAttribute('data-orchestrator-muted'), null, 'normal reply after switching off stays visible')
+    assert.equal(muted(reason2), true, 'orchestrated reasoning while active stays muted')
+    assert.equal(muted(resp2), true, 'orchestrated reply while active stays muted')
+    assert.equal(reason3.getAttribute('data-orchestrator-muted'), null, 'normal reasoning after done + off stays visible')
+    assert.equal(t3.getAttribute('data-orchestrator-muted'), null, 'normal tool call after done + off stays visible')
+    assert.equal(resp3.getAttribute('data-orchestrator-muted'), null, 'normal reply after done + off stays visible')
   })
 
   it('detects an added transcript row by data attribute alone (no hashed class)', () => {

@@ -1615,6 +1615,42 @@ window.__ModuleLoader__.load({
       },
     }
 
+    /** Boundary marker emitted when Orchestrator turns off (`role: null` / `reason: 'off'`). */
+    const offTimelineDefinition = {
+      kind: 'orchestrator-off',
+      target: 'chat',
+      match(event) {
+        if (event.type !== ROLE_RECORD) return null
+        const data = event.data
+        if (data === null || typeof data !== 'object') return null
+        if (data.role !== null && data.reason !== 'off' && data.reason !== 'model-changed') return null
+        return { id: String(event.seq), role: 'start' }
+      },
+      start(context, match) {
+        return {
+          seq: Number(match.event.seq),
+          time: match.event.time,
+        }
+      },
+      update: (context) => context.state,
+      buildViewNode(context) {
+        if (context.state === undefined) return null
+        return {
+          key: context.key,
+          kind: 'orchestrator-off',
+          id: context.id,
+          target: 'chat',
+          anchorSeq: context.state.seq,
+          location: context.matches.length > 0 ? context.matches[0].location : { kind: 'session' },
+          visibility: 'visible',
+          groupTree: 'turn',
+          data: context.state,
+        }
+      },
+    }
+
+    const OffBoundaryCard = () => null
+
     function renderCardMetrics(phase, phaseSteps, includeSteps, t, className) {
       if (phase === null) return null
       const metrics = []
@@ -2004,9 +2040,10 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
      * `context` / `turn-process` / `turn-tail` are empty or pure metadata and
      * stay untouched, as do the user row and the role rows themselves.
      *
-     * A phase that starts at a user row counts only when a role row exists
-     * later in the transcript: a plain conversation with no orchestrator rows
-     * mutes nothing at all.
+     * A phase that starts at a user row counts only while an orchestrator span
+     * is active (opened by a role row and closed by `orchestrator-off`): normal
+     * turns before first activation or after switching back to a normal model
+     * are never muted.
      * The host folds tool/reasoning rows into a turn's process disclosure
      * (`hidden="until-found"` + `data-turn-process-hidden`) only AFTER the turn
      * ends, so this rule must mark them itself — during a run they are visible.
@@ -2021,6 +2058,7 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
         return typeof row.querySelectorAll === 'function'
           && (row.querySelectorAll('.dsh-orc-card').length > 0 || row.querySelectorAll('.dsh-orc-node').length > 0)
       }
+      const isOffRow = row => flowKindOf(row) === 'orchestrator-off'
       const isUserRow = row => flowKindOf(row) === 'user' || flowKindOf(row) === 'steering'
       /** Rows the status card replaces: replies, reasoning blocks, tool calls. */
       const isPhaseOutput = row => {
@@ -2031,14 +2069,22 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
         const part = row.getAttribute('data-chat-group-part')
         return part === 'response' || part === 'reasoning'
       }
-      const hasAnyRole = rows.some(isRoleRow)
       const boundaries = []
-      rows.forEach((row, index) => { if (isRoleRow(row) || isUserRow(row)) boundaries.push(index) })
+      rows.forEach((row, index) => { if (isRoleRow(row) || isOffRow(row) || isUserRow(row)) boundaries.push(index) })
       const targets = new Set()
+      let orchestratorActive = false
       for (let at = 0; at < boundaries.length; at += 1) {
         const start = boundaries[at]
-        const startIsRole = isRoleRow(rows[start])
-        if (!startIsRole && !hasAnyRole) continue
+        const row = rows[start]
+        if (isOffRow(row)) {
+          orchestratorActive = false
+          continue
+        }
+        if (isRoleRow(row)) {
+          orchestratorActive = true
+        } else if (!orchestratorActive) {
+          continue
+        }
         const end = at + 1 < boundaries.length ? boundaries[at + 1] : rows.length
         for (let index = start + 1; index < end; index += 1) {
           if (isPhaseOutput(rows[index])) targets.add(rows[index])
@@ -2275,32 +2321,63 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
       const t = typeof props.t === 'function' ? props.t : (key) => key
       const hasSessionHook = typeof props.useSession === 'function'
       const session = hasSessionHook ? props.useSession(s => s) : undefined
-      // Subagent sessions never see the switch: the loop is a top-level choice.
-      if (session && (session.origin === 'subagent' || Number(session.delegationDepth) > 0)) return null
+      const hookedSessionId = hasSessionHook
+        ? props.useSession(s => (s && typeof s.sessionId === 'string'
+          ? s.sessionId
+          : (s && typeof s.id === 'string' ? s.id : undefined)))
+        : undefined
+      const sessionId = typeof props.sessionId === 'string' && props.sessionId !== '' ? props.sessionId : hookedSessionId
+      const listedChild = typeof props.useSessions === 'function'
+        ? props.useSessions(state => Boolean(sessionId && state && state.byId && state.byId[sessionId] && state.byId[sessionId].origin === 'subagent'))
+        : false
       const sel = typeof props.useProjection === 'function' ? props.useProjection('modelSelection') : undefined
       const orc = typeof props.useProjection === 'function' ? props.useProjection('orchestrator') : undefined
       const checked = Boolean(sel && sel.next && sel.next.provider === VIRTUAL)
-      const sessionId = hasSessionHook ? props.useSession(s => (s && typeof s.id === 'string' ? s.id : undefined)) : undefined
       const [catalog, setCatalog] = useState(() => (catalogStore !== null ? catalogStore.snapshot() : { status: 'idle', groups: [], error: null }))
       useEffect(() => (catalogStore === null
         ? undefined
         : catalogStore.subscribe(() => { setCatalog(catalogStore.snapshot()) })), [])
       const [busy, setBusy] = useState(false)
+      // Subagent sessions never see the switch: the loop is a top-level choice.
+      const isSubagent = Boolean(
+        listedChild
+        || (session && ((session.subagent !== null && session.subagent !== undefined)
+          || session.origin === 'subagent'
+          || Number(session.delegationDepth) > 0)),
+      )
+      if (isSubagent) return null
+      const locked = Boolean(props.locked)
       const remoteSession = pluginCtx !== null && pluginCtx.remote ? pluginCtx.remote.session : undefined
       const reportFailure = (msg) => {
         if (typeof props.reportFailure === 'function') props.reportFailure(msg)
         else console.warn(msg)
       }
+      const applySelection = async (request) => {
+        const result = await remoteSession.selectModel(request)
+        if (result && typeof result === 'object' && result.ok === false) {
+          const err = result.error
+          const msg = err && typeof err.message === 'string' && err.message !== ''
+            ? err.message
+            : (err && typeof err.code === 'string' ? err.code : 'selectModel failed')
+          reportFailure(t('toggle.failed', { message: msg }))
+          return false
+        }
+        return true
+      }
       const onChange = async (next) => {
-        if (busy) return
+        if (busy || locked) return
         setBusy(true)
         try {
           if (!remoteSession || typeof remoteSession.selectModel !== 'function') {
             reportFailure(t('toggle.failed', { message: 'selectModel unavailable' }))
             return
           }
+          if (typeof sessionId !== 'string' || sessionId === '') {
+            reportFailure(t('toggle.failed', { message: 'sessionId unavailable' }))
+            return
+          }
           if (next) {
-            await remoteSession.selectModel({ sessionId, provider: VIRTUAL, model: 'orchestrator' })
+            await applySelection({ sessionId, provider: VIRTUAL, model: 'orchestrator' })
             return
           }
           const form = pluginCtx !== null ? panelFormOf(pluginCtx) : undefined
@@ -2314,21 +2391,22 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
             reportFailure(t('toggle.restoreMissing'))
             return
           }
-          await remoteSession.selectModel({ sessionId, ...target })
+          await applySelection({ sessionId, ...target })
         } catch (error) {
           reportFailure(t('toggle.failed', { message: String(error && error.message ? error.message : error) }))
         } finally {
           setBusy(false)
         }
       }
+      const disabled = locked || busy
       const control = Switch !== null
-        ? h(Switch, { checked, disabled: busy, 'aria-label': t('toggle.label'), onChange })
+        ? h(Switch, { checked, disabled, label: t('toggle.label'), onChange })
         : h('button', {
           type: 'button',
           role: 'switch',
           className: 'dsh-orc-toggleSwitch',
           'aria-checked': checked ? 'true' : 'false',
-          disabled: busy,
+          disabled,
           onClick: () => { void onChange(!checked) },
         })
       return h('div', { className: 'dsh-orc-toggleRow', role: 'group', 'data-checked': checked ? '1' : '0' },
@@ -2450,6 +2528,7 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
           plannerTimelineDefinition,
           executorTimelineDefinition,
           finalTimelineDefinition,
+          offTimelineDefinition,
         ]
         timelineDefinitions.forEach((definition) => {
           ctx.effect(() => ctx.uiConversation.events.register(definition), `dsh-orchestrator: timeline ${definition.kind}`)
@@ -2458,6 +2537,7 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
           ['orchestrator-planner', OrchestratorPhaseCard],
           ['orchestrator-executor', OrchestratorPhaseCard],
           ['orchestrator-final', FinalReplyCard],
+          ['orchestrator-off', OffBoundaryCard],
         ]
         cardRenderers.forEach(([key, component]) => {
           ctx.effect(() => ctx.slots.inject('conversation.chat.node', () => ctx.slots.register({
@@ -2492,7 +2572,7 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
       inject: ['slots', 'locale', 'remote', 'remote.session', 'uiConversation'],
       apply,
       __test: {
-        NS, ROW_KEY, VIRTUAL, ROLE_RECORD, PHASE_RECORD, LIMITS, DOCK_CSS, TOGGLE_CSS, dictionaries, normalize, routeText, sameRoute, routeReady, validate, diffOps, planSteps, stepChips, stripMarkdownLine, cardOf, mutePhaseReplies, isTranscriptMutation, modelLabel, REASON_KEYS, clockOf, plannerTimelineDefinition, executorTimelineDefinition, finalTimelineDefinition, statusKeyOf, OrchestratorPhaseCard, FinalReplyCard, CardMarkdown,
+        NS, ROW_KEY, VIRTUAL, ROLE_RECORD, PHASE_RECORD, LIMITS, DOCK_CSS, TOGGLE_CSS, dictionaries, normalize, routeText, sameRoute, routeReady, validate, diffOps, planSteps, stepChips, stripMarkdownLine, cardOf, mutePhaseReplies, isTranscriptMutation, modelLabel, REASON_KEYS, clockOf, plannerTimelineDefinition, executorTimelineDefinition, finalTimelineDefinition, offTimelineDefinition, OffBoundaryCard, statusKeyOf, OrchestratorPhaseCard, FinalReplyCard, CardMarkdown,
         activityOf, sessionActivityOf, sessionTodosOf, selectionPartsOf, dockTaskBadgeOf, phaseOf, toolPairs, mutedSummaries, MUTED_LIMIT, MUTED_CHARS,
         effortIds, modelOf, createCatalog, scopedOf, overridesOf, applied, workspaceOps, leafAt, LEAF_PATHS, GLOBAL_SCOPE,
         OrchestratorToggle, toggleTargetOf,
