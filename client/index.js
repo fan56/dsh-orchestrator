@@ -23,10 +23,14 @@ window.__ModuleLoader__.load({
     const h = React.createElement
     const { useEffect, useMemo, useState } = React
     let MarkdownText = null
+    let Switch = null
     try {
       const uiPrimitives = require('@deepseek-ai/dsh-client-ui-primitives')
       if (uiPrimitives && typeof uiPrimitives.MarkdownText === 'function' || (uiPrimitives && typeof uiPrimitives.MarkdownText === 'object' && uiPrimitives.MarkdownText !== null)) {
         MarkdownText = uiPrimitives.MarkdownText
+      }
+      if (uiPrimitives && typeof uiPrimitives.Switch === 'function') {
+        Switch = uiPrimitives.Switch
       }
     } catch (_missingPrimitives) { /* unit tests run without web-frontend primitives */ }
 
@@ -207,6 +211,10 @@ window.__ModuleLoader__.load({
         dockThinkDefault: '默认',
         dockSessionActivityTitle: '当前会话汇总',
         dockSessionActivityTotal: '工具 {commands} · 失败 {failures} · 步骤 {steps} · 思考块 {blocks}',
+        'toggle.label': '启用 Orchestrator',
+        'toggle.description': 'planner → executor → review 循环；模型行会变为 Orchestrator。',
+        'toggle.failed': '开启失败：{message}',
+        'toggle.restoreMissing': '回滚目标已不在可用模型中，请手动选择模型',
       },
       en: {
         panelLabel: 'Orchestrator',
@@ -353,6 +361,10 @@ window.__ModuleLoader__.load({
         dockThinkDefault: 'default',
         dockSessionActivityTitle: 'Session totals',
         dockSessionActivityTotal: '{commands} tools · {failures} failed · {steps} steps · {blocks} thinking blocks',
+        'toggle.label': 'Enable Orchestrator',
+        'toggle.description': 'Planner → executor → review loop; the model badge becomes Orchestrator.',
+        'toggle.failed': 'Could not enable: {message}',
+        'toggle.restoreMissing': 'The previous model is no longer available; pick a model manually.',
       },
     }
 
@@ -1162,6 +1174,7 @@ window.__ModuleLoader__.load({
     // The route page also renders the summary view; both share the module's one
     // catalog store, loaded on apply and refreshed on Host model events.
     let catalogStore = null
+    let pluginCtx = null
     // Registered workspaces, shared by every surface that offers a scope.
     let workspaceStore = null
 
@@ -1948,6 +1961,29 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
       document.head.appendChild(tag)
     }
 
+    /** Stylesheet of the model-menu toggle row (only host alias/radius tokens). */
+    const TOGGLE_CSS = `
+.dsh-orc-toggleRow{display:flex;align-items:center;min-height:34px;padding:0 8px;gap:16px;border-radius:var(--dsw-radius-md);font-size:13px;color:var(--dsw-alias-label-primary)}
+.dsh-orc-toggleLabel{flex:1 1 0%;min-width:0;display:inline-flex;align-items:center;gap:6px}
+.dsh-orc-toggleHint{color:var(--dsw-alias-label-secondary);cursor:help}
+.dsh-orc-toggleSwitch{position:relative;width:36px;height:20px;border-radius:999px;border:none;background:var(--dsw-alias-fill-secondary);cursor:pointer;padding:0;transition:background .15s ease;flex:none}
+.dsh-orc-toggleSwitch[aria-checked="true"]{background:var(--dsw-alias-brand-primary)}
+.dsh-orc-toggleSwitch::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--dsw-alias-label-primary-foreground);transition:transform .15s ease}
+.dsh-orc-toggleSwitch[aria-checked="true"]::after{transform:translateX(16px)}
+.dsh-orc-toggleSwitch:disabled{cursor:default;opacity:.5}
+@media (prefers-reduced-motion:reduce){.dsh-orc-toggleSwitch,.dsh-orc-toggleSwitch::after{transition:none}}
+`
+
+    /** Inject the toggle stylesheet once. */
+    function ensureToggleCss() {
+      if (typeof document === 'undefined') return
+      if (document.querySelector('style[data-dsh-orchestrator-toggle]') !== null) return
+      const tag = document.createElement('style')
+      tag.setAttribute('data-dsh-orchestrator-toggle', '')
+      tag.textContent = TOGGLE_CSS
+      document.head.appendChild(tag)
+    }
+
     /** `data-chat-flow-kind` of a row, or null. */
     function flowKindOf(row) {
       return typeof row.getAttribute === 'function' ? row.getAttribute('data-chat-flow-kind') : null
@@ -2194,8 +2230,116 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
             thinkText))))
     }
 
+    // ---------------------------------------------------------------- model-menu toggle
+
+    /**
+     * The Host mirror of this entry's writable config, wrapped: the sidebar
+     * panel and the model-menu toggle both read the same `configForms` entry
+     * the Plugins row page is handed. Module-level because the toggle renders
+     * outside `apply`'s scope; `pluginCtx` carries the context in.
+     */
+    function panelFormOf(ctx) {
+      const forms = typeof ctx.get === 'function' ? ctx.get('configForms') : undefined
+      const form = forms && typeof forms.get === 'function' ? forms.get(ENTRY_ID) : undefined
+      if (!form) return undefined
+      return {
+        getSnapshot: () => form.getSnapshot(),
+        subscribe: (listener) => form.subscribe(listener),
+        mutate: (ops, revision) => form.mutate(ops, revision),
+      }
+    }
+
+    /**
+     * The route an uncheck hands back: the selection the loop replaced when it
+     * took over, or the configured planner route when there is none (older
+     * logs, or the loop never replaced a real route). Same shape either way;
+     * an empty effort drops the `reasoningEffort` key.
+     */
+    function toggleTargetOf(orc, plannerRoute) {
+      const shape = (route) => {
+        const provider = route && typeof route.provider === 'string' ? route.provider : ''
+        const model = route && typeof route.model === 'string' ? route.model : ''
+        if (provider === '' || model === '') return undefined
+        const effort = route && typeof route.reasoningEffort === 'string' ? route.reasoningEffort : ''
+        return { provider, model, ...(effort === '' ? {} : { reasoningEffort: effort }) }
+      }
+      const restore = orc && typeof orc === 'object' ? orc.restore : undefined
+      return (restore !== null && typeof restore === 'object' && shape(restore) !== undefined)
+        ? shape(restore)
+        : shape(plannerRoute)
+    }
+
+    /** One model-menu row: the label + hint and the loop switch (or a fallback button). */
+    function OrchestratorToggle(props) {
+      ensureToggleCss()
+      const t = typeof props.t === 'function' ? props.t : (key) => key
+      const hasSessionHook = typeof props.useSession === 'function'
+      const session = hasSessionHook ? props.useSession(s => s) : undefined
+      // Subagent sessions never see the switch: the loop is a top-level choice.
+      if (session && (session.origin === 'subagent' || Number(session.delegationDepth) > 0)) return null
+      const sel = typeof props.useProjection === 'function' ? props.useProjection('modelSelection') : undefined
+      const orc = typeof props.useProjection === 'function' ? props.useProjection('orchestrator') : undefined
+      const checked = Boolean(sel && sel.next && sel.next.provider === VIRTUAL)
+      const sessionId = hasSessionHook ? props.useSession(s => (s && typeof s.id === 'string' ? s.id : undefined)) : undefined
+      const [catalog, setCatalog] = useState(() => (catalogStore !== null ? catalogStore.snapshot() : { status: 'idle', groups: [], error: null }))
+      useEffect(() => (catalogStore === null
+        ? undefined
+        : catalogStore.subscribe(() => { setCatalog(catalogStore.snapshot()) })), [])
+      const [busy, setBusy] = useState(false)
+      const remoteSession = pluginCtx !== null && pluginCtx.remote ? pluginCtx.remote.session : undefined
+      const reportFailure = (msg) => {
+        if (typeof props.reportFailure === 'function') props.reportFailure(msg)
+        else console.warn(msg)
+      }
+      const onChange = async (next) => {
+        if (busy) return
+        setBusy(true)
+        try {
+          if (!remoteSession || typeof remoteSession.selectModel !== 'function') {
+            reportFailure(t('toggle.failed', { message: 'selectModel unavailable' }))
+            return
+          }
+          if (next) {
+            await remoteSession.selectModel({ sessionId, provider: VIRTUAL, model: 'orchestrator' })
+            return
+          }
+          const form = pluginCtx !== null ? panelFormOf(pluginCtx) : undefined
+          const plannerRoute = form ? normalize(form.getSnapshot().value).planner : { provider: '', model: '', effort: '' }
+          const target = toggleTargetOf(orc, plannerRoute)
+          const groups = catalog !== null && Array.isArray(catalog.groups) ? catalog.groups : []
+          if (target === undefined
+            || target.provider === ''
+            || target.model === ''
+            || modelOf(groups, target.provider, target.model) === undefined) {
+            reportFailure(t('toggle.restoreMissing'))
+            return
+          }
+          await remoteSession.selectModel({ sessionId, ...target })
+        } catch (error) {
+          reportFailure(t('toggle.failed', { message: String(error && error.message ? error.message : error) }))
+        } finally {
+          setBusy(false)
+        }
+      }
+      const control = Switch !== null
+        ? h(Switch, { checked, disabled: busy, 'aria-label': t('toggle.label'), onChange })
+        : h('button', {
+          type: 'button',
+          role: 'switch',
+          className: 'dsh-orc-toggleSwitch',
+          'aria-checked': checked ? 'true' : 'false',
+          disabled: busy,
+          onClick: () => { void onChange(!checked) },
+        })
+      return h('div', { className: 'dsh-orc-toggleRow', role: 'group', 'data-checked': checked ? '1' : '0' },
+        h('span', { className: 'dsh-orc-toggleLabel' }, t('toggle.label'),
+          h('span', { className: 'dsh-orc-toggleHint', title: t('toggle.description') }, 'ⓘ')),
+        control)
+    }
+
 
     function apply(ctx) {
+      pluginCtx = ctx
       ctx.effect(() => ctx.locale.register(NS, dictionaries), 'dsh-orchestrator: dictionaries')
 
       const loadCatalog = async () => {
@@ -2243,19 +2387,7 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
 
       // The sidebar panel reads the Host mirror through the settings service
       // instead of the Plugins page shell: the same `configForms` entry the row
-      // page is handed. Resolved lazily so a deployment that never provides
-      // ui-settings keeps this half alive and only the panel shows as
-      // unavailable.
-      const panelForm = () => {
-        const forms = typeof ctx.get === 'function' ? ctx.get('configForms') : undefined
-        const form = forms && typeof forms.get === 'function' ? forms.get(ENTRY_ID) : undefined
-        if (!form) return undefined
-        return {
-          getSnapshot: () => form.getSnapshot(),
-          subscribe: (listener) => form.subscribe(listener),
-          mutate: (ops, revision) => form.mutate(ops, revision),
-        }
-      }
+      // page is handed (see `panelFormOf` below).
 
       ctx.effect(() => ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
         name: 'plugins.row.config',
@@ -2271,7 +2403,7 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
           name: 'main',
           key: PANEL_ID,
           locale: NS,
-          inject: () => ({ orchestratorForm: panelForm() }),
+          inject: () => ({ orchestratorForm: panelFormOf(ctx) }),
         }, OrchestratorPanel)
       }), 'dsh-orchestrator: settings panel')
 
@@ -2345,15 +2477,25 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
         order: 15,
         locale: NS,
       }, OrchestratorDock)), 'dsh-orchestrator: orchestrator dock')
+
+      // The model-menu toggle row: one switch under the team toggle that flips
+      // the session onto the virtual route and back without sending a message.
+      ctx.effect(() => ctx.slots.inject('conversation.input.model.options', () => ctx.slots.register({
+        name: 'conversation.input.model.options',
+        id: 'orchestrator',
+        order: 20,
+        locale: NS,
+      }, OrchestratorToggle)), 'dsh-orchestrator: model-menu toggle')
     }
 
     return {
       inject: ['slots', 'locale', 'remote', 'remote.session', 'uiConversation'],
       apply,
       __test: {
-        NS, ROW_KEY, VIRTUAL, ROLE_RECORD, PHASE_RECORD, LIMITS, DOCK_CSS, dictionaries, normalize, routeText, sameRoute, routeReady, validate, diffOps, planSteps, stepChips, stripMarkdownLine, cardOf, mutePhaseReplies, isTranscriptMutation, modelLabel, REASON_KEYS, clockOf, plannerTimelineDefinition, executorTimelineDefinition, finalTimelineDefinition, statusKeyOf, OrchestratorPhaseCard, FinalReplyCard, CardMarkdown,
+        NS, ROW_KEY, VIRTUAL, ROLE_RECORD, PHASE_RECORD, LIMITS, DOCK_CSS, TOGGLE_CSS, dictionaries, normalize, routeText, sameRoute, routeReady, validate, diffOps, planSteps, stepChips, stripMarkdownLine, cardOf, mutePhaseReplies, isTranscriptMutation, modelLabel, REASON_KEYS, clockOf, plannerTimelineDefinition, executorTimelineDefinition, finalTimelineDefinition, statusKeyOf, OrchestratorPhaseCard, FinalReplyCard, CardMarkdown,
         activityOf, sessionActivityOf, sessionTodosOf, selectionPartsOf, dockTaskBadgeOf, phaseOf, toolPairs, mutedSummaries, MUTED_LIMIT, MUTED_CHARS,
         effortIds, modelOf, createCatalog, scopedOf, overridesOf, applied, workspaceOps, leafAt, LEAF_PATHS, GLOBAL_SCOPE,
+        OrchestratorToggle, toggleTargetOf,
       },
     }
   },

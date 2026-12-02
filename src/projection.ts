@@ -88,6 +88,7 @@ const roleUnitStateObject = z.object({
   reviewRound: z.number().int().nonnegative(),
   prev: z.enum(['planner', 'executor']).nullable(),
   selection: selectionSchema.nullable(),
+  restore: selectionSchema.nullable(),
   consecutiveFailures: z.number().int().nonnegative(),
   executorSteps: z.number().int().nonnegative(),
   turnSteps: z.number().int().nonnegative(),
@@ -461,6 +462,7 @@ function sameView(left: OrchestratorView, right: OrchestratorView): boolean {
     && sameActivity(left.sessionActivity, right.sessionActivity)
     && sameTodos(left.sessionTodos, right.sessionTodos)
     && sameSelection(left.selection, right.selection)
+    && sameSelection(left.restore, right.restore)
     && sameCard(left.activeCard, right.activeCard)
     && left.history.length === right.history.length
     && left.history.every((entry, index) => {
@@ -481,7 +483,10 @@ export function orchestratorView(state: RoleUnitState): OrchestratorView {
 
 export const roleProjectionDefinition = {
   key: 'orchestrator',
-  stateVersion: 7,
+  // 7 → 8: `restore` joined the state; v7 checkpoints fail the new schema and
+  // are discarded, so cold reads replay the log instead (a fresh activation
+  // rewrites `restore` on the next `activate` record).
+  stateVersion: 8,
   stateSchema: roleUnitStateSchema,
   /**
    * Publish the fold to the client. Without `wire` the unit is host-only: the
@@ -501,6 +506,7 @@ export const roleProjectionDefinition = {
     reviewRound: 0,
     prev: null,
     selection: null,
+    restore: null,
     consecutiveFailures: 0,
     executorSteps: 0,
     turnSteps: 0,
@@ -561,6 +567,9 @@ export const roleProjectionDefinition = {
         reviewRound: record.reviewRound,
         prev: record.prev,
         selection: record.selection,
+        // Optional on the wire (older logs predate it): an absent field folds
+        // to `null` so the toggle's uncheck falls back to the planner route.
+        restore: record.restore ?? null,
         consecutiveFailures: 0,
         executorSteps: 0,
         turnSteps: resetActivity ? 0 : state.turnSteps,
@@ -803,6 +812,10 @@ export const roleEventSchema = z.object({
   reviewRound: z.number().int().nonnegative(),
   prev: z.enum(['planner', 'executor']).nullable(),
   selection: selectionSchema.nullable(),
+  // Optional: records written before v8 carry no restore snapshot, and the
+  // fold must accept them unchanged (the toggle then falls back to the
+  // planner route on uncheck).
+  restore: selectionSchema.nullable().optional(),
   // Optional: records written before v4 carry no phase snapshot, and the fold
   // must accept them unchanged (the client card simply renders no metrics).
   phase: activitySchema.optional(),
@@ -837,7 +850,7 @@ export function roleEvent(
   state: RoleUnitState,
   role: Role | null,
   reason: RoleEvent['reason'],
-  patch: Partial<Pick<RoleEvent, 'plan' | 'planTruncated' | 'notes' | 'selection' | 'summary'>> = {},
+  patch: Partial<Pick<RoleEvent, 'plan' | 'planTruncated' | 'notes' | 'selection' | 'restore' | 'summary'>> = {},
 ): RoleEvent {
   const plan = patch.plan === undefined ? state.plan : patch.plan
   const planTruncated = patch.planTruncated ?? (plan === state.plan ? state.planTruncated : undefined)
@@ -861,6 +874,7 @@ export function roleEvent(
     reviewRound: reset ? 0 : reason === 'handoff' ? nextReviewRound(state) : state.reviewRound,
     prev: state.role,
     selection: patch.selection === undefined ? state.selection : patch.selection,
+    restore: patch.restore === undefined ? state.restore : patch.restore,
     ...(patch.summary === undefined ? {} : { summary: patch.summary }),
     ...(closedCard === undefined ? {} : { closedCard }),
     // Freeze the closing phase's counters (or the whole turn's totals for

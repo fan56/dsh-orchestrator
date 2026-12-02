@@ -9,7 +9,7 @@ An agy-style **planner → executor → review** loop for DeepSeek Harness, impl
 - **planner** — plans and reviews; it does not run the work (a capability allowlist is enforced at `tools/pre-execute`): reads files/web/sessions/memory, inspects the repo with `git_inspect`, may write long-term memory (`topic_save` / `topic_observe`), but shell, file writes, and agent dispatch are denied; then it answers the user or sends the work back with notes.
 - **executor** — a second model that carries the plan out, verifies it, and stops with a no-tool-call message; that hands control back to the planner for review.
 
-Activation is always explicit: pick **Orchestrator** in the model picker, or run `/orchestrator on`.
+Activation is always explicit: pick **Orchestrator** in the model picker, run `/orchestrator on`, or flip **Enable Orchestrator** in the session's model menu; unchecking it returns to the model that was selected before.
 
 ![Executor phase: the plan's todos, tool calls, and the one-line dock](docs/screenshots/orchestrator-2.png)
 

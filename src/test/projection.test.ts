@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import { isExecutorFailure, nextReviewRound, phaseDataOf, planTodosOf, roleDataOf, roleEvent, roleProjectionDefinition, sameSelection, summarizeToolCall } from '../projection.js'
+import { isExecutorFailure, nextReviewRound, phaseDataOf, planTodosOf, roleDataOf, roleEvent, roleEventSchema, roleProjectionDefinition, sameSelection, summarizeToolCall } from '../projection.js'
 import { PHASE_REPLIES_CAP, PHASE_RECORD, ROLE_RECORD, SUMMARY_MAX_CHARS, TOOL_CONTENT_MAX_CHARS } from '../types.js'
 import { formatSummary } from '../index.js'
 import { NOTICES } from '../prompts.js'
@@ -467,8 +467,8 @@ test('an abort while the loop is inactive (no plan) never reaches the guard pred
   assert.equal(emitsDone, false, 'no plan → no completion card on abort')
 })
 
-test('v7 activeCard & whole-session fields track latestTool, asks, todos, replies, running, and session totals', () => {
-  assert.equal(roleProjectionDefinition.stateVersion, 7)
+test('v8 activeCard & whole-session fields track latestTool, asks, todos, replies, running, and session totals', () => {
+  assert.equal(roleProjectionDefinition.stateVersion, 8)
   const initState = roleProjectionDefinition.init({} as never, 0 as never)
   assert.equal(initState.activeCard, null)
   assert.equal(initState.sessionSteps, 0)
@@ -646,4 +646,41 @@ test('whole-session fields accumulate across turns and roles, while sessionTodos
   assert.deepEqual(state.sessionTodos, [])
   assert.equal(state.sessionSteps, 4)
   assert.equal(state.sessionActivity.toolCalls, 3)
+})
+
+test('an activate record with restore snapshots the replaced selection into the fold', () => {
+  const restore = { provider: 'p', model: 'before' }
+  const event = roleEvent(state0, 'planner', 'activate', { plan: null, notes: null, selection: PLANNER, restore })
+  assert.deepEqual(event.restore, restore)
+  const state = fold([roleEv(event)])
+  assert.deepEqual(state.restore, restore)
+  // The view publishes restore to the client (the toggle reads it)
+  assert.deepEqual(roleProjectionDefinition.wire.view(state).restore, restore)
+})
+
+test('an activate record without restore folds to null (older logs) and parses cleanly', () => {
+  const event = roleEvent(state0, 'planner', 'activate', { plan: null, notes: null, selection: PLANNER })
+  const state = fold([roleEv(event)])
+  assert.equal(state.restore, null)
+  const parsed = roleEventSchema.safeParse(event)
+  assert.equal(parsed.success, true)
+})
+
+test('roleEventSchema rejects a restore whose provider is not a string', () => {
+  const parsed = roleEventSchema.safeParse({
+    role: 'planner', reason: 'activate', plan: null, notes: null,
+    reviewRound: 0, prev: null, selection: PLANNER, restore: { provider: 1, model: 'm' },
+  })
+  assert.equal(parsed.success, false)
+})
+
+test('restore carries through handoff and review transitions unchanged', () => {
+  const restore = { provider: 'p', model: 'before' }
+  let state = fold([roleEv(roleEvent(state0, 'planner', 'activate', { plan: null, notes: null, selection: PLANNER, restore }))])
+  const handoff = roleEvent(state, 'executor', 'handoff', { plan: '# P', selection: EXECUTOR })
+  assert.deepEqual(handoff.restore, restore)
+  state = fold([roleEv(handoff)], state)
+  assert.deepEqual(state.restore, restore)
+  const review = roleEvent(state, 'planner', 'review', { selection: PLANNER })
+  assert.deepEqual(review.restore, restore)
 })

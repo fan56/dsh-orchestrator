@@ -57,6 +57,9 @@ interface Mod {
     OrchestratorPhaseCard: (props: { t: Translate, node: { data: unknown }, useProjection?: (name: string) => unknown }) => unknown
     FinalReplyCard: (props: { t: Translate, node: { data: unknown } }) => unknown
     CardMarkdown: (props: { t: Translate, text: unknown, variant?: string }) => unknown
+    OrchestratorToggle: (props: Record<string, unknown>) => unknown
+    TOGGLE_CSS: string
+    toggleTargetOf: (orc: unknown, plannerRoute: unknown) => { provider: string, model: string, reasoningEffort?: string } | undefined
     plannerTimelineDefinition: PhaseTimelineDefinition
     executorTimelineDefinition: PhaseTimelineDefinition
     finalTimelineDefinition: {
@@ -148,8 +151,10 @@ function loadClient(opts: { MarkdownText?: unknown } = {}): { mod: Mod, id: stri
   assert.ok(captured, 'client module must register itself with the module loader')
   const mod = captured.factory((id: string) => {
     if (id === 'react') return react
-    if (id === '@deepseek-ai/dsh-client-ui-primitives' && opts.MarkdownText !== undefined) {
-      return { MarkdownText: opts.MarkdownText }
+    if (id === '@deepseek-ai/dsh-client-ui-primitives') {
+      // The bundle reads MarkdownText and Switch off this module; the tests run
+      // against the no-primitives fallback path unless MarkdownText is given.
+      return opts.MarkdownText !== undefined ? { MarkdownText: opts.MarkdownText } : {}
     }
     throw new Error(`unexpected require(${id})`)
   })
@@ -157,12 +162,13 @@ function loadClient(opts: { MarkdownText?: unknown } = {}): { mod: Mod, id: stri
 }
 
 /** A context whose every effect runs immediately and whose registrations are recorded. */
-function fakeContext(services: { configForms?: { get: (entryId: string) => unknown }, uiConversation?: boolean } = {}) {
+function fakeContext(services: { configForms?: { get: (entryId: string) => unknown }, uiConversation?: boolean, catalogGroups?: unknown[] } = {}) {
   const registrations: { options: Record<string, unknown>, Component: unknown }[] = []
   const injects: string[] = []
   const locales: string[] = []
   const events: string[] = []
   const registeredDefinitions: unknown[] = []
+  const selectModelCalls: Record<string, unknown>[] = []
   const ctx = {
     locale: {
       bind: (ns: string) => {
@@ -179,7 +185,10 @@ function fakeContext(services: { configForms?: { get: (entryId: string) => unkno
         events.push(event)
         return () => {}
       },
-      session: { modelCatalog: async () => ({ ok: true, value: { groups: [], failures: [] } }) },
+      session: {
+        modelCatalog: async () => ({ ok: true, value: { groups: services.catalogGroups ?? [], failures: [] } }),
+        selectModel: async (req: Record<string, unknown>) => { selectModelCalls.push(req); return { ok: true } },
+      },
     },
     on: (event: string) => {
       events.push(event)
@@ -212,7 +221,7 @@ function fakeContext(services: { configForms?: { get: (entryId: string) => unkno
       return typeof disposer === 'function' ? disposer : () => {}
     },
   }
-  return { ctx, registrations, injects, locales, events, registeredDefinitions }
+  return { ctx, registrations, injects, locales, events, registeredDefinitions, selectModelCalls }
 }
 
 const route = (provider: string, model: string, effort = ''): Route => ({ provider, model, effort })
@@ -239,7 +248,7 @@ describe('client bundle contract', () => {
     const { ctx, registrations, locales } = fakeContext()
     mod.apply(ctx)
     assert.deepEqual(locales, ['dshOrchestrator'])
-    assert.equal(registrations.length, 7)
+    assert.equal(registrations.length, 8)
     assert.equal(registrations[0]?.options.name, 'plugins.row.config')
     assert.equal(registrations[0]?.options.key, ROW_KEY)
     assert.equal(registrations[0]?.options.key, `${'@aiwayds/dsh-orchestrator'}#${'dsh-orchestrator'}`)
@@ -424,7 +433,7 @@ describe('sidebar panel', () => {
 
   it('adds one sidebar entry that opens the main panel of the same id', () => {
     const { injects, panel, entry, injected } = registered()
-    assert.deepEqual([...new Set(injects)].sort(), ['conversation.chat.node', 'conversation.input.dock', 'main', 'plugins.row.config', 'sidebar.panellist'])
+    assert.deepEqual([...new Set(injects)].sort(), ['conversation.chat.node', 'conversation.input.dock', 'conversation.input.model.options', 'main', 'plugins.row.config', 'sidebar.panellist'])
     assert.equal(panel?.options.key, 'orchestrator')
     assert.equal(entry?.options.id, 'orchestrator')
     assert.equal(typeof entry?.Component, 'function')
@@ -445,6 +454,126 @@ describe('sidebar panel', () => {
     assert.equal(asked, 'dsh-orchestrator')
     assert.deepEqual(face.getSnapshot(), { status: 'ready', value: {}, revision: 1, writable: true })
     assert.equal(typeof face.mutate, 'function')
+  })
+})
+
+describe('model-menu toggle', () => {
+  const groups = [{
+    id: 'p',
+    name: 'P',
+    models: [{ id: 'm', name: 'M', reasoning: { efforts: [{ id: 'low', name: 'Low' }] } }],
+  }]
+
+  /** Render the toggle row against one projection state + optional session. */
+  const renderToggle = async (
+    projections: { modelSelection?: unknown, orchestrator?: unknown },
+    opts: {
+      session?: Record<string, unknown>
+      reportFailure?: (msg: string) => void
+      configForms?: { get: (entryId: string) => unknown }
+      catalogGroups?: unknown[]
+    } = {},
+  ) => {
+    resetFakeState()
+    const { ctx, registrations, selectModelCalls } = fakeContext({ configForms: opts.configForms, catalogGroups: opts.catalogGroups })
+    mod.apply(ctx)
+    // `catalogStore.refresh()` resolves a tick after `apply`: let it land so the
+    // component's initial `useState` snapshot sees the catalog the onChange path
+    // will read.
+    await new Promise(resolve => setImmediate(resolve))
+    const entry = registrations.find(item => item.options.name === 'conversation.input.model.options')
+    const element = renderWithState(() => (entry?.Component as (props: Record<string, unknown>) => unknown)({
+      t,
+      ...(opts.session === undefined ? {} : { useSession: (selector: (s: Record<string, unknown>) => unknown) => selector(opts.session!) }),
+      useProjection: (name: string) => (name === 'modelSelection' ? projections.modelSelection : projections.orchestrator),
+      ...(opts.reportFailure === undefined ? {} : { reportFailure: opts.reportFailure }),
+    }))
+    return { element, selectModelCalls }
+  }
+
+  it('registers the conversation.input.model.options slot with the orchestrator id', () => {
+    const { ctx, registrations, injects } = fakeContext()
+    mod.apply(ctx)
+    const entry = registrations.find(item => item.options.name === 'conversation.input.model.options')
+    assert.equal(entry?.options.id, 'orchestrator')
+    assert.equal(entry?.options.order, 20)
+    assert.equal(entry?.options.locale, __test.NS)
+    assert.ok(injects.includes('conversation.input.model.options'))
+  })
+
+  it('derives checked from the model selection (virtual route = on)', async () => {
+    const on = await renderToggle({ modelSelection: { next: { provider: __test.VIRTUAL, model: 'orchestrator' } }, orchestrator: { role: 'planner' } })
+    assert.equal(propsOf(on.element, 'dsh-orc-toggleRow')[0]?.['data-checked'], '1')
+    const off = await renderToggle({ modelSelection: { next: { provider: 'p', model: 'm' } }, orchestrator: null })
+    assert.equal(propsOf(off.element, 'dsh-orc-toggleRow')[0]?.['data-checked'], '0')
+    const absent = await renderToggle({}, {})
+    assert.equal(propsOf(absent.element, 'dsh-orc-toggleRow')[0]?.['data-checked'], '0')
+  })
+
+  it('checking calls selectModel with the virtual route and the session id', async () => {
+    const { element, selectModelCalls } = await renderToggle(
+      { modelSelection: { next: { provider: 'p', model: 'm' } }, orchestrator: null },
+      { session: { id: 's1', running: false } },
+    )
+    const button = propsOf(element, 'dsh-orc-toggleSwitch')[0]
+    assert.equal(button?.type, 'button', 'tests run without host primitives, so the fallback button renders')
+    ;(button?.onClick as () => void)()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(selectModelCalls, [{ sessionId: 's1', provider: __test.VIRTUAL, model: 'orchestrator' }])
+  })
+
+  it('unchecking restores the selection the loop replaced when the catalog still has it', async () => {
+    const form = { getSnapshot: () => ({ status: 'ready', value: {}, revision: 1, writable: true }) }
+    const { element, selectModelCalls } = await renderToggle(
+      { modelSelection: { next: { provider: __test.VIRTUAL, model: 'orchestrator' } }, orchestrator: { role: 'planner', restore: { provider: 'p', model: 'm' } } },
+      { session: { id: 's2', running: false }, configForms: { get: () => form }, catalogGroups: groups },
+    )
+    const button = propsOf(element, 'dsh-orc-toggleSwitch')[0]
+    ;(button?.onClick as () => void)()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(selectModelCalls, [{ sessionId: 's2', provider: 'p', model: 'm' }])
+  })
+
+  it('unchecking without an available restore target reports restoreMissing and changes nothing', async () => {
+    const failures: string[] = []
+    const { element, selectModelCalls } = await renderToggle(
+      { modelSelection: { next: { provider: __test.VIRTUAL, model: 'orchestrator' } }, orchestrator: { role: 'planner', restore: { provider: 'gone', model: 'nope' } } },
+      { session: { id: 's3', running: false }, reportFailure: msg => failures.push(msg) },
+    )
+    const button = propsOf(element, 'dsh-orc-toggleSwitch')[0]
+    ;(button?.onClick as () => void)()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(selectModelCalls, [])
+    assert.equal(failures.length, 1)
+    assert.ok(failures[0]?.includes('toggle.restoreMissing'))
+  })
+
+  it('renders nothing for subagent sessions', async () => {
+    const sub = await renderToggle({}, { session: { id: 's4', origin: 'subagent', delegationDepth: 0 } })
+    assert.equal(sub.element, null)
+    const deep = await renderToggle({}, { session: { id: 's5', delegationDepth: 1 } })
+    assert.equal(deep.element, null)
+    const top = await renderToggle({}, { session: { id: 's6', origin: 'user', delegationDepth: 0 } })
+    assert.notEqual(top.element, null)
+  })
+
+  it('toggleTargetOf prefers a complete restore and falls back to the planner route', () => {
+    const planner = { provider: 'p', model: 'm' }
+    assert.deepEqual(__test.toggleTargetOf({ restore: { provider: 'a', model: 'b' } }, planner), { provider: 'a', model: 'b' })
+    assert.deepEqual(__test.toggleTargetOf({ restore: null }, planner), planner)
+    assert.deepEqual(
+      __test.toggleTargetOf({ restore: { provider: 'a', model: 'b', reasoningEffort: 'low' } }, planner),
+      { provider: 'a', model: 'b', reasoningEffort: 'low' },
+    )
+    // An incomplete restore (empty model) falls back too
+    assert.deepEqual(__test.toggleTargetOf({ restore: { provider: 'a', model: '' } }, planner), planner)
+  })
+
+  it('both locales carry the four toggle keys', () => {
+    for (const key of ['toggle.label', 'toggle.description', 'toggle.failed', 'toggle.restoreMissing']) {
+      assert.ok(key in (__test.dictionaries.en ?? {}), `missing en key ${key}`)
+      assert.ok(key in (__test.dictionaries.zh ?? {}), `missing zh key ${key}`)
+    }
   })
 })
 

@@ -97,6 +97,15 @@ export interface RoleEvent {
   /** Model the role runs on; `null` while inactive. */
   selection: RoleSelection | null
   /**
+   * Model selection the loop replaced when it took over, so the model-menu
+   * toggle can hand it back on uncheck. `null` when there was no real route
+   * to restore (the session already ran the virtual route, or a fresh
+   * session whose default is the loop). Optional because older logs predate
+   * it; an absent `restore` folds to `null`, and the client then falls back
+   * to the configured planner route.
+   */
+  restore?: RoleSelection | null
+  /**
    * Counters of the phase this record CLOSES (the `prev` role's work), frozen
    * at the moment of the switch. Optional because older logs predate it; an
    * absent `phase` simply means the card carries no metrics row.
@@ -177,6 +186,12 @@ export interface RoleUnitState extends RoleEvent {
   sessionTodos: PhaseTodoItem[]
   /** Live turn running flag between `turn/start` and `turn/end`. */
   running: boolean
+  /**
+   * Required face of `RoleEvent.restore`: the selection the loop replaced on
+   * take-over, carried through transitions so the model-menu toggle can hand
+   * it back. Older logs fold to `null`.
+   */
+  restore: RoleSelection | null
 }
 
 /**

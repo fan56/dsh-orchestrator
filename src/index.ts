@@ -251,6 +251,8 @@ export default class Orchestrator extends Service {
    * write in the same assistant message would otherwise pass).
    */
   private readonly stepRole = new WeakMap<Session, Role | null>()
+  /** Previous `model/selection` per session, kept so an activation can record what the loop replaced. */
+  private readonly lastSelection = new WeakMap<Session, ModelSelection>()
 
   constructor(ctx: Context, config: OrchestratorConfig = Config({})) {
     super(ctx, 'orchestrator')
@@ -318,6 +320,32 @@ export default class Orchestrator extends Service {
         ctx.logger.warn('dsh-orchestrator: step-boundary check failed: %o', error)
         return decision
       }
+    })
+
+    // Instant activation from the model-menu toggle: the toggle and the picker
+    // both commit through `session.selectModel`, whose only host-side effect is
+    // a `model/selection` append. The pre-step rules would otherwise wait for
+    // the user's next message before the loop actually turned on (or off).
+    // Listeners run inside the append publication, so a role append here would
+    // trip the session's reenter guard — defer to a microtask.
+    ctx.on('session/event', (session, event) => {
+      if (event.type !== 'model/selection') return
+      if (depthOf(session) !== 0) return
+      const selection = event.data
+      // The selection the loop replaced: `agent.model.current()` is already the
+      // virtual route by the time the microtask runs, so the previous entry is
+      // the only record of what the toggle must hand back on uncheck.
+      const previous = this.lastSelection.get(session)
+      this.lastSelection.set(session, selection)
+      queueMicrotask(() => {
+        try {
+          const agent = ctx.agents.get(session.header.id)
+          if (agent === undefined) return // the pre-step path still applies it
+          this.atSelectionChanged(agent, selection, previous)
+        } catch (error: unknown) {
+          ctx.logger.warn('dsh-orchestrator: selection-change handling failed: %o', error)
+        }
+      })
     })
 
     ctx.on('agent/turn-stopping', ({ agent, signal }) => {
@@ -664,8 +692,13 @@ export default class Orchestrator extends Service {
     return decision
   }
 
-  /** Activation from the shim (virtual route selected) or `/orchestrator on`. */
-  private activate(agent: Agent, decision: PreStepDecision): PreStepDecision {
+  /**
+   * Activation from the shim (virtual route selected) or `/orchestrator on`.
+   * `restore` overrides the replaced-selection snapshot: the instant path sees
+   * the virtual route already committed, so the caller passes the previous
+   * selection it captured before the append landed.
+   */
+  private activate(agent: Agent, decision: PreStepDecision, restore?: ModelSelection): PreStepDecision {
     const session = agent.session
     this.pendingActivate.delete(session)
     const values = this.values(session)
@@ -675,7 +708,15 @@ export default class Orchestrator extends Service {
     if (planner === undefined || planner.provider === ROUTE) return decision
     if (executor === undefined) return withNotice(decision, NOTICES.notConfigured)
     if (sameSelection(planner, executor)) return withNotice(decision, NOTICES.sameModel)
-    this.transition(session, 'planner', 'activate', { plan: null, notes: null, selection: planner })
+    // The selection the loop replaces, so the model-menu toggle can hand it
+    // back on uncheck. A session that already ran the virtual route (the
+    // desktop default model) has no real route to restore: fall back to the
+    // configured planner route, which is the only sensible real model.
+    const current = agent.model.current()
+    const restoreSelection = restore !== undefined && restore.provider !== ROUTE
+      ? restore
+      : (current === undefined || current.provider === ROUTE ? planner : current)
+    this.transition(session, 'planner', 'activate', { plan: null, notes: null, selection: planner, restore: restoreSelection })
     this.adapter.setRole(session, 'planner', this.routesOf(values))
     // The loop runs on the virtual route; the adapter picks the role's model.
     this.ensureVirtual(agent)
@@ -685,6 +726,36 @@ export default class Orchestrator extends Service {
   /** Leave the loop; the virtual route stays selected and the adapter keeps serving it. */
   private off(session: Session): void {
     this.transition(session, null, 'off', { plan: null, selection: null })
+    this.adapter.setRole(session, null)
+  }
+
+  /**
+   * Instant application of a `model/selection` append (the model-menu toggle
+   * and the picker both commit through it): activation must not wait for the
+   * user's next message, and a hand pick must end the loop the same way the
+   * pre-step's model-changed rule would.
+   */
+  private atSelectionChanged(agent: Agent, selection: ModelSelection, previous: ModelSelection | undefined): void {
+    const session = agent.session
+    const state = this.state(session)
+    if (selection.provider === ROUTE) {
+      // `ensureVirtual` also appends a virtual selection, which re-enters this
+      // method once the loop is already active: the guard must come first.
+      if (state.role !== null) return
+      if (this.hasOpenTurn(session)) {
+        this.pendingActivate.add(session)
+        return
+      }
+      this.activate(agent, { kind: 'enter', messages: [] }, previous)
+      return
+    }
+    if (state.role === null) return
+    // The real route an older release wrote into the selection is re-anchored
+    // at the next pre-step instead of ending the loop.
+    if (state.selection !== null && sameSelection(selection, state.selection)) return
+    // Mid-turn: the pre-step rules and `pendingOff` still apply it.
+    if (this.hasOpenTurn(session)) return
+    this.off(session)
     this.adapter.setRole(session, null)
   }
 
@@ -714,7 +785,12 @@ export default class Orchestrator extends Service {
         this.pendingActivate.add(session)
         return { kind: 'success', text: 'Activating the orchestrator from the next step.' }
       }
-      this.transition(session, 'planner', 'activate', { plan: null, notes: null, selection: planner })
+      // Same restore computation as `activate`: the current real route, or
+      // the configured planner route when the virtual route already owns the
+      // selection.
+      const current = agent.model.current()
+      const restore = current === undefined || current.provider === ROUTE ? planner : current
+      this.transition(session, 'planner', 'activate', { plan: null, notes: null, selection: planner, restore })
       this.adapter.setRole(session, 'planner', this.routesOf(values))
       this.ensureVirtual(agent)
       return { kind: 'success', text: 'Orchestrator on — you are the planner. Use /orchestrator off to leave.' }

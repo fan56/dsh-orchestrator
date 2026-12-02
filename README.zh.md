@@ -9,7 +9,7 @@
 - **planner** —— 规划与复核，不干活（`tools/pre-execute` 按能力白名单拦截）：读文件/网页/会话/记忆、可用 `git_inspect` 看仓库状态、可写长期记忆（`topic_save` / `topic_observe`），但 shell、文件写入、派子代理一律拒绝；然后回答用户，或带上批注把活交给 executor。
 - **executor** —— 用另一个更便宜的模型把计划执行掉，自检后以「不再调用工具」的消息结束，把控制权交回 planner 复核。
 
-激活永远是显式的：在模型选择器里选 **Orchestrator**，或运行 `/orchestrator on`。
+激活永远是显式的：在模型选择器里选 **Orchestrator**、运行 `/orchestrator on`，或在该会话的模型菜单里打开「启用 Orchestrator」开关；取消勾选会回到启用前的模型。
 
 ![Executor 阶段：计划 todo、工具调用与底部状态栏](docs/screenshots/orchestrator-2.png)
 
