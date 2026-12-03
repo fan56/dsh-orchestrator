@@ -803,6 +803,96 @@ describe('transcript phase cards timeline', () => {
     assert.equal(fDef.match(sealEv), null)
   })
 
+  it('a direct done record closes the planner without its replies and opens a direct Final card', () => {
+    const pDef = __test.plannerTimelineDefinition
+    const fDef = __test.finalTimelineDefinition
+    const openEv = roleEvent({
+      seq: 10,
+      data: { role: 'planner', prev: null, reason: 'user', reviewRound: 0, plan: null, notes: null, selection: { model: 'strong' } },
+    })
+    const opened = pDef.start({}, { id: '10', role: 'start', event: openEv, location: { kind: 'turn', turn: 1 } })
+
+    // Planner answered directly: no plan, the reply is the `summary`
+    const directEv = roleEvent({
+      seq: 18,
+      time: 1_700_000_005_000,
+      data: {
+        role: 'planner', prev: 'planner', reason: 'done', direct: true, reviewRound: 0,
+        plan: null, notes: null, selection: { model: 'strong' },
+        summary: 'Just run `pnpm test`.',
+        phase: { toolCalls: 0, toolFailures: 0, reasoningBlocks: 1 },
+        phaseSteps: 0,
+        closedCard: { ...plannerCardSnapshot({ openSeq: 10, latestTool: null, asks: [] }), replies: [{ seq: 12, text: 'Just run `pnpm test`.' }] },
+      },
+    })
+    assert.deepEqual(pDef.match(directEv), { id: '10', role: 'end' })
+    assert.deepEqual(fDef.match(directEv), { id: '18', role: 'start' })
+
+    const closed = pDef.update({ state: opened }, { id: '10', role: 'end', event: directEv, location: { kind: 'turn', turn: 1 } })!
+    assert.equal(closed.closed, true)
+    assert.equal(closed.closedDirect, true)
+    assert.equal(closed.closedReason, 'done')
+    assert.deepEqual((closed.closedCard as { replies: unknown[] }).replies, [], 'the final card owns the reply text')
+    // Zero tool use: the planner row disappears and only the final card remains
+    assert.equal(pDef.buildViewNode({ key: 'k', id: '10', state: closed, matches: [{ location: { kind: 'turn', turn: 1 } }] }), null)
+
+    const finalState = fDef.start({}, { id: '18', role: 'start', event: directEv, location: { kind: 'turn', turn: 1 } })
+    assert.equal(finalState.direct, true)
+    assert.equal(finalState.summary, 'Just run `pnpm test`.')
+    const node = fDef.buildViewNode({ key: 'kf', id: '18', state: finalState, matches: [{ location: { kind: 'turn', turn: 1 } }] })!
+    assert.equal(node.kind, 'orchestrator-final')
+    assert.equal(node.anchorSeq, 18)
+
+    // With tool use before the direct answer the planner row stays, minus the replies
+    const tooled = pDef.update({ state: opened }, {
+      id: '10',
+      role: 'end',
+      event: roleEvent({ ...directEv, data: { ...directEv.data, phase: { toolCalls: 3, toolFailures: 0, reasoningBlocks: 0 } } }),
+      location: { kind: 'turn', turn: 1 },
+    })!
+    assert.ok(pDef.buildViewNode({ key: 'k2', id: '10', state: tooled, matches: [{ location: { kind: 'turn', turn: 1 } }] }))
+
+    // A planned done keeps its replies on the planner card (review text)
+    const planned = pDef.update({ state: opened }, { id: '10', role: 'end', event: roleEvent({
+      seq: 75,
+      data: {
+        role: 'planner', prev: 'planner', reason: 'done', reviewRound: 1, plan: '# P', notes: null, selection: { model: 'strong' },
+        summary: 'All good.', closedCard: { ...plannerCardSnapshot({ openSeq: 10 }), replies: [{ seq: 12, text: 'Reviewed.' }] },
+      },
+    }), location: { kind: 'turn', turn: 1 } })!
+    assert.equal(planned.closedDirect, false)
+    assert.equal((planned.closedCard as { replies: unknown[] }).replies.length, 1)
+  })
+
+  it('FinalReplyCard renders a direct reply without review-round meta or zero metrics', () => {
+    resetFakeState()
+    const tWithParams: Translate = (key, params) => key + JSON.stringify(params ?? {})
+    const directNode = {
+      seq: 18, time: 1_700_000_005_000, role: 'final', reason: 'done', direct: true,
+      reviewRound: 0, model: 'glm · high',
+      summary: 'Just run `pnpm test`.',
+      phase: { toolCalls: 0, toolFailures: 0, reasoningBlocks: 1 },
+      phaseSteps: 0,
+    }
+    const el = renderWithState(() => __test.FinalReplyCard({ t: tWithParams, node: { data: directNode } }))
+    const texts = textsOf(el)
+    assert.ok(texts.some(text => text.startsWith('finalDirectStatus')))
+    assert.ok(texts.includes(directNode.summary))
+    assert.equal(texts.some(text => text.startsWith('reviewRound')), false)
+    assert.equal(classNamesOf(el).includes('dsh-orc-finalMetrics'), false)
+    const root = propsOf(el, 'dsh-orc-card')[0]
+    assert.equal(root?.['data-kind'], 'direct')
+
+    // Tools before the answer: metrics come back
+    const tooled = renderWithState(() => __test.FinalReplyCard({ t: tWithParams, node: { data: { ...directNode, phase: { toolCalls: 3, toolFailures: 0, reasoningBlocks: 0 } } } }))
+    assert.ok(classNamesOf(tooled).includes('dsh-orc-finalMetrics'))
+
+    // Planned loop completion is unchanged
+    const planned = renderWithState(() => __test.FinalReplyCard({ t: tWithParams, node: { data: { ...directNode, direct: false, reviewRound: 1 } } }))
+    assert.ok(textsOf(planned).some(text => text.startsWith('finalStatus')))
+    assert.ok(textsOf(planned).some(text => text.startsWith('reviewRound')))
+  })
+
   it('folds open + close updates on phase cards and builds turn-grouped chat nodes', () => {
     const pDef = __test.plannerTimelineDefinition
     const openEv = roleEvent({

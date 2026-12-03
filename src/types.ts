@@ -121,6 +121,12 @@ export interface RoleEvent {
   phaseSteps?: number
   /** Planner's final summary text frozen into a `'done'` record. */
   summary?: string
+  /**
+   * True on the `'done'` record that closes a turn WITHOUT a plan: the planner
+   * answered directly, so `summary` is the reply itself and the client renders
+   * it as the final card instead of folding it into the Planner phase card.
+   */
+  direct?: true
   /** Frozen card payload of the phase closed by this transition. */
   closedCard?: PhaseCardSnapshot
 }

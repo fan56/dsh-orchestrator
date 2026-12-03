@@ -498,21 +498,18 @@ export default class Orchestrator extends Service {
           return
         }
 
-        // Planner finished a planned loop: emit a dedicated completion card
-        // carrying the final summary and the turn's total activity counts.
-        if (state.role === 'planner' && state.plan !== null && state.reason !== 'done') {
+        // Planner finished the turn: emit the completion card carrying the
+        // final summary and the turn's total activity counts. Without a plan
+        // the planner answered directly, so the card is flagged `direct` and
+        // its summary is the reply itself — the client shows it as the final
+        // card instead of folding a one-shot answer into the Planner card.
+        if (state.role === 'planner' && state.reason !== 'done' && state.activeCard !== null) {
           const summary = formatSummary(state.lastStepText)
-          this.transition(session, 'planner', 'done', summary === undefined ? {} : { summary })
-          return
-        }
-
-        // Direct answer without a plan: freeze the Planner phase card in the log
-        // without emitting a `done` completion card.
-        if (state.role === 'planner' && state.plan === null && state.activeCard !== null) {
-          appendPluginRecord(session, PHASE_RECORD, {
-            openSeq: state.activeCard.openSeq,
-            card: state.activeCard,
+          this.transition(session, 'planner', 'done', {
+            ...(state.plan === null ? { direct: true as const } : {}),
+            ...(summary === undefined ? {} : { summary }),
           })
+          return
         }
       } catch (error: unknown) {
         this.recordFailure(session, 'turn-stopping', error)

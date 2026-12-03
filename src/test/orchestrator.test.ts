@@ -12,7 +12,7 @@ import Orchestrator, {
   ROUTE,
   describeOrchestratorError,
 } from '../index.js'
-import { roleProjectionDefinition } from '../projection.js'
+import { roleDataOf, roleProjectionDefinition } from '../projection.js'
 
 function makeRawConfig(overrides: Record<string, unknown> = {}) {
   return {
@@ -475,6 +475,52 @@ test('mid-turn switch to planner model queues off and closes at turn-stopping wi
     assert.equal(agent.selectedHistory.length, countBefore)
     assert.deepEqual(agent.model.current(), planner)
     assert.equal(env.orchestrator.state(session).role, null)
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('a planner turn without a plan closes with a direct done record carrying the reply as the summary', async () => {
+  const env = await mountRealSessionOrchestrator()
+  try {
+    const session = env.ctx.sessions.create('s-direct-answer' as never)
+    const agent = makeFakeAgent(session, { provider: 'zai', model: 'glm-5.4' })
+    env.agents.set(session.header.id, agent)
+    agent.model.select({ provider: ROUTE, model: 'orchestrator' })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(env.orchestrator.state(session).role, 'planner')
+
+    const roleRecords = () => {
+      const out: NonNullable<ReturnType<typeof roleDataOf>>[] = []
+      for (let seq = 1; ; seq += 1) {
+        const event = session.eventAt(seq as never)
+        if (event === undefined) break
+        const record = roleDataOf(event)
+        if (record !== undefined) out.push(record)
+      }
+      return out
+    }
+
+    // The planner answers in one shot: one assistant message, no handoff, no tools
+    session.append([['assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: 'Run `pnpm test` first.' }] } }, { surfaceOp: 'append' }]] as never)
+    const turnStopping = env.listeners.get('agent/turn-stopping')?.[0]
+    assert.ok(turnStopping)
+    turnStopping({ agent, signal: new AbortController().signal })
+
+    const state = env.orchestrator.state(session)
+    assert.equal(state.role, 'planner')
+    assert.equal(state.reason, 'done')
+    assert.equal(state.activeCard, null)
+    const done = roleRecords().filter(record => record.reason === 'done')
+    assert.equal(done.length, 1, 'exactly one done record')
+    assert.ok(done[0])
+    assert.equal(done[0]?.direct, true)
+    assert.equal(done[0]?.summary, 'Run `pnpm test` first.')
+    assert.equal(done[0]?.phase?.toolCalls, 0)
+
+    // Re-delivery of the hook must not write a second completion card
+    turnStopping({ agent, signal: new AbortController().signal })
+    assert.equal(roleRecords().filter(record => record.reason === 'done').length, 1)
   } finally {
     await env.dispose()
   }

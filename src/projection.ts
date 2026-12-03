@@ -836,6 +836,7 @@ export const roleEventSchema = z.object({
   phase: activitySchema.optional(),
   phaseSteps: z.number().int().nonnegative().optional(),
   summary: z.string().optional(),
+  direct: z.literal(true).optional(),
   closedCard: phaseCardSchema.optional(),
 })
 
@@ -865,7 +866,7 @@ export function roleEvent(
   state: RoleUnitState,
   role: Role | null,
   reason: RoleEvent['reason'],
-  patch: Partial<Pick<RoleEvent, 'plan' | 'planTruncated' | 'notes' | 'selection' | 'restore' | 'summary'>> = {},
+  patch: Partial<Pick<RoleEvent, 'plan' | 'planTruncated' | 'notes' | 'selection' | 'restore' | 'summary' | 'direct'>> = {},
 ): RoleEvent {
   const plan = patch.plan === undefined ? state.plan : patch.plan
   const planTruncated = patch.planTruncated ?? (plan === state.plan ? state.planTruncated : undefined)
@@ -891,6 +892,7 @@ export function roleEvent(
     selection: patch.selection === undefined ? state.selection : patch.selection,
     restore: patch.restore === undefined ? state.restore : patch.restore,
     ...(patch.summary === undefined ? {} : { summary: patch.summary }),
+    ...(patch.direct === undefined ? {} : { direct: patch.direct }),
     ...(closedCard === undefined ? {} : { closedCard }),
     // Freeze the closing phase's counters (or the whole turn's totals for
     // `done`) into the card BEFORE the fold resets `state.phase`. Opening
