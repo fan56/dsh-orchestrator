@@ -113,12 +113,15 @@ test('planner prompt lists the full allowlist and never claims trivial changes a
   assert.doesNotMatch(first, /model-switch notice/)
 })
 
-test('the planner first pass audits the requirement with the two skills and asks only through ask_user_question', () => {
+test('the planner first pass audits the requirement with model-invocable skills, translates questions, and avoids subagent', () => {
   const first = plannerSection({ plan: null, reviewRound: 0, maxReviewRounds: 2, interrupted: false, planTruncated: false })
   assert.match(first, /Requirement audit/)
-  assert.match(first, /grill-with-docs/)
-  assert.match(first, /wayfinder/)
+  assert.match(first, /`grilling`/)
+  assert.match(first, /`domain-modeling`/)
+  assert.doesNotMatch(first, /`grill-with-docs`/)
   assert.match(first, /never question the user in your reply body/)
+  assert.match(first, /translate them into `ask_user_question` calls/)
+  assert.match(first, /do not call `subagent`/)
   assert.match(first, /executor reads it/)
   // The audit belongs to the first pass only: a review round re-states the plan.
   const review = plannerSection({ plan: '# P', reviewRound: 1, maxReviewRounds: 2, interrupted: false, planTruncated: false })

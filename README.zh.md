@@ -89,7 +89,7 @@ planner 和 executor 用同一个 provider+model+effort 意味着**没有可编�
 - **容量**：`resolveModel()` 暴露 planner 的能力，但收紧到两条路由里更小的上下文窗口和输出上限，这样无论当前谁在跑，循环的压缩阈值都成立。
 - **复核与完成**（`agent/turn-stopping`）：executor 结束回合时，角色翻回 planner 并注入复核提示；planner 在存在计划的情况下结束回合时，写入 `done` 完成卡记录并附上本轮总结与总计数。
 - **选择器垫片**：选择器选的是 `dsh-orchestrator/orchestrator` 这条虚拟路由（`/orchestrator on` 也一样）。旧版本留下的真实路由会话会在下一个步被重新锚定到虚拟路由，而不是结束循环；手动选任何其他模型会取消激活并给出提示。
-- **提示词**：一段随状态变化的 planner 段（首轮 / 复核第 `n/max` 轮 / 中断 / 截断）和一段 executor 段，作为 `orchestrator:role` 系统提示分区渲染。首轮先做需求审计：加载 `grill-with-docs` 与 `wayfinder` 两个 skill，所有澄清一律走 `ask_user_question`（不在正文里发问），planner 读不了的图片交由 executor 代读。planner 的白名单说明由实际强制的工具集生成，提示与代码不会漂移。executor 段会说明先前 "The planner role does not run the work" 的拒绝属于 planner——共享 transcript 否则会让 executor 在第一次工具调用前就停住。
+- **提示词**：一段随状态变化的 planner 段（首轮 / 复核第 `n/max` 轮 / 中断 / 截断）和一段 executor 段，作为 `orchestrator:role` 系统提示分区渲染。首轮先做需求审计：用 `skill` 工具加载模型可调用的 `grilling` 与 `domain-modeling`（而 `grill-me` / `grill-with-docs` / `wayfinder` 等仅限用户触发的 skill，在用户口头提及或通过 `plannerSkills` 配置时由插件代为注入 planner 上下文，并自动传递加载其声明的依赖 skill，如 `grill-me` → `grilling`、`grill-with-docs` / `wayfinder` → `grilling` + `domain-modeling`），所有澄清一律走 `ask_user_question`（不在正文里发问），不调用 `subagent` 而直接用只读工具查证，planner 读不了的图片交由 executor 代读。planner 的白名单说明由实际强制的工具集生成，提示与代码不会漂移。executor 段会说明先前 "The planner role does not run the work" 的拒绝属于 planner——共享 transcript 否则会让 executor 在第一次工具调用前就停住。
 
 ## 限制
 

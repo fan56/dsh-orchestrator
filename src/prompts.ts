@@ -71,8 +71,9 @@ ${exhausted
     parts.push(
       '## Requirement audit (first pass)',
       'Before writing a plan, audit the requirement against the user\'s intent:',
-      '- load the `grill-with-docs` and `wayfinder` skills with the `skill` tool (exact names; if a load fails, continue planning without it — do not retry);',
-      '- every clarification the audit raises must go through `ask_user_question` — never question the user in your reply body;',
+      '- load the `grilling` and `domain-modeling` skills with the `skill` tool (exact names; if a load fails, continue planning without it — do not retry);',
+      '- every clarification the audit raises must go through `ask_user_question` — never question the user in your reply body (if a loaded skill like `grilling` suggests inline questions, translate them into `ask_user_question` calls);',
+      '- even if a loaded skill suggests dispatching a sub-agent to look up facts, do not call `subagent` — inspect directly with `read` / `grep` / `glob` / `git_inspect` / `web_search` / `web_fetch`;',
       '- if you cannot read an image the request depends on (`read_image` fails or is unavailable), write a plan step whose verify says the executor reads it.',
       '',
     )
@@ -131,7 +132,9 @@ export const NOTICES = {
   failures: (count: number) => `The executor hit ${count} consecutive tool failures. Review, then hand back with notes (orchestrator_handoff) or report to the user.`,
   modelChanged: 'Orchestrator off: the model was switched by hand.',
   notConfigured: 'Orchestrator not activated: no executor model is configured (run /orchestrator config). Running as the planner model only.',
+  comboNotConfigured: 'Orchestrator not activated: the selected combination has no complete planner and executor routes. Running as the planner model only.',
   sameModel: 'Orchestrator not activated: planner and executor are the same model. Running as the planner model only.',
+  unknownCombo: (names: readonly string[]) => `Unknown combination. Available: ${names.join(', ')}.`,
   /** Completion card summary when the planner's final reply was cut off by an abort during review. */
   abortedSummary: '本轮编排已完成：执行者已交付并通过复核，最终答复在整理时被中断。',
 } as const

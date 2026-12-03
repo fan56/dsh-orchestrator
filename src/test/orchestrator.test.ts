@@ -4,6 +4,7 @@ import { Context } from '@deepseek-ai/cordis'
 import SessionStore from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { Config } from '../config.js'
+import { comboValues } from '../workspace.js'
 import Orchestrator, {
   AUTO_EFFORT,
   HANDOFF,
@@ -32,6 +33,8 @@ async function mountOrchestrator(options: {
   resolveModelInfo?: (provider: string, model: string) => Promise<unknown>
   stateOf?: (session: unknown) => unknown
   config?: Record<string, unknown>
+  skills?: { list: (options?: unknown) => Promise<unknown[]>, get: (name: string, options?: unknown) => Promise<unknown> }
+  workingDirectory?: { ensure: (agent: unknown, signal?: AbortSignal) => Promise<string> }
 } = {}) {
   const ctx = new Context()
   const listeners = new Map<string, Array<(...args: unknown[]) => unknown>>()
@@ -98,6 +101,8 @@ async function mountOrchestrator(options: {
       commands.set(cmd.name, cmd.handler)
     },
   } as never)
+  if (options.skills !== undefined) ctx.provide('skills', options.skills as never)
+  if (options.workingDirectory !== undefined) ctx.provide('workingDirectory', options.workingDirectory as never)
 
   const fiber = ctx.plugin(Orchestrator, makeRawConfig(options.config))
   await fiber.await()
@@ -331,7 +336,13 @@ test('user-turn pre-step defers ROLE_RECORD until user/message lands while keepi
   }
 })
 
-async function mountRealSessionOrchestrator() {
+async function mountRealSessionOrchestrator(
+  overrides: Record<string, unknown> = {},
+  services: {
+    skills?: { list: (options?: unknown) => Promise<unknown[]>, get: (name: string, options?: unknown) => Promise<unknown> }
+    workingDirectory?: { ensure: (agent: unknown, signal?: AbortSignal) => Promise<string> }
+  } = {},
+) {
   const ctx = new Context()
   const listeners = new Map<string, Array<(...args: unknown[]) => unknown>>()
   const origOn = ctx.on.bind(ctx)
@@ -345,6 +356,7 @@ async function mountRealSessionOrchestrator() {
   let openTurnStartSeq: number | null = null
   const agents = new Map<string, unknown>()
   const tools = new Map<string, { execute: (args: unknown, exec: unknown) => Promise<unknown> }>()
+  const commands = new Map<string, (inv: { agent: unknown, rawInput: string, signal?: AbortSignal }) => Promise<unknown>>()
   const sessionsFiber = ctx.plugin(SessionStore)
   const projFiber = ctx.plugin(SessionProjectionRegistry)
   ctx.provide('systemPrompt', {
@@ -364,11 +376,16 @@ async function mountRealSessionOrchestrator() {
     get: (id: string) => agents.get(id),
     turnBoundaryOf: () => ({ openTurnStartSeq }),
   } as never)
-  ctx.provide('commands', { register: () => {} } as never)
+  ctx.provide('commands', {
+    register: (cmd: { name: string, handler: (inv: { agent: unknown, rawInput: string, signal?: AbortSignal }) => Promise<unknown> }) => { commands.set(cmd.name, cmd.handler) },
+  } as never)
+  if (services.skills !== undefined) ctx.provide('skills', services.skills as never)
+  if (services.workingDirectory !== undefined) ctx.provide('workingDirectory', services.workingDirectory as never)
 
   const orcFiber = ctx.plugin(Orchestrator, makeRawConfig({
     planner: { provider: 'zai', model: 'glm-5.4', effort: '' },
     executor: { provider: 'opencode', model: 'hy4-flash', effort: 'high' },
+    ...overrides,
   }))
   await sessionsFiber.await()
   await projFiber.await()
@@ -380,6 +397,7 @@ async function mountRealSessionOrchestrator() {
     listeners,
     agents,
     tools,
+    commands,
     setOpenTurn: (seq: number | null) => { openTurnStartSeq = seq },
     dispose: async () => {
       await orcFiber.dispose()
@@ -770,6 +788,91 @@ async function activateReal(env: Awaited<ReturnType<typeof mountRealSessionOrche
 
 const userMsg = (text: string, kind = 'user') => ({ source: { kind }, content: [{ type: 'text', text }] })
 
+const GLM_COMBO = {
+  planner: { provider: 'g', model: 'glm-plan', effort: 'max' },
+  executor: { provider: 'g', model: 'glm-exec', effort: 'low' },
+}
+
+test('named combos: listModels, resolveModel and stream follow the selected combination', async () => {
+  const env = await mountOrchestrator({
+    config: {
+      combos: {
+        glm: GLM_COMBO,
+        broken: { planner: { provider: 'g', model: 'x', effort: '' }, executor: { provider: '', model: '', effort: '' } },
+      },
+    },
+  })
+  try {
+    const config = makeConfig({
+      combos: {
+        glm: GLM_COMBO,
+        broken: { planner: { provider: 'g', model: 'x', effort: '' }, executor: { provider: '', model: '', effort: '' } },
+      },
+    })
+    const adapter = new OrchestratorAdapter(env.ctx as never, config)
+    assert.deepEqual((await adapter.listModels(ROUTE)).map(m => [m.id, m.name]), [
+      ['orchestrator', 'Orchestrator'],
+      ['orchestrator-glm', 'Orchestrator · glm'],
+    ])
+    const disabled = new OrchestratorAdapter(env.ctx as never, makeConfig({ enabled: false }))
+    assert.deepEqual(await disabled.listModels(ROUTE), [])
+
+    const resolved = await adapter.resolveModel(ROUTE, 'orchestrator-glm')
+    assert.equal(resolved.name, 'Orchestrator · glm')
+    assert.equal(resolved.id, 'orchestrator-glm')
+    assert.deepEqual(env.streamCalls, [])
+    const values = comboValues(config, 'orchestrator-glm')!
+    const routes = Object.fromEntries((['planner', 'executor'] as const).map(role => [role, {
+      provider: values[role].provider,
+      model: values[role].model,
+      reasoningEffort: values[role].effort,
+    }]))
+    const session = { header: { id: 's-glm', delegationDepth: 0 } }
+    adapter.setRole(session as never, 'executor', routes)
+    for await (const _ of adapter.stream({ provider: ROUTE, model: 'orchestrator-glm', sessionId: 's-glm', messages: [] } as never)) { /* drain */ }
+    assert.equal(env.streamCalls.length, 1)
+    assert.deepEqual(
+      (({ provider, model, reasoningEffort }) => ({ provider, model, reasoningEffort }))(env.streamCalls[0] as never),
+      { provider: 'g', model: 'glm-exec', reasoningEffort: 'low' },
+    )
+  } finally {
+    await env.fiber.dispose()
+  }
+})
+
+test('/orchestrator on <combo> selects the named virtual model, status shows the combo, unknown names are listed', async () => {
+  const env = await mountRealSessionOrchestrator({ combos: { glm: GLM_COMBO } })
+  try {
+    const session = env.ctx.sessions.create('s-combo-cmd' as never)
+    const agent = makeFakeAgent(session, { provider: 'zai', model: 'glm-5.4' })
+    env.agents.set(session.header.id, agent)
+    const cmd = env.commands.get('orchestrator')
+    assert.ok(cmd)
+
+    const bad = await cmd({ agent, rawInput: 'on nope', signal: new AbortController().signal }) as { kind: string, text: string }
+    assert.equal(bad.kind, 'error')
+    assert.match(bad.text, /Unknown combination.*orchestrator.*glm/)
+    const onGlm = await cmd({ agent, rawInput: 'on glm', signal: new AbortController().signal }) as { kind: string, text: string }
+    assert.equal(onGlm.kind, 'success')
+    assert.match(onGlm.text, /orchestrator-glm/)
+    assert.deepEqual(agent.selectedHistory, [{ provider: ROUTE, model: 'orchestrator-glm' }])
+    assert.equal(env.orchestrator.state(session).role, 'planner')
+
+    const status = await cmd({ agent, rawInput: 'status', signal: new AbortController().signal }) as { kind: string, text: string }
+    assert.match(status.text, /combo: orchestrator-glm/)
+
+    // Selecting the default virtual model while active: off record, then activate on the default combo.
+    agent.model.select({ provider: ROUTE, model: 'orchestrator' })
+    await new Promise(resolve => setImmediate(resolve))
+    const records = roleRecordsOf(session).map(r => [r.data.reason, r.data.role])
+    assert.deepEqual(records.slice(-2), [['off', null], ['activate', 'planner']])
+    const back = await cmd({ agent, rawInput: 'status', signal: new AbortController().signal }) as { kind: string, text: string }
+    assert.match(back.text, /combo: orchestrator\./)
+  } finally {
+    await env.dispose()
+  }
+})
+
 test('pendingUserRole: user-turn pre-step defers ROLE_RECORD until user/message commits, with the record after the prompt', async () => {
   const env = await mountRealSessionOrchestrator()
   try {
@@ -1141,6 +1244,226 @@ test('direct done: a planned turn closes with done but without the direct flag',
     const done = roleRecordsOf(session).filter(r => r.data.reason === 'done')
     assert.equal(done.length, 1)
     assert.equal(done[0]!.data.direct, undefined, 'a planned loop is not a direct answer')
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('planner skill injection: user mention loads user-only skills, transitive dependencies, deduplicates decision.messages, and skips executor steps', async () => {
+  const skillBodies = new Map([
+    ['grill-me', {
+      name: 'grill-me',
+      description: 'Interview',
+      invocation: { modelInvocable: false, userInvocable: true },
+      source: 'user-agents',
+      provider: 'filesystem',
+      resourceBase: { kind: 'directory', path: '/tmp/skills/grill-me' },
+      content: 'Call the Skill tool with "grilling".',
+    }],
+    ['wayfinder', {
+      name: 'wayfinder',
+      description: 'Wayfinding',
+      invocation: { modelInvocable: false, userInvocable: true },
+      source: 'user-agents',
+      provider: 'filesystem',
+      content: [
+        'Chart the map.',
+        'Call the Skill tool twice, for "grilling" and "domain-modeling".',
+        'Resolved by a subagent that calls the Skill tool with "research".',
+        'Or by calling the Skill tool with "prototype".',
+      ].join('\n'),
+    }],
+    ['grilling', {
+      name: 'grilling',
+      description: 'Grilling',
+      invocation: { modelInvocable: true, userInvocable: true },
+      source: 'user-agents',
+      provider: 'filesystem',
+      content: 'Model-invocable grilling.',
+    }],
+    ['domain-modeling', {
+      name: 'domain-modeling',
+      description: 'Domain modeling',
+      invocation: { modelInvocable: true, userInvocable: true },
+      source: 'user-agents',
+      provider: 'filesystem',
+      content: 'Build the domain model.',
+    }],
+  ])
+  const env = await mountRealSessionOrchestrator({}, {
+    workingDirectory: { ensure: async () => '/tmp/work' },
+    skills: {
+      list: async () => [...skillBodies.values()],
+      get: async (name: string) => skillBodies.get(name),
+    },
+  })
+  try {
+    const { session, agent } = await activateReal(env, 's-skill-mention')
+    const preStep = env.listeners.get('agent/pre-step')?.[0]
+    assert.ok(preStep)
+
+    // 1. User message mentioning "grill me" and "wayfinder" injects both plus transitive deps (grilling, domain-modeling), skipping uninstalled research/prototype.
+    const d1 = await preStep(
+      { agent, messages: [userMsg('用 grill me 和 wayfinder 审一下')], signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    ) as { kind: string, messages: Array<{ source: { kind: string, name?: string, form?: string }, content: Array<{ text: string }> }> }
+    assert.equal(d1.kind, 'enter')
+    assert.deepEqual(
+      d1.messages.map(m => [m.source.kind, m.source.name, m.source.form]),
+      [
+        ['skill-invocation', 'grill-me', 'instructions'],
+        ['skill-invocation', 'wayfinder', 'instructions'],
+        ['skill-invocation', 'grilling', 'instructions'],
+        ['skill-invocation', 'domain-modeling', 'instructions'],
+      ],
+    )
+    assert.match(d1.messages[0]!.content[0]!.text, /<skill_content name="grill-me">/)
+    assert.match(d1.messages[1]!.content[0]!.text, /<skill_content name="wayfinder">/)
+    assert.match(d1.messages[2]!.content[0]!.text, /<skill_content name="grilling">/)
+    assert.match(d1.messages[3]!.content[0]!.text, /<skill_content name="domain-modeling">/)
+
+    // 2. When decision.messages already carries grill-me (e.g. from /grill-me), grilling is still transitively injected without duplicating grill-me.
+    const d2 = await preStep(
+      { agent, messages: [userMsg('/grill-me 审一下')], signal: new AbortController().signal },
+      async () => ({
+        kind: 'enter',
+        messages: [{
+          source: { kind: 'skill-invocation', name: 'grill-me', form: 'instructions' },
+          content: [{ type: 'text', text: '<skill_content name="grill-me">\nCall the Skill tool with "grilling".\n</skill_content>' }],
+        }],
+      }),
+    ) as { kind: string, messages: Array<{ source: { kind: string, name?: string } }> }
+    assert.deepEqual(
+      d2.messages.map(m => [m.source.kind, m.source.name]),
+      [
+        ['skill-invocation', 'grill-me'],
+        ['skill-invocation', 'grilling'],
+      ],
+    )
+
+    // 3. Flush user role and hand off to executor; executor steering/user step must NOT inject planner skills.
+    session.append([['user/message', userMsg('用 grill me 和 wayfinder 审一下'), { surfaceOp: 'append' }]] as never)
+    await Promise.resolve()
+    const handoff = env.tools.get('orchestrator_handoff')
+    assert.ok(handoff)
+    await handoff.execute({ plan: '# Plan\n\n## Steps\n1. Work' }, { agent })
+    assert.equal(env.orchestrator.state(session).role, 'executor')
+    const dExec = await preStep(
+      { agent, messages: [userMsg('用 grill me 继续', 'steering')], signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    ) as { kind: string, messages: unknown[] }
+    assert.equal(dExec.messages.length, 0)
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('planner skill injection: cyclic dependencies terminate cleanly and inject each skill once', async () => {
+  const cyclic = new Map([
+    ['alpha-skill', {
+      name: 'alpha-skill',
+      description: 'Alpha',
+      invocation: { modelInvocable: false, userInvocable: true },
+      source: 'user-agents',
+      provider: 'filesystem',
+      content: 'Call the Skill tool with "beta-skill".',
+    }],
+    ['beta-skill', {
+      name: 'beta-skill',
+      description: 'Beta',
+      invocation: { modelInvocable: true, userInvocable: true },
+      source: 'user-agents',
+      provider: 'filesystem',
+      content: 'Call the Skill tool with "alpha-skill".',
+    }],
+  ])
+  const env = await mountRealSessionOrchestrator({}, {
+    skills: {
+      list: async () => [...cyclic.values()],
+      get: async (name: string) => cyclic.get(name),
+    },
+  })
+  try {
+    const { agent } = await activateReal(env, 's-skill-cycle')
+    const preStep = env.listeners.get('agent/pre-step')?.[0]
+    assert.ok(preStep)
+    const d = await preStep(
+      { agent, messages: [userMsg('用 alpha-skill 跑一下')], signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    ) as { kind: string, messages: Array<{ source: { kind: string, name?: string } }> }
+    assert.deepEqual(
+      d.messages.map(m => [m.source.kind, m.source.name]),
+      [
+        ['skill-invocation', 'alpha-skill'],
+        ['skill-invocation', 'beta-skill'],
+      ],
+    )
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('planner skill injection: plannerSkills injects on fresh user message and skips once visible on session surface', async () => {
+  const wayfinderSkill = {
+    name: 'wayfinder',
+    description: 'Wayfinding',
+    invocation: { modelInvocable: false, userInvocable: true },
+    source: 'user-agents',
+    provider: 'filesystem',
+    content: 'Wayfinder instructions',
+  }
+  const env = await mountRealSessionOrchestrator(
+    { plannerSkills: ['wayfinder'] },
+    {
+      skills: {
+        list: async () => [wayfinderSkill],
+        get: async (name: string) => (name === 'wayfinder' ? wayfinderSkill : undefined),
+      },
+    },
+  )
+  try {
+    const { session, agent } = await activateReal(env, 's-skill-configured')
+    const preStep = env.listeners.get('agent/pre-step')?.[0]
+    assert.ok(preStep)
+
+    const d1 = await preStep(
+      { agent, messages: [userMsg('hello')], signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    ) as { kind: string, messages: Array<{ source: { kind: string, name?: string } }> }
+    assert.deepEqual(d1.messages.map(m => [m.source.kind, m.source.name]), [['skill-invocation', 'wayfinder']])
+
+    // Once committed to the visible session surface, subsequent turns do not re-inject.
+    session.append([['user/message', {
+      source: { kind: 'skill-invocation', name: 'wayfinder', form: 'instructions' },
+      content: [{ type: 'text', text: '<skill_content name="wayfinder">...</skill_content>' }],
+    }, { surfaceOp: 'append' }]] as never)
+    const d2 = await preStep(
+      { agent, messages: [userMsg('next')], signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    ) as { kind: string, messages: unknown[] }
+    assert.equal(d2.messages.length, 0)
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('planner skill injection: skills.list errors degrade gracefully without blocking the step or emitting error notices', async () => {
+  const env = await mountRealSessionOrchestrator({}, {
+    skills: {
+      list: async () => { throw new Error('disk offline') },
+      get: async () => undefined,
+    },
+  })
+  try {
+    const { agent } = await activateReal(env, 's-skill-error')
+    const preStep = env.listeners.get('agent/pre-step')?.[0]
+    assert.ok(preStep)
+    const d = await preStep(
+      { agent, messages: [userMsg('用 grill me 审一下')], signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    ) as { kind: string, messages: unknown[] }
+    assert.equal(d.kind, 'enter')
+    assert.equal(d.messages.length, 0)
   } finally {
     await env.dispose()
   }

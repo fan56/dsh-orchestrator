@@ -101,6 +101,12 @@
     "@deepseek-ai/dsh-user-questions": {
       "optional": true
     },
+    "@deepseek-ai/dsh-skill": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-working-directory": {
+      "optional": true
+    },
     "@deepseek-ai/cosmokit": {
       "optional": true
     }

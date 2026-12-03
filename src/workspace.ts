@@ -8,8 +8,14 @@
  *
  * Everything here is pure and synchronous: `Volatile.get()` is cheap, and a
  * cache would have to be invalidated on every `settings/document-updated`.
+ *
+ * A virtual model id selects a combination: `orchestrator` is the top-level
+ * default (the only one the workspace layer can override), and every
+ * `orchestrator-<name>` reads its two routes from `combos[name]` while sharing
+ * the global enable switch and thresholds.
  */
-import type { Config as OrchestratorConfig, WorkspaceOverride } from './config.js'
+import { COMBO_PREFIX, DEFAULT_COMBO } from './config.js'
+import type { ComboConfig, Config as OrchestratorConfig, WorkspaceOverride } from './config.js'
 
 /** The three strings of a route, detached from the volatile refs. */
 export interface RouteValues {
@@ -34,23 +40,57 @@ export function workspaceKey(cwd: string): string {
   return trimmed === '' ? cwd.slice(0, 1) : trimmed
 }
 
+/** Whether a model id belongs to this plugin's virtual provider. */
+export function isVirtualModel(model: string): boolean {
+  return model === DEFAULT_COMBO || (model.startsWith(COMBO_PREFIX) && model.length > COMBO_PREFIX.length)
+}
+
+/** Detached route strings from a config schema's volatile leaves. */
+function readRoute(route: { provider: { get(): string }, model: { get(): string }, effort: { get(): string } }): RouteValues {
+  return {
+    provider: route.provider.get(),
+    model: route.model.get(),
+    effort: route.effort.get(),
+  }
+}
+
 /** The global layer, read through the volatile refs. */
 export function baseValues(config: OrchestratorConfig): ConfigValues {
-  return {
+  const globals = {
     enabled: config.enabled.get() === true,
-    planner: {
-      provider: config.planner.provider.get(),
-      model: config.planner.model.get(),
-      effort: config.planner.effort.get(),
-    },
-    executor: {
-      provider: config.executor.provider.get(),
-      model: config.executor.model.get(),
-      effort: config.executor.effort.get(),
-    },
     executorStepCap: config.executorStepCap.get(),
     toolFailThreshold: config.toolFailThreshold.get(),
     maxReviewRounds: config.maxReviewRounds.get(),
+  }
+  return {
+    ...globals,
+    planner: readRoute(config.planner),
+    executor: readRoute(config.executor),
+  }
+}
+
+/**
+ * Routes of a virtual model id. The default combo reads the top-level routes;
+ * a named combo reads `combos[name]` but keeps the global switch and limits.
+ * `undefined` means the id is not a usable orchestrator model.
+ */
+export function comboValues(config: OrchestratorConfig, model: string): ConfigValues | undefined {
+  const base = baseValues(config)
+  if (model === DEFAULT_COMBO) return base
+  if (!model.startsWith(COMBO_PREFIX)) return undefined
+  const name = model.slice(COMBO_PREFIX.length)
+  if (name === '') return undefined
+  const combo = config.combos.get()?.[name]
+  if (combo === undefined) return undefined
+  const plain = (route: ComboConfig['planner']): RouteValues => ({
+    provider: route.provider,
+    model: route.model,
+    effort: route.effort,
+  })
+  return {
+    ...base,
+    planner: plain(combo.planner as ComboConfig['planner']),
+    executor: plain(combo.executor as ComboConfig['executor']),
   }
 }
 

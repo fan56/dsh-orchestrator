@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { Config } from '../config.js'
-import { applyOverride, overrideFor, resolveValues, workspaceKey } from '../workspace.js'
+import { applyOverride, comboValues, isVirtualModel, overrideFor, resolveValues, workspaceKey } from '../workspace.js'
 
 const GLOBAL = {
   enabled: true,
@@ -16,6 +16,38 @@ test('workspaceScoped defaults to on and workspaces start empty', () => {
   const config = Config({})
   assert.equal(config.workspaceScoped.get(), true)
   assert.deepEqual(config.workspaces.get(), {})
+  assert.deepEqual(config.combos.get(), {})
+})
+
+test('comboValues resolves the default, named, and unknown virtual models', () => {
+  const config = Config({
+    ...GLOBAL,
+    combos: {
+      glm: {
+        planner: { provider: 'g', model: 'glm-plan', effort: 'max' },
+        executor: { provider: 'g', model: 'glm-exec', effort: 'low' },
+      },
+    },
+  })
+  assert.deepEqual(comboValues(config, 'orchestrator'), {
+    ...GLOBAL,
+    planner: GLOBAL.planner,
+    executor: GLOBAL.executor,
+  })
+  const named = comboValues(config, 'orchestrator-glm')
+  assert.deepEqual(named?.planner, { provider: 'g', model: 'glm-plan', effort: 'max' })
+  assert.deepEqual(named?.executor, { provider: 'g', model: 'glm-exec', effort: 'low' })
+  assert.equal(named?.enabled, true)
+  assert.equal(named?.executorStepCap, 30)
+  assert.equal(comboValues(config, 'orchestrator-nope'), undefined)
+  assert.equal(comboValues(config, 'orchestrator-'), undefined)
+  assert.equal(comboValues(config, 'glm'), undefined)
+  assert.equal(comboValues(config, 'other/model'), undefined)
+  assert.deepEqual(comboValues(Config({ ...GLOBAL, combos: {} }), 'orchestrator-empty'), undefined)
+  assert.equal(isVirtualModel('orchestrator'), true)
+  assert.equal(isVirtualModel('orchestrator-glm'), true)
+  assert.equal(isVirtualModel('orchestrator-'), false)
+  assert.equal(isVirtualModel('glm'), false)
 })
 
 test('a workspace override merges field by field over the global values', () => {

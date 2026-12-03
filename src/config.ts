@@ -11,16 +11,21 @@
  *
  * Two layers, both persisted in the profile's cordis patch file:
  *
- * - the top-level fields are the **global** values;
+ * - the top-level fields are the **global** values and the first (default)
+ *   combination, whose virtual model id is `orchestrator`;
+ * - `combos` holds additional named combinations, exposed as virtual models
+ *   `orchestrator-<name>`. A combination is just a planner/executor route pair;
+ *   the enable switch and loop thresholds stay global across combinations;
  * - `workspaces` holds per-workspace overrides keyed by the session's absolute
  *   working directory, and `workspaceScoped` (default on) decides whether the
- *   overrides apply at all.
+ *   overrides apply at all. They only affect the default combination.
  *
- * The loop resolves `global ⊕ workspaces[cwd]` per session, so two workspaces
- * can run the same plugin with different planner/executor routes. Keeping the
- * overrides inside this entry (rather than in files of their own) is what lets
- * the settings form stay the only writer: the profile patch already is a file,
- * and it is the one document the config editor validates and reloads.
+ * The loop resolves one combination's routes plus `workspaces[cwd]` for the
+ * default combination per session, so two workspaces can run the same plugin
+ * with different planner/executor routes. Keeping the overrides inside this
+ * entry (rather than in files of their own) is what lets the settings form stay
+ * the only writer: the profile patch already is a file, and it is the one
+ * document the config editor validates and reloads.
  */
 import z from '@deepseek-ai/schemastery'
 import type { Volatile } from '@deepseek-ai/cordis'
@@ -45,9 +50,26 @@ export interface WorkspaceOverride {
   maxReviewRounds?: number
 }
 
+/**
+ * A named planner/executor route pair, exposed as `orchestrator-<name>`.
+ * The whole `combos` dict is volatile, so its inner fields stay plain strings:
+ * schemastery rejects a volatile leaf nested under a volatile dict.
+ */
+export interface ComboConfig {
+  planner: { provider: string, model: string, effort: string }
+  executor: { provider: string, model: string, effort: string }
+}
+
+/** Prefix of every non-default virtual model id. */
+export const COMBO_PREFIX = 'orchestrator-'
+/** Virtual model id of the first, fixed combination (the top-level routes). */
+export const DEFAULT_COMBO = 'orchestrator'
+
 export interface Config {
   planner: RouteConfig
   executor: RouteConfig
+  /** Extra combinations keyed by their bare name; `orchestrator` is reserved. */
+  combos: Volatile<Record<string, ComboConfig>>
   /** Master switch; off = plugin inert (no role switching). */
   enabled: Volatile<boolean>
   /** Every N executor steps, hand control to the planner for a progress review. */
@@ -59,6 +81,8 @@ export interface Config {
   workspaceScoped: Volatile<boolean>
   /** Per-workspace overrides keyed by the session's absolute working directory. */
   workspaces: Volatile<Record<string, WorkspaceOverride>>
+  /** Skill names (including `disable-model-invocation: true` user-only skills) preloaded for the planner when absent from the visible session surface. */
+  plannerSkills: Volatile<string[]>
 }
 
 /** A partial route inside a workspace override: every key optional, no defaults. */
@@ -66,6 +90,25 @@ const OverrideRoute = z.object({
   provider: z.string(),
   model: z.string(),
   effort: z.string(),
+})
+
+/** Route schema shared by the top-level default combo and named combos. */
+const RouteSchema = z.object({
+  provider: z.string().default('').volatile(),
+  model: z.string().default('').volatile(),
+  effort: z.string().default('').volatile(),
+})
+
+/** Plain fields: the enclosing `combos` dict is already volatile. */
+const ComboRouteSchema = z.object({
+  provider: z.string().default(''),
+  model: z.string().default(''),
+  effort: z.string().default(''),
+})
+
+const ComboSchema = z.object({
+  planner: ComboRouteSchema,
+  executor: ComboRouteSchema,
 })
 
 const WorkspaceOverrideConfig = z.object({
@@ -78,20 +121,14 @@ const WorkspaceOverrideConfig = z.object({
 })
 
 export const Config = z.object({
-  planner: z.object({
-    provider: z.string().default('').volatile(),
-    model: z.string().default('').volatile(),
-    effort: z.string().default('').volatile(),
-  }),
-  executor: z.object({
-    provider: z.string().default('').volatile(),
-    model: z.string().default('').volatile(),
-    effort: z.string().default('').volatile(),
-  }),
+  planner: RouteSchema,
+  executor: RouteSchema,
+  combos: z.dict(ComboSchema).default({}).volatile(),
   enabled: z.boolean().default(false).volatile(),
   executorStepCap: z.number().default(30).volatile(),
   toolFailThreshold: z.number().default(2).volatile(),
   maxReviewRounds: z.number().default(2).volatile(),
   workspaceScoped: z.boolean().default(true).volatile(),
   workspaces: z.dict(WorkspaceOverrideConfig).default({}).volatile(),
+  plannerSkills: z.array(z.string()).default([]).volatile(),
 })

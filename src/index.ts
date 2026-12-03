@@ -30,10 +30,10 @@ import type { Session } from '@deepseek-ai/dsh-session'
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { CommandDefinitionId } from '@deepseek-ai/dsh-commands'
-import { Config } from './config.js'
+import { COMBO_PREFIX, Config, DEFAULT_COMBO } from './config.js'
 import type { Config as OrchestratorConfig } from './config.js'
 import { nextReviewRound, roleEvent, roleProjectionDefinition, sameSelection } from './projection.js'
-import { baseValues, resolveValues } from './workspace.js'
+import { baseValues, comboValues, isVirtualModel, resolveValues } from './workspace.js'
 import type { ConfigValues, RouteValues } from './workspace.js'
 import { PHASE_RECORD, PLAN_MAX_CHARS, ROLE_RECORD, SUMMARY_MAX_CHARS } from './types.js'
 import type { Role, RoleEvent, RoleSelection, RoleUnitState } from './types.js'
@@ -41,11 +41,22 @@ import { NOTICES, executorSection, plannerSection } from './prompts.js'
 import { executorDenialReason, plannerDenialReason } from './policy.js'
 import { gitInspectTool } from './git-inspect.js'
 import type { AskUserQuestionAnswerItem, AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
+import type {} from '@deepseek-ai/dsh-skill'
+import type {} from '@deepseek-ai/dsh-working-directory'
+import {
+  extractDependenciesFromInjectedMessages,
+  extractSkillDependencies,
+  injectedSkillNamesIn,
+  matchMentionedUserOnlySkills,
+  normalizeConfiguredSkills,
+  renderSkillContent,
+  visibleSkillInvocationsIn,
+} from './skills.js'
 import type { LlmCatalog, WizardValues } from './wizard.js'
 import { modelQuestions, opsFromAnswers, parseRoutePick, pick, routeQuestions } from './wizard.js'
 
-export { Config } from './config.js'
-export type { Config as OrchestratorConfig } from './config.js'
+export { COMBO_PREFIX, Config, DEFAULT_COMBO } from './config.js'
+export type { ComboConfig, Config as OrchestratorConfig } from './config.js'
 export type * from './types.js'
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -105,7 +116,34 @@ function depthOf(session: Session): number {
  * badge reads "Orchestrator" for every step. The adapter below is what routes
  * each request to the role's real model.
  */
-const VIRTUAL: RoleSelection = { provider: ROUTE, model: 'orchestrator' }
+const VIRTUAL: RoleSelection = { provider: ROUTE, model: DEFAULT_COMBO }
+
+/** Display name of a virtual model id. */
+function comboName(model: string): string {
+  return model === DEFAULT_COMBO ? 'Orchestrator' : `Orchestrator · ${model.slice(COMBO_PREFIX.length)}`
+}
+
+/** Bare combination names that are fully configured, default first. */
+function availableCombos(config: OrchestratorConfig): string[] {
+  const names = [DEFAULT_COMBO]
+  for (const name of Object.keys(config.combos.get() ?? {})) {
+    if (name === DEFAULT_COMBO) continue
+    const values = comboValues(config, `${COMBO_PREFIX}${name}`)
+    if (values !== undefined && routeOf(values.planner) !== undefined && routeOf(values.executor) !== undefined) {
+      names.push(name)
+    }
+  }
+  return names
+}
+
+/** Normalize `/orchestrator on` arguments: bare names and full virtual ids both work. */
+function comboModelArg(config: OrchestratorConfig, arg: string | undefined): { model?: string, names: string[] } {
+  const names = availableCombos(config)
+  if (arg === undefined || arg === '') return { model: DEFAULT_COMBO, names }
+  const model = arg === DEFAULT_COMBO || arg.startsWith(COMBO_PREFIX) ? arg : `${COMBO_PREFIX}${arg}`
+  if (model !== DEFAULT_COMBO && !names.includes(model.slice(COMBO_PREFIX.length))) return { names }
+  return { model, names }
+}
 
 /** Single fixed chat-UI think level: role-level reasoning comes from plugin config. */
 export const AUTO_EFFORT = ReasoningEffortId('auto')
@@ -122,6 +160,9 @@ export function describeOrchestratorError(phase: string, error: unknown): string
   }
   return `dsh-orchestrator (${phase}) failed: ${detail}`
 }
+
+/** Upper bound on proxy-injected skills (direct + transitive) per step. */
+const MAX_SKILL_INJECTIONS = 12
 
 /** Auxiliary requests keep the planner route: larger window, strongest model. */
 const PLANNER_PURPOSES: ReadonlySet<string> = new Set(['session-title', 'compaction'])
@@ -194,29 +235,36 @@ export class OrchestratorAdapter extends LlmAdapter {
   }
 
   override listModels(_provider: string): Promise<readonly LlmModelInfo[]> {
-    return Promise.resolve(this.global().enabled
-      ? [{ provider: ROUTE, id: 'orchestrator', name: 'Orchestrator' }]
-      : [])
+    if (!this.global().enabled) return Promise.resolve([])
+    const models: LlmModelInfo[] = [{ provider: ROUTE, id: DEFAULT_COMBO, name: comboName(DEFAULT_COMBO) }]
+    for (const name of Object.keys(this.config.combos.get() ?? {})) {
+      const id = `${COMBO_PREFIX}${name}`
+      const model = comboValues(this.config, id)
+      if (model !== undefined && routeOf(model.planner) !== undefined && routeOf(model.executor) !== undefined) {
+        models.push({ provider: ROUTE, id, name: comboName(id) })
+      }
+    }
+    return Promise.resolve(models)
   }
 
   override async resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
-    const global = this.global()
-    const planner = routeOf(global.planner)
+    const values = comboValues(this.config, model) ?? this.global()
+    const planner = routeOf(values.planner)
     if (planner !== undefined) {
       try {
         // Keep the real planner's capabilities (context, modalities, tool support);
         // only the display identity and fixed Auto reasoning effort belong to the virtual route.
         const info = await this.ctx.llm.resolveModelInfo(planner.provider, planner.model)
-        const executor = routeOf(global.executor)
+        const executor = routeOf(values.executor)
         const other = executor === undefined
           ? undefined
           : await this.ctx.llm.resolveModelInfo(executor.provider, executor.model).catch(() => undefined)
-        return { ...info, ...tighterCapacity(info, other), provider, id: model, name: 'Orchestrator', reasoning: ORCHESTRATOR_REASONING }
+        return { ...info, ...tighterCapacity(info, other), provider, id: model, name: comboName(model), reasoning: ORCHESTRATOR_REASONING }
       } catch {
         // fall through to the minimal identity
       }
     }
-    return { provider, id: model, name: 'Orchestrator', reasoning: ORCHESTRATOR_REASONING }
+    return { provider, id: model, name: comboName(model), reasoning: ORCHESTRATOR_REASONING }
   }
 
   override stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
@@ -270,6 +318,8 @@ export default class Orchestrator extends Service {
   private readonly stepRole = new WeakMap<Session, Role | null>()
   /** Previous `model/selection` per session, kept so an activation can record what the loop replaced. */
   private readonly lastSelection = new WeakMap<Session, ModelSelection>()
+  /** Virtual model id (combination) that activated each session's loop. */
+  private readonly comboOfSession = new WeakMap<Session, string>()
   /** Latest async/hook error queued to surface at the next step boundary. */
   private readonly pendingErrors = new WeakMap<Session, string>()
   /** Last error surfaced into a session, preventing identical per-step notice spam. */
@@ -285,6 +335,8 @@ export default class Orchestrator extends Service {
     prev: Role | null
     selection: RoleSelection
     restore?: RoleSelection
+    /** Virtual model id of the combination this transition belongs to. */
+    combo?: string
   }>()
 
   constructor(ctx: Context, config: OrchestratorConfig = Config({})) {
@@ -300,10 +352,10 @@ export default class Orchestrator extends Service {
   }
 
   /** Keep the virtual route selected: it is the loop's badge and the adapter's entry. */
-  private ensureVirtual(agent: Agent): void {
+  private ensureVirtual(agent: Agent, model: string = this.comboOfSession.get(agent.session) ?? DEFAULT_COMBO): void {
     const current = agent.model.current()
     if (current?.provider !== ROUTE || this.hasLegacyVirtualEffort(current)) {
-      agent.model.select(VIRTUAL)
+      agent.model.select({ provider: ROUTE, model })
     }
   }
 
@@ -323,8 +375,20 @@ export default class Orchestrator extends Service {
     return withNotice(decision, pending)
   }
 
-  /** The configuration this session runs with: global ⊕ its workspace's overrides. */
-  private values(session: Session): ConfigValues {
+  /**
+   * Configuration of the combination this session activated. Named combos are
+   * global; the workspace layer only applies to the default combination.
+   * Falls back to the current virtual selection, then the default.
+   */
+  private values(session: Session, model?: string): ConfigValues {
+    const id = model ?? this.comboOfSession.get(session)
+      ?? (() => {
+        const current = this.lastSelection.get(session)
+        return current?.provider === ROUTE && isVirtualModel(current.model) ? current.model : DEFAULT_COMBO
+      })()
+    const values = comboValues(this.config, id)
+    if (values === undefined) return { ...baseValues(this.config), planner: { provider: '', model: '', effort: '' }, executor: { provider: '', model: '', effort: '' } }
+    if (id !== DEFAULT_COMBO) return values
     return resolveValues(this.config, session.header.cwd)
   }
 
@@ -400,7 +464,8 @@ export default class Orchestrator extends Service {
       if (depthOf(session) !== 0) return decision
       try {
         const nextDecision = this.atStepStart(agent, messages, decision)
-        return this.flushFailure(session, nextDecision)
+        const withSkills = await this.injectPlannerSkills(agent, messages, nextDecision, signal)
+        return this.flushFailure(session, withSkills)
       } catch (error: unknown) {
         this.recordFailure(session, 'pre-step', error)
         return this.flushFailure(session, decision)
@@ -632,8 +697,8 @@ export default class Orchestrator extends Service {
       commandCtx.commands.register({
         definitionId: '@aiwayds/dsh-orchestrator' as CommandDefinitionId,
         name: 'orchestrator',
-        description: 'Planner → executor loop: on | off | status | config',
-        input: { hint: '[on|off|status|config]' },
+        description: 'Planner → executor loop: on [combo] | off | status | config',
+        input: { hint: '[on [combo]|off|status|config]' },
         handler: (invocation) => this.command(invocation.agent, invocation.rawInput.trim(), invocation.signal),
       })
     })
@@ -737,6 +802,7 @@ export default class Orchestrator extends Service {
         card: state.activeCard,
       })
     }
+    if (pending.combo !== undefined) this.comboOfSession.set(session, pending.combo)
     this.transition(session, pending.role, pending.reason, {
       plan: null,
       notes: null,
@@ -838,29 +904,118 @@ export default class Orchestrator extends Service {
   }
 
   /**
+   * Proxy-inject user-only (`disable-model-invocation: true`) skills for the
+   * planner when mentioned in user/steering prose or listed in `plannerSkills`.
+   */
+  private async injectPlannerSkills(
+    agent: Agent,
+    messages: readonly UserMessage[],
+    decision: PreStepDecision,
+    signal: AbortSignal,
+  ): Promise<PreStepDecision> {
+    if (decision.kind !== 'enter' || signal.aborted) return decision
+    const role = this.pendingUserRole.get(agent.session)?.role ?? this.state(agent.session).role
+    if (role !== 'planner') return decision
+    const hasUser = messages.some(m => m.source.kind === 'user')
+    const hasUserOrSteering = hasUser || messages.some(m => (m.source.kind as string) === 'steering')
+    if (!hasUserOrSteering) return decision
+    const skills = this.ctx.get('skills')
+    if (skills === undefined) return decision
+
+    try {
+      const wd = this.ctx.get('workingDirectory')
+      const cwd = wd !== undefined ? await wd.ensure(agent, signal) : agent.session.header.cwd
+      if (signal.aborted) return decision
+      const lookup = { cwd, signal, scope: agent }
+
+      const visible = visibleSkillInvocationsIn(agent.session)
+      const alreadyInjected = injectedSkillNamesIn(decision.messages)
+      const queue: string[] = []
+      const queued = new Set<string>()
+      const enqueue = (name: string): void => {
+        if (!queued.has(name) && !alreadyInjected.has(name)) {
+          queued.add(name)
+          queue.push(name)
+        }
+      }
+
+      if (hasUser) {
+        for (const name of normalizeConfiguredSkills(this.config.plannerSkills.get())) {
+          if (!visible.has(name)) enqueue(name)
+        }
+      }
+
+      const listed = await skills.list(lookup)
+      if (signal.aborted) return decision
+      const userOnlyNames = listed
+        .filter(s => !s.invocation.modelInvocable && s.invocation.userInvocable)
+        .map(s => s.name)
+      for (const name of matchMentionedUserOnlySkills(messages, userOnlyNames)) {
+        enqueue(name)
+      }
+
+      for (const dep of extractDependenciesFromInjectedMessages(decision.messages)) {
+        if (!visible.has(dep)) enqueue(dep)
+      }
+
+      if (queue.length === 0) return decision
+
+      const visited = new Set<string>()
+      const injections: UserMessage[] = []
+      while (queue.length > 0 && injections.length < MAX_SKILL_INJECTIONS) {
+        const skillName = queue.shift()!
+        if (visited.has(skillName) || alreadyInjected.has(skillName)) continue
+        visited.add(skillName)
+        const skill = await skills.get(skillName, lookup)
+        if (signal.aborted) return decision
+        if (skill === undefined || (!skill.invocation.userInvocable && !skill.invocation.modelInvocable)) continue
+        injections.push(createUserMessage({
+          content: [{ type: 'text', text: renderSkillContent(skill) }],
+          source: { kind: 'skill-invocation', name: skill.name, form: 'instructions' },
+        }))
+        alreadyInjected.add(skill.name)
+        for (const dep of extractSkillDependencies(skill)) {
+          if (!visited.has(dep) && !alreadyInjected.has(dep) && !visible.has(dep)) {
+            enqueue(dep)
+          }
+        }
+      }
+      if (injections.length === 0) return decision
+      return { ...decision, messages: [...decision.messages, ...injections] }
+    } catch (error: unknown) {
+      if (!signal.aborted) {
+        this.ctx.logger.warn('dsh-orchestrator: planner skill injection failed: %o', error)
+      }
+      return decision
+    }
+  }
+
+  /**
    * Activation from the shim (virtual route selected) or `/orchestrator on`.
    * `restore` overrides the replaced-selection snapshot: the instant path sees
    * the virtual route already committed, so the caller passes the previous
    * selection it captured before the append landed.
    */
-  private activate(agent: Agent, decision: PreStepDecision, restore?: ModelSelection, deferForUser = false): PreStepDecision {
+  private activate(agent: Agent, decision: PreStepDecision, restore?: ModelSelection, deferForUser = false, model?: string): PreStepDecision {
     const session = agent.session
     this.pendingActivate.delete(session)
-    const values = this.values(session)
+    const current = agent.model.current()
+    const combo = model ?? (current?.provider === ROUTE && isVirtualModel(current.model) ? current.model : DEFAULT_COMBO)
+    const values = this.values(session, combo)
     const planner = routeOf(values.planner)
     const executor = routeOf(values.executor)
     if (!values.enabled) return decision
     if (planner === undefined || planner.provider === ROUTE) return decision
-    if (executor === undefined) return withNotice(decision, NOTICES.notConfigured)
+    if (executor === undefined) return withNotice(decision, combo === DEFAULT_COMBO ? NOTICES.notConfigured : NOTICES.comboNotConfigured)
     if (sameSelection(planner, executor)) return withNotice(decision, NOTICES.sameModel)
     // The selection the loop replaces, so the model-menu toggle can hand it
     // back on uncheck. A session that already ran the virtual route (the
     // desktop default model) has no real route to restore: fall back to the
     // configured planner route, which is the only sensible real model.
-    const current = agent.model.current()
     const restoreSelection = restore !== undefined && restore.provider !== ROUTE
       ? restore
       : (current === undefined || current.provider === ROUTE ? planner : current)
+    this.comboOfSession.set(session, combo)
     if (deferForUser) {
       this.pendingUserRole.set(session, {
         role: 'planner',
@@ -868,13 +1023,14 @@ export default class Orchestrator extends Service {
         prev: null,
         selection: planner,
         restore: restoreSelection,
+        combo,
       })
     } else {
       this.transition(session, 'planner', 'activate', { plan: null, notes: null, selection: planner, restore: restoreSelection })
     }
     this.adapter.setRole(session, 'planner', this.routesOf(values))
     // The loop runs on the virtual route; the adapter picks the role's model.
-    this.ensureVirtual(agent)
+    this.ensureVirtual(agent, combo)
     return decision
   }
 
@@ -908,12 +1064,21 @@ export default class Orchestrator extends Service {
       }
       // `ensureVirtual` also appends a virtual selection, which re-enters this
       // method once the loop is already active: the guard must come first.
-      if (state.role !== null) return
+      if (state.role !== null && !isVirtualModel(selection.model)) return
+      // Another combination of the same virtual provider: restart the loop on it.
+      if (state.role !== null && selection.model !== this.comboOfSession.get(session)) {
+        if (this.hasOpenTurn(session)) {
+          this.pendingActivate.add(session)
+          return
+        }
+        this.off(session)
+      }
+      if (this.state(session).role !== null) return
       if (this.hasOpenTurn(session)) {
         this.pendingActivate.add(session)
         return
       }
-      this.activate(agent, { kind: 'enter', messages: [] }, previous)
+      this.activate(agent, { kind: 'enter', messages: [] }, previous, false, isVirtualModel(selection.model) ? selection.model : DEFAULT_COMBO)
       return
     }
     this.pendingActivate.delete(session)
@@ -937,31 +1102,44 @@ export default class Orchestrator extends Service {
       if (verb === 'status' || verb === '') {
         const state = this.state(session)
         if (state.role === null) return { kind: 'success', text: 'Orchestrator is off.' }
+        const combo = this.comboOfSession.get(session) ?? DEFAULT_COMBO
         const round = state.plan === null ? '' : `, review round ${state.reviewRound}/${this.values(session).maxReviewRounds}`
-        return { kind: 'success', text: `Orchestrator: ${state.role} (${state.reason}${round}), ${state.executorSteps} executor steps, ${state.consecutiveFailures} consecutive failures.` }
+        return { kind: 'success', text: `Orchestrator: ${state.role} (${state.reason}${round}), ${state.executorSteps} executor steps, ${state.consecutiveFailures} consecutive failures, combo: ${combo}.` }
       }
       if (verb === 'on') {
-        const values = this.values(session)
+        const cleaned = input.trim().replace(/^\/?\s*orchestrator\b/i, '').trim()
+        const [, arg = ''] = cleaned.split(/\s+/).filter(Boolean)
+        if (arg === '') return { kind: 'error', text: `Usage: /orchestrator on [${availableCombos(this.config).join('|')}]` }
+        const picked = comboModelArg(this.config, arg)
+        const combo = picked.model
+        if (combo === undefined) {
+          return { kind: 'error', text: NOTICES.unknownCombo(picked.names) }
+        }
+        const values = this.values(session, combo)
         if (!values.enabled) return { kind: 'error', text: 'Orchestrator is disabled (config `enabled`).' }
         const planner = routeOf(values.planner)
         const executor = routeOf(values.executor)
-        if (planner === undefined || planner.provider === ROUTE) return { kind: 'error', text: 'No planner model configured (run /orchestrator config).' }
-        if (executor === undefined) return { kind: 'error', text: 'No executor model configured (run /orchestrator config).' }
+        if (planner === undefined || planner.provider === ROUTE) return { kind: 'error', text: combo === DEFAULT_COMBO ? 'No planner model configured (run /orchestrator config).' : `Combination ${combo} has no planner model.` }
+        if (executor === undefined) return { kind: 'error', text: combo === DEFAULT_COMBO ? 'No executor model configured (run /orchestrator config).' : `Combination ${combo} has no executor model.` }
         if (sameSelection(planner, executor)) return { kind: 'error', text: 'Planner and executor are the same model; nothing to orchestrate.' }
         this.pendingOff.delete(session)
         if (this.hasOpenTurn(session)) {
           this.pendingActivate.add(session)
-          return { kind: 'success', text: 'Activating the orchestrator from the next step.' }
+          agent.model.select({ provider: ROUTE, model: combo })
+          this.comboOfSession.set(session, combo)
+          return { kind: 'success', text: `Activating the orchestrator (${combo}) from the next step.` }
         }
         // Same restore computation as `activate`: the current real route, or
         // the configured planner route when the virtual route already owns the
         // selection.
         const current = agent.model.current()
         const restore = current === undefined || current.provider === ROUTE ? planner : current
+        if (this.state(session).role !== null) this.off(session)
+        this.comboOfSession.set(session, combo)
         this.transition(session, 'planner', 'activate', { plan: null, notes: null, selection: planner, restore })
         this.adapter.setRole(session, 'planner', this.routesOf(values))
-        this.ensureVirtual(agent)
-        return { kind: 'success', text: 'Orchestrator on — you are the planner. Use /orchestrator off to leave.' }
+        this.ensureVirtual(agent, combo)
+        return { kind: 'success', text: `Orchestrator on (${combo}) — you are the planner. Use /orchestrator off to leave.` }
       }
       if (verb === 'off') {
         this.pendingActivate.delete(session)
@@ -972,7 +1150,7 @@ export default class Orchestrator extends Service {
         if (this.state(session).role !== null) this.off(session)
         return { kind: 'success', text: 'Orchestrator is off.' }
       }
-      return { kind: 'error', text: 'Usage: /orchestrator on|off|status|config' }
+      return { kind: 'error', text: 'Usage: /orchestrator on [combo]|off|status|config' }
     } catch (error: unknown) {
       return { kind: 'error', text: this.recordFailure(session, 'command', error) }
     }

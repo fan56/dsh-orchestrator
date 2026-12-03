@@ -23,6 +23,15 @@ test('Config(...) yields volatile leaves (boolean and string) with defaults', ()
   assert.equal(config.executorStepCap.get(), 30)
   assert.equal(config.toolFailThreshold.get(), 2)
   assert.equal(config.maxReviewRounds.get(), 2)
+  assert.deepEqual(config.plannerSkills.get(), [])
+})
+
+test('Config(...) accepts plannerSkills and keeps skill allowed for planner', async () => {
+  const config = Config({ plannerSkills: ['wayfinder', 'grill-me'] })
+  assert.deepEqual(config.plannerSkills.get(), ['wayfinder', 'grill-me'])
+  const { PLANNER_ALLOWED_TOOLS, plannerDenialReason } = await import('../policy.js')
+  assert.ok(PLANNER_ALLOWED_TOOLS.has('skill'))
+  assert.equal(plannerDenialReason('skill'), undefined)
 })
 
 test('Config(...) accepts the enabled flag and numeric overrides from YAML', () => {
