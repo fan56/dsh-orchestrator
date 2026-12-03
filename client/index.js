@@ -188,6 +188,10 @@ window.__ModuleLoader__.load({
         replyLabel: 'LLM 回复',
         replyExpand: '点击展开',
         replyCollapse: '收起',
+        repliesCollapsedTitle: '已折叠较早 {hidden} 条 LLM 回复（共 {total} 条）',
+        repliesAllTitle: '全部 {total} 条 LLM 回复',
+        repliesExpandAll: '展开全部',
+        repliesCollapseRecent: '仅显示最近 {count} 条',
         finalStatus: '本轮编排已完成',
         finalSummaryMeta: '全流程汇总：{summary}',
         mdCopy: '复制',
@@ -338,6 +342,10 @@ window.__ModuleLoader__.load({
         replyLabel: 'LLM reply',
         replyExpand: 'Expand',
         replyCollapse: 'Collapse',
+        repliesCollapsedTitle: '{hidden} earlier LLM replies collapsed ({total} total)',
+        repliesAllTitle: 'All {total} LLM replies',
+        repliesExpandAll: 'Show all',
+        repliesCollapseRecent: 'Latest {count} only',
         finalStatus: 'Orchestration completed',
         finalSummaryMeta: 'Summary: {summary}',
         mdCopy: 'Copy',
@@ -1702,11 +1710,14 @@ window.__ModuleLoader__.load({
       return t('doneTitle')
     }
 
+    const RECENT_REPLIES_LIMIT = 2
+
     /** Transcript card for one Planner or Executor phase (tool latest, ask/todo, clickable 1-line replies). */
     function OrchestratorPhaseCard(props) {
       const t = typeof props.t === 'function' ? props.t : (key) => key
       const liveView = typeof props.useProjection === 'function' ? props.useProjection('orchestrator') : undefined
       const [openReplies, setOpenReplies] = useState({})
+      const [showAllReplies, setShowAllReplies] = useState(false)
       const node = props.node
       const data = node && node.data ? node.data : {}
       const role = data.role === 'executor' ? 'executor' : 'planner'
@@ -1729,6 +1740,11 @@ window.__ModuleLoader__.load({
       const latestTool = card ? card.latestTool : null
       const asks = card ? card.asks : []
       const replies = card ? card.replies : []
+      const hasMoreReplies = replies.length > RECENT_REPLIES_LIMIT
+      const visibleReplies = hasMoreReplies && !showAllReplies
+        ? replies.slice(-RECENT_REPLIES_LIMIT)
+        : replies
+      const hiddenRepliesCount = replies.length - visibleReplies.length
       const phase = closed ? phaseOf(data) : null
       const hasBody = todos.length > 0 || latestTool !== null || asks.length > 0 || replies.length > 0 || phase !== null
 
@@ -1808,7 +1824,27 @@ window.__ModuleLoader__.load({
           }),
           replies.length > 0
             ? h('div', { className: 'dsh-orc-replies' },
-              ...replies.map((reply) => {
+              hasMoreReplies
+                ? h('button', {
+                  type: 'button',
+                  className: 'dsh-orc-repliesToggle',
+                  'data-open': showAllReplies ? '1' : '0',
+                  'aria-expanded': showAllReplies ? 'true' : 'false',
+                  onClick: () => setShowAllReplies(prev => !prev),
+                },
+                h('span', { className: 'dsh-orc-replyChev', 'aria-hidden': 'true' },
+                  h('svg', { width: 11, height: 11, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2.2, strokeLinecap: 'round', strokeLinejoin: 'round' },
+                    h('path', { d: 'm9 18 6-6-6-6' }))),
+                h('span', { className: 'dsh-orc-repliesSummary' },
+                  showAllReplies
+                    ? t('repliesAllTitle', { total: String(replies.length) })
+                    : t('repliesCollapsedTitle', { hidden: String(hiddenRepliesCount), total: String(replies.length), visible: String(RECENT_REPLIES_LIMIT) })),
+                h('span', { className: 'dsh-orc-replyHint' },
+                  showAllReplies
+                    ? t('repliesCollapseRecent', { count: String(RECENT_REPLIES_LIMIT) })
+                    : t('repliesExpandAll', { total: String(replies.length) })))
+                : null,
+              ...visibleReplies.map((reply) => {
                 const key = String(reply.seq)
                 const open = openReplies[key] === true
                 const preview = stripMarkdownLine(reply.text) || reply.text.trim()
@@ -1928,6 +1964,11 @@ body[data-ds-dark-theme]{--orc-surface:var(--dsw-alias-bg-layer-1);--orc-surface
 .dsh-orc-askRow[data-status="pending"] .dsh-orc-askA{color:var(--orc-warn)}
 .dsh-orc-askRow[data-status="cancelled"] .dsh-orc-askA,.dsh-orc-askRow[data-status="error"] .dsh-orc-askA{color:var(--dsw-alias-label-tertiary)}
 .dsh-orc-replies{display:flex;flex-direction:column;gap:5px;min-width:0}
+.dsh-orc-repliesToggle{width:100%;display:flex;align-items:center;gap:7px;padding:4px 9px;border:1px dashed var(--orc-border);border-radius:8px;background:var(--orc-surface-sub);cursor:pointer;text-align:left;color:var(--dsw-alias-label-secondary);font:inherit;font-size:11.5px;line-height:18px;min-width:0}
+.dsh-orc-repliesToggle:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
+.dsh-orc-repliesToggle:focus-visible{outline:2px solid var(--dsw-alias-state-focus-border);outline-offset:-2px}
+.dsh-orc-repliesToggle[data-open="1"] .dsh-orc-replyChev{transform:rotate(90deg);color:var(--orc-accent)}
+.dsh-orc-repliesSummary{flex:1 1 0%;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .dsh-orc-reply{border:1px solid var(--orc-border-soft);border-radius:8px;background:var(--orc-surface);min-width:0;overflow:hidden}
 body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
 .dsh-orc-replyBtn{width:100%;display:flex;align-items:center;gap:7px;padding:6px 9px;border:0;background:transparent;cursor:pointer;text-align:left;color:inherit;font:inherit;min-width:0;white-space:nowrap}
@@ -1948,7 +1989,7 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
 .dsh-orc-cardMetrics,.dsh-orc-finalMetrics{display:flex;align-items:center;gap:8px;flex-wrap:wrap;color:var(--dsw-alias-label-tertiary);font-size:11.5px;line-height:18px;font-variant-numeric:tabular-nums}
 .dsh-orc-finalMetrics{margin-top:10px;padding-top:8px;border-top:1px solid var(--orc-border-soft)}
 .dsh-orc-nodeMetric[data-warn="1"]{color:var(--orc-err)}
-[data-orchestrator-muted][data-chat-group-part="response"],[data-orchestrator-muted][data-chat-group-part="reasoning"],[data-orchestrator-muted][data-chat-flow-kind="tool-call"]{display:none!important}
+[data-orchestrator-muted][data-chat-group-part="response"],[data-orchestrator-muted][data-chat-group-part="reasoning"],[data-orchestrator-muted][data-chat-flow-kind="tool-call"],[data-orchestrator-muted][data-step-process]{display:none!important}
 .dsh-orc-dock{box-sizing:border-box;width:calc(100% - var(--dsh-composer-side-clearance) - var(--dsh-composer-side-clearance) - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset));margin:0 auto;display:flex;flex-direction:column;font-size:12px}
 .dsh-orc-bar{isolation:isolate;box-sizing:border-box;width:100%;max-width:calc(var(--dsh-composer-card-max-width) - 4 * var(--dsh-composer-dock-inset));--dsw-elevation-stroke-color:var(--orc-border);border-radius:var(--dsw-radius-md);height:32px;box-shadow:var(--dsw-elevation-panel),0 0 0 1px var(--orc-border-soft);border:0;align-items:center;gap:6px;margin:0 auto;padding:3px 9px;display:flex;position:relative;background:0 0;color:var(--dsw-alias-label-primary);font:inherit;text-align:left;min-width:0;overflow:visible}
 .dsh-orc-bar:before{z-index:-1;border-radius:inherit;background:var(--dsw-specific-menu);backdrop-filter:var(--dsw-menu-backdrop-filter);content:"";pointer-events:none;position:absolute;inset:0}
@@ -2087,7 +2128,12 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
         }
         const end = at + 1 < boundaries.length ? boundaries[at + 1] : rows.length
         for (let index = start + 1; index < end; index += 1) {
-          if (isPhaseOutput(rows[index])) targets.add(rows[index])
+          const row = rows[index]
+          if (isPhaseOutput(row)) {
+            targets.add(row)
+            const group = typeof row.closest === 'function' ? row.closest('[data-step-process]') : null
+            if (group) targets.add(group)
+          }
         }
       }
       const marked = Array.from(container.querySelectorAll('[data-orchestrator-muted]') ?? [])

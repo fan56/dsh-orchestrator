@@ -1030,6 +1030,49 @@ describe('the dock displays whole-session state and phase cards live in the tran
     assert.equal(propsOf(closedEl, 'dsh-orc-nodeMetric').filter(p => p['data-warn'] === '1').length, 1)
   })
 
+  it('collapses phase card LLM replies to the latest 2 by default and expands/collapses on click', () => {
+    resetFakeState()
+    const manyReplies = [
+      { seq: 11, text: 'Reply #1' },
+      { seq: 12, text: 'Reply #2' },
+      { seq: 13, text: 'Reply #3' },
+      { seq: 14, text: 'Reply #4' },
+      { seq: 15, text: 'Reply #5' },
+    ]
+    const cardData = {
+      seq: 10, time: 1_700_000_000_000, closeTime: 1_700_000_005_000,
+      role: 'executor', prev: 'planner', reason: 'handoff', reviewRound: 0,
+      plan: '# P', model: 'glm-5.3', closed: true, closedReason: 'review',
+      closedCard: {
+        openSeq: 10, role: 'executor', startedAt: 1_700_000_000_000,
+        latestTool: null, asks: [], todos: [],
+        replies: manyReplies,
+      },
+      phase: { toolCalls: 0, toolFailures: 0, reasoningBlocks: 0 },
+      phaseSteps: 5,
+    }
+    const render = () => renderWithState(() => __test.OrchestratorPhaseCard({ t: tWithParams, node: { data: cardData } }))
+
+    const collapsed = render()
+    assert.equal(propsOf(collapsed, 'dsh-orc-replyBtn').length, 2, 'only latest 2 replies are visible initially')
+    assert.equal(textsOf(collapsed).includes('Reply #3'), false)
+    assert.ok(textsOf(collapsed).includes('Reply #4'))
+    assert.ok(textsOf(collapsed).includes('Reply #5'))
+    const toggle = propsOf(collapsed, 'dsh-orc-repliesToggle')[0]
+    assert.equal(toggle?.['aria-expanded'], 'false')
+    assert.ok(textsOf(collapsed).some(text => text.includes('"hidden":"3"') && text.includes('"total":"5"')))
+
+    ;(toggle?.onClick as () => void)()
+    const expanded = render()
+    assert.equal(propsOf(expanded, 'dsh-orc-replyBtn').length, 5, 'clicking toggle shows all 5 replies')
+    assert.equal(propsOf(expanded, 'dsh-orc-repliesToggle')[0]?.['aria-expanded'], 'true')
+    assert.ok(textsOf(expanded).includes('Reply #1'))
+
+    ;(propsOf(expanded, 'dsh-orc-repliesToggle')[0]?.onClick as () => void)()
+    const reCollapsed = render()
+    assert.equal(propsOf(reCollapsed, 'dsh-orc-replyBtn').length, 2, 'clicking toggle again folds back to latest 2')
+  })
+
   it('FinalReplyCard renders Markdown via host MarkdownText when available and falls back safely in Node tests', () => {
     resetFakeState()
     const doneNode = {
@@ -1141,6 +1184,7 @@ class FakeNode {
     if (sel === '[data-chat-flow-kind]') return this.attrs.has('data-chat-flow-kind')
     if (sel === '[data-chat-node-key]') return this.attrs.has('data-chat-node-key')
     if (sel === '[data-orchestrator-muted]') return this.attrs.has('data-orchestrator-muted')
+    if (sel === '[data-step-process]') return this.attrs.has('data-step-process')
     const compound = /^\.dsh-orc-node\[data-kind="(.+)"\]$/.exec(sel)
     if (compound) return this.className.split(' ').includes('dsh-orc-node') && this.attrs.get('data-kind') === compound[1]
     return false
@@ -1387,6 +1431,40 @@ describe('mute phase replies', () => {
     assert.equal(muted(t1), true, 'the tool row beside them is still collapsed')
   })
 
+  it('also mutes wrapping [data-step-process] group containers inside active phases, but leaves them visible in normal turns', () => {
+    const groupOf = (children: FakeNode[], turn: string) => {
+      const group = node({ 'data-chat-group-key': `g-${turn}`, 'data-step-process': 'true', 'data-chat-turn': turn }, '')
+      group.children = children
+      children.forEach((child) => { child.parent = group })
+      return group
+    }
+    const normalReason = reasoning()
+    const normalTool = tool()
+    const normalGroup = groupOf([normalReason, normalTool], '1')
+    const uNormal = user()
+
+    const handoff = role('handoff')
+    const orcReason = reasoning()
+    const orcTool = tool()
+    const orcGroup = groupOf([orcReason, orcTool], '2')
+
+    const off = offRow()
+    const uAfter = user()
+    const afterTool = tool()
+    const afterGroup = groupOf([afterTool], '3')
+
+    const root = siblings([uNormal, normalGroup, handoff, orcGroup, off, uAfter, afterGroup])
+    __test.mutePhaseReplies(root)
+
+    assert.equal(normalGroup.getAttribute('data-orchestrator-muted'), null)
+    assert.equal(normalTool.getAttribute('data-orchestrator-muted'), null)
+    assert.equal(muted(orcGroup), true, 'step-process summary header container inside phase is hidden')
+    assert.equal(muted(orcReason), true)
+    assert.equal(muted(orcTool), true)
+    assert.equal(afterGroup.getAttribute('data-orchestrator-muted'), null)
+    assert.equal(afterTool.getAttribute('data-orchestrator-muted'), null)
+  })
+
   it('survives an absent or hostile container instead of throwing', () => {
     for (const bad of [null, undefined, {}, { querySelectorAll: () => [] }, { querySelectorAll: () => null }]) {
       assert.doesNotThrow(() => __test.mutePhaseReplies(bad), String(bad))
@@ -1405,6 +1483,7 @@ describe('mute phase replies', () => {
       '[data-orchestrator-muted][data-chat-group-part="response"]',
       '[data-orchestrator-muted][data-chat-group-part="reasoning"]',
       '[data-orchestrator-muted][data-chat-flow-kind="tool-call"]',
+      '[data-orchestrator-muted][data-step-process]',
     ]) {
       assert.ok(selectors.includes(selector), `the rule must match the marked element itself: ${selector}`)
     }
