@@ -199,6 +199,7 @@ window.__ModuleLoader__.load({
         repliesExpandAll: '展开全部',
         repliesCollapseRecent: '仅显示最近 {count} 条',
         finalStatus: '本轮编排已完成',
+        finalDirectStatus: '直接回复',
         finalSummaryMeta: '全流程汇总：{summary}',
         mdCopy: '复制',
         mdCopied: '已复制',
@@ -359,6 +360,7 @@ window.__ModuleLoader__.load({
         repliesExpandAll: 'Show all',
         repliesCollapseRecent: 'Latest {count} only',
         finalStatus: 'Orchestration completed',
+        finalDirectStatus: 'Direct reply',
         finalSummaryMeta: 'Summary: {summary}',
         mdCopy: 'Copy',
         mdCopied: 'Copied',
@@ -1517,8 +1519,10 @@ window.__ModuleLoader__.load({
      * Build a timeline definition for one phase card role (`planner` or `executor`).
      * Each phase opens at `ROLE_RECORD` (`data.role === phaseRole`) and closes
      * in place when a subsequent `ROLE_RECORD` (carrying `closedCard`) or
-     * direct-answer `PHASE_RECORD` freezes it. `groupTree: 'turn'` keeps every
-     * card outside the Turn's folded process disclosure.
+     * direct-answer `PHASE_RECORD` freezes it. A `direct` `'done'` record
+     * (planner answered without a plan) also closes it, but hands its replies
+     * to the final card. `groupTree: 'turn'` keeps every card outside the
+     * Turn's folded process disclosure.
      */
     function hasPhaseWork(data) {
       const card = cardOf(data && data.closedCard)
@@ -1527,6 +1531,14 @@ window.__ModuleLoader__.load({
       if (phase && (phase.toolCalls > 0 || phase.toolFailures > 0 || phase.reasoningBlocks > 0)) return true
       if (Number.isInteger(data && data.phaseSteps) && data.phaseSteps > 0) return true
       return false
+    }
+
+    /** Tool / ask / todo activity of a closed card: what still deserves its own row once the replies moved to the final card. */
+    function hasToolWork(data) {
+      const card = cardOf(data && data.closedCard)
+      if (card && (card.latestTool !== null || card.asks.length > 0 || card.todos.length > 0)) return true
+      const phase = phaseOf(data)
+      return phase !== null && (phase.toolCalls > 0 || phase.toolFailures > 0)
     }
 
     function makePhaseTimelineDefinition(phaseRole, kind) {
@@ -1571,6 +1583,7 @@ window.__ModuleLoader__.load({
             model: selectionModelOf(data),
             closed: false,
             closedReason: '',
+            closedDirect: false,
             closedCard: null,
             phase: null,
             phaseSteps: null,
@@ -1580,6 +1593,20 @@ window.__ModuleLoader__.load({
           if (context.state === undefined) return undefined
           if (match.role !== 'end') return context.state
           const data = match.event.data || {}
+          const closedCard = cardOf(data.closedCard) ?? null
+          if (data.direct === true) {
+            // Direct answer: the final card that follows carries the reply in full.
+            return {
+              ...context.state,
+              closed: true,
+              closeTime: match.event.time,
+              closedReason: typeof data.reason === 'string' ? data.reason : '',
+              closedDirect: true,
+              closedCard: closedCard === null ? context.state.closedCard : { ...closedCard, replies: [] },
+              phase: phaseOf(data) ?? context.state.phase,
+              phaseSteps: Number.isInteger(data.phaseSteps) && data.phaseSteps >= 0 ? data.phaseSteps : context.state.phaseSteps,
+            }
+          }
           if (match.event.type === PHASE_RECORD) {
             return {
               ...context.state,
@@ -1594,7 +1621,7 @@ window.__ModuleLoader__.load({
             closed: true,
             closeTime: match.event.time,
             closedReason: typeof data.reason === 'string' ? data.reason : '',
-            closedCard: cardOf(data.closedCard) ?? context.state.closedCard,
+            closedCard: closedCard ?? context.state.closedCard,
             phase: phaseOf(data) ?? context.state.phase,
             phaseSteps: Number.isInteger(data.phaseSteps) && data.phaseSteps >= 0 ? data.phaseSteps : context.state.phaseSteps,
           }
@@ -1602,6 +1629,9 @@ window.__ModuleLoader__.load({
         buildViewNode(context) {
           const state = context.state
           if (state === undefined) return null
+          // A direct answer only leaves a row when the planner actually used tools;
+          // otherwise the final card alone is the reply.
+          if (state.closed === true && state.closedDirect === true && !hasToolWork(state)) return null
           // Empty toggle-on/user-reset/off phases with zero agent activity should not leave phantom cards.
           if (state.closed === true
             && state.closedReason !== 'handoff'
@@ -1639,7 +1669,7 @@ window.__ModuleLoader__.load({
     const plannerTimelineDefinition = makePhaseTimelineDefinition('planner', 'orchestrator-planner')
     const executorTimelineDefinition = makePhaseTimelineDefinition('executor', 'orchestrator-executor')
 
-    /** Final reply card opened when a planned loop closes with `reason: 'done'`. */
+    /** Final reply card opened when a planner turn closes with `reason: 'done'` (planned loop, or `direct` one-shot reply). */
     const finalTimelineDefinition = {
       kind: 'orchestrator-final',
       target: 'chat',
@@ -1656,6 +1686,7 @@ window.__ModuleLoader__.load({
           time: match.event.time,
           role: 'final',
           reason: 'done',
+          direct: data.direct === true,
           reviewRound: Number.isInteger(data.reviewRound) ? data.reviewRound : 0,
           model: selectionModelOf(data),
           summary: typeof data.summary === 'string' ? data.summary : '',
@@ -1993,16 +2024,19 @@ window.__ModuleLoader__.load({
         ? data.summary.trim()
         : t('doneFallbackSummary')
       const phase = phaseOf(data)
+      const direct = data.direct === true
       const metaParts = []
       if (typeof data.model === 'string' && data.model !== '') metaParts.push(data.model)
-      if (Number.isInteger(data.reviewRound)) metaParts.push(t('reviewRound', { round: String(data.reviewRound) }))
+      if (!direct && Number.isInteger(data.reviewRound)) metaParts.push(t('reviewRound', { round: String(data.reviewRound) }))
       const clock = clockOf(data.time)
       if (clock !== '') metaParts.push(clock)
+      // A one-shot reply with no tool use needs no "0 commands" metrics row.
+      const showMetrics = !direct || (phase !== null && (phase.toolCalls > 0 || phase.toolFailures > 0))
 
       return h('div', {
         className: 'dsh-orc-card',
         'data-role': 'final',
-        'data-kind': 'done',
+        'data-kind': direct ? 'direct' : 'done',
         'data-orchestrator-node': '',
       },
       h('div', { className: 'dsh-orc-cardHead' },
@@ -2010,7 +2044,7 @@ window.__ModuleLoader__.load({
           h('svg', { width: 11, height: 11, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
             h('path', { d: 'M20 6 9 17l-5-5' })),
           t('badgeFinal')),
-        h('span', { className: 'dsh-orc-cardStatus' }, t('finalStatus')),
+        h('span', { className: 'dsh-orc-cardStatus' }, t(direct ? 'finalDirectStatus' : 'finalStatus')),
         h('div', { className: 'dsh-orc-cardMeta' },
           ...metaParts.map((part, idx) => h('span', {
             key: `fm${idx}`,
@@ -2019,7 +2053,7 @@ window.__ModuleLoader__.load({
           }, part)))),
       h('div', { className: 'dsh-orc-finalBody' },
         h(CardMarkdown, { text: summaryText, variant: 'body', t }),
-        renderCardMetrics(phase, data.phaseSteps, true, t, 'dsh-orc-finalMetrics')))
+        showMetrics ? renderCardMetrics(phase, data.phaseSteps, true, t, 'dsh-orc-finalMetrics') : null))
     }
 
     const DOCK_CSS = `
