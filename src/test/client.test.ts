@@ -84,6 +84,20 @@ interface Mod {
       buildViewNode: (context: { key: string, id: string, state: Record<string, unknown>, matches: { location: unknown }[] }) => Record<string, unknown> | null
     }
     OffBoundaryCard: () => unknown
+    createQuotaStore: (call: (route: string) => Promise<unknown>, now?: () => number) => {
+      snapshot(route: string): unknown
+      subscribe(listener: () => void): () => void
+      refresh(route: string): Promise<void>
+      invalidateAll(): void
+      tick(): void
+    }
+    formatQuota: (windows: unknown) => string
+    quotaLevelOf: (windows: unknown) => 'ok' | 'warn' | 'err'
+    quotaResetIn: (windows: unknown, now?: number) => string
+    QuotaChip: (props: Record<string, unknown>) => unknown
+    dockGaugeIcon: (pct: number, size?: number) => unknown
+    OrchestratorDock: (props: Record<string, unknown>) => unknown
+    QUOTA_API_PATH: string
   }
 }
 
@@ -106,6 +120,7 @@ interface Draft {
   executorStepCap: number
   toolFailThreshold: number
   maxReviewRounds: number
+  quotaEnabled?: boolean
 }
 type Translate = (key: string, params?: Record<string, unknown>) => string
 
@@ -119,20 +134,27 @@ let fakeStateCursor = 0
 let currentFakeEffects: { deps: unknown[] | undefined, cleanup?: () => void }[] = []
 let fakeEffectCursor = 0
 
-/** Reset fake React state/effect slots before rendering a stateful component across re-renders. */
+/** Reset fake React state/effect/ref slots before rendering a stateful component across re-renders. */
 function resetFakeState() {
   currentFakeState = []
   fakeStateCursor = 0
   currentFakeEffects = []
   fakeEffectCursor = 0
+  currentFakeRefs = []
+  fakeRefCursor = 0
 }
 
 /** Re-render one component starting at hook slot 0, preserving updated state across clicks. */
 function renderWithState<T>(render: () => T): T {
   fakeStateCursor = 0
   fakeEffectCursor = 0
+  fakeRefCursor = 0
   return render()
 }
+
+/** Ref slots of the fake React, reset per module load like state slots. */
+let currentFakeRefs: Array<{ current: unknown }> = []
+let fakeRefCursor = 0
 
 /** Evaluate client/index.js and return its factory module. */
 function loadClient(opts: { MarkdownText?: unknown } = {}): { mod: Mod, id: string } {
@@ -160,6 +182,12 @@ function loadClient(opts: { MarkdownText?: unknown } = {}): { mod: Mod, id: stri
       }
     },
     useMemo: (fn: () => unknown) => fn(),
+    useRef: (initial: unknown) => {
+      const idx = fakeRefCursor
+      fakeRefCursor += 1
+      if (!(idx in currentFakeRefs)) currentFakeRefs[idx] = { current: initial }
+      return currentFakeRefs[idx]
+    },
     useState: (initial: unknown) => {
       const idx = fakeStateCursor
       fakeStateCursor += 1
@@ -196,14 +224,28 @@ function loadClient(opts: { MarkdownText?: unknown } = {}): { mod: Mod, id: stri
 }
 
 /** A context whose every effect runs immediately and whose registrations are recorded. */
-function fakeContext(services: { configForms?: { get: (entryId: string) => unknown }, uiConversation?: boolean, catalogGroups?: unknown[], catalogDefault?: unknown } = {}) {
+function fakeContext(services: { configForms?: { get: (entryId: string) => unknown }, uiConversation?: boolean, catalogGroups?: unknown[], catalogDefault?: unknown, quotaResult?: unknown } = {}) {
   const registrations: { options: Record<string, unknown>, Component: unknown }[] = []
   const injects: string[] = []
   const locales: string[] = []
   const events: string[] = []
   const registeredDefinitions: unknown[] = []
   const selectModelCalls: Record<string, unknown>[] = []
+  const quotaCalls: string[] = []
   const ctx = {
+    connection: {
+      rpc: {
+        call: async (channel: string, path: string, payload: { route: string }) => {
+          // The real `connection.rpc.call('/api', <method>)` splits the method
+          // on '/' and rejects a leading empty segment; assert the exact
+          // contract here so a regression fails loudly in tests, not in GUI.
+          assert.equal(channel, '/api', 'quota rpc channel must be /api')
+          assert.equal(path, 'dsh-orchestrator/quota', 'quota rpc method must be channel-relative')
+          quotaCalls.push(payload?.route ?? '')
+          return (services.quotaResult ?? { ok: true, value: { windows: [] } })
+        },
+      },
+    },
     locale: {
       bind: (ns: string) => {
         assert.equal(ns, 'dshOrchestrator')
@@ -256,13 +298,13 @@ function fakeContext(services: { configForms?: { get: (entryId: string) => unkno
         register: (definition: unknown) => { registeredDefinitions.push(definition); return () => {} },
       },
     },
-    get: (name: string) => (name === 'configForms' ? services.configForms : undefined),
+    get: (name: string) => (name === 'configForms' ? services.configForms : name === 'connection' ? ctx.connection : undefined),
     effect: (fn: () => unknown) => {
       const disposer = fn()
       return typeof disposer === 'function' ? disposer : () => {}
     },
   }
-  return { ctx, registrations, injects, locales, events, registeredDefinitions, selectModelCalls }
+  return { ctx, registrations, injects, locales, events, registeredDefinitions, selectModelCalls, quotaCalls }
 }
 
 const route = (provider: string, model: string, effort = ''): Route => ({ provider, model, effort })
@@ -274,6 +316,7 @@ const draft = (over: Partial<Draft> = {}): Draft => ({
   executorStepCap: 30,
   toolFailThreshold: 2,
   maxReviewRounds: 5,
+  quotaEnabled: true,
   ...over,
 })
 
@@ -283,6 +326,7 @@ const { __test } = mod
 describe('client bundle contract', () => {
   it('loads under the package name so the loader attaches it to the bundle row', () => {
     assert.equal(id, '@aiwayds/dsh-orchestrator')
+    // connection is read via ctx.get, not injected, so surfaces without it still load the bundle.
     assert.deepEqual(mod.inject, ['slots', 'locale', 'remote', 'remote.session', 'uiConversation'])
   })
 
@@ -336,7 +380,14 @@ describe('draft normalization', () => {
       executorStepCap: 30,
       toolFailThreshold: 2,
       maxReviewRounds: 5,
+      quotaEnabled: true,
     })
+  })
+
+  it('defaults quotaEnabled to true and keeps an explicit false', () => {
+    assert.equal(__test.normalize({}).quotaEnabled, true)
+    assert.equal(__test.normalize({ quotaEnabled: false }).quotaEnabled, false)
+    assert.equal(__test.normalize({ quotaEnabled: 'x' }).quotaEnabled, true)
   })
 
   it('reads a stored route and ignores wrong types', () => {
@@ -1306,19 +1357,27 @@ const propsOf = (node: unknown, className: string): Record<string, unknown>[] =>
   return [...own, ...element.children.flatMap(child => propsOf(child, className))]
 }
 
+/** The part of the quota store the tests read. */
+type QuotaStoreLike = {
+  refresh(route: string): Promise<void>
+  tick(): void
+  invalidateAll(): void
+  snapshot(route: string): { text?: string, stale?: boolean, windows?: unknown[] } | null
+}
+
 describe('the dock displays whole-session state and phase cards live in the transcript', () => {
   const tWithParamsDock: Translate = (key, params) => key + JSON.stringify(params ?? {})
 
-  /** Render the dock bar against a projection view + session state. */
+  /** Render the dock bar against a projection view + session state. `rerender` reuses the same store/context. */
   const renderDock = (
     view: unknown,
-    opts: { sessionRunning?: boolean, useSession?: boolean, translate?: Translate } = {},
-  ): { texts: string[], classes: string[], element: unknown } => {
+    opts: { sessionRunning?: boolean, useSession?: boolean, translate?: Translate, quotaResult?: unknown, configForms?: { get: (entryId: string) => unknown } } = {},
+  ): { texts: string[], classes: string[], element: unknown, quotaCalls: string[], rerender: () => { texts: string[], classes: string[], element: unknown } } => {
     resetFakeState()
-    const { ctx, registrations } = fakeContext()
+    const { ctx, registrations, quotaCalls } = fakeContext({ ...(opts.quotaResult === undefined ? {} : { quotaResult: opts.quotaResult }), ...(opts.configForms === undefined ? {} : { configForms: opts.configForms }) })
     mod.apply(ctx)
     const dock = registrations.find(entry => entry.options.name === 'conversation.input.dock')
-    const element = renderWithState(() => (dock?.Component as (props: unknown) => unknown)({
+    const render = () => renderWithState(() => (dock?.Component as (props: unknown) => unknown)({
       t: opts.translate ?? tWithParamsDock,
       useProjection: (name: string) => {
         assert.equal(name, 'orchestrator')
@@ -1328,7 +1387,12 @@ describe('the dock displays whole-session state and phase cards live in the tran
         useSession: (selector: (s: { running: boolean }) => unknown) => selector({ running: opts.sessionRunning ?? false }),
       }),
     }))
-    return { texts: textsOf(element), classes: classNamesOf(element), element }
+    const element = render()
+    const rerender = () => {
+      const next = render()
+      return { texts: textsOf(next), classes: classNamesOf(next), element: next }
+    }
+    return { texts: textsOf(element), classes: classNamesOf(element), element, quotaCalls, rerender }
   }
 
   const barView = {
@@ -1744,7 +1808,216 @@ describe('the dock displays whole-session state and phase cards live in the tran
     })(pageEl)
     assert.equal(saveBtnStyle?.color, 'var(--dsw-alias-label-primary-foreground)')
   })
+
+  it('renders the quota chip beside the think level when the provider reports windows', async () => {
+    const view = { ...barView, selection: { provider: 'opencode-go', model: 'glm-5.4', reasoningEffort: 'max' } }
+    const windows = { ok: true, value: { windows: [{ key: '5h', usedPct: 30 }, { key: 'm', usedPct: 3 }] } }
+    const dock = renderDock(view, { quotaResult: windows, configForms: quotaFormOn() })
+    assert.ok(dock.quotaCalls.includes('opencode-go'))
+    // Chip unit level: same store semantics, driven directly because the fake
+    // React keeps child components lazy (hooks in the dock render never run).
+    const store = __test.createQuotaStore(async () => ({ ok: true, value: windows.value }))
+    store.refresh('opencode-go')
+    await new Promise(resolve => setImmediate(resolve))
+    resetFakeState()
+    const chip = (__test.QuotaChip as (props: unknown) => unknown)({ t: tWithParamsDock, provider: 'opencode-go', store })
+    assert.ok(chip !== null, 'chip must render with windows')
+    const props = (chip as FakeElement).props as Record<string, unknown>
+    assert.equal(props['data-level'], 'ok')
+    assert.equal(props['data-stale'], '0')
+    assert.ok(textsOf(chip).some(text => text.includes('5h 30% | M 3%')))
+  })
+
+  it('colors the quota chip by the worst window: warn at 80, err at 100', async () => {
+    const renderChip = async (usedPct: number) => {
+      const store = __test.createQuotaStore(async () => ({ ok: true, value: { windows: [{ key: '5h', usedPct }] } }))
+      store.refresh('zai-coding-cn')
+      await new Promise(resolve => setImmediate(resolve))
+      resetFakeState()
+      return (__test.QuotaChip as (props: unknown) => unknown)({ t: tWithParamsDock, provider: 'zai-coding-cn', store })
+    }
+    assert.equal((await renderChip(85) as FakeElement).props?.['data-level'], 'warn')
+    assert.equal((await renderChip(100) as FakeElement).props?.['data-level'], 'err')
+  })
+
+  it('renders no quota chip without windows and none when the config disables it', async () => {
+    // No windows → null.
+    const store = __test.createQuotaStore(async () => ({ ok: true, value: { windows: [] } }))
+    store.refresh('opencode-go')
+    await new Promise(resolve => setImmediate(resolve))
+    resetFakeState()
+    assert.equal((__test.QuotaChip as (props: unknown) => unknown)({ t: tWithParamsDock, provider: 'opencode-go', store }), null)
+    // Disabled config → the dock never mounts the chip and never calls out.
+    const view = { ...barView, selection: { provider: 'opencode-go', model: 'glm-5.4', reasoningEffort: 'max' } }
+    const off = renderDock(view, {
+      configForms: quotaForm({ quotaEnabled: false }),
+      quotaResult: { ok: true, value: { windows: [{ key: '5h', usedPct: 30 }] } },
+    })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(propsOf(off.rerender().element, 'dsh-orc-quota'), [])
+    assert.deepEqual(off.quotaCalls, [])
+  })
+
+  it('fails closed: no chip and zero rpc calls until the config form is ready and on', async () => {
+    const view = { ...barView, selection: { provider: 'opencode-go', model: 'glm-5.4', reasoningEffort: 'max' } }
+    const windows = { ok: true, value: { windows: [{ key: '5h', usedPct: 30 }] } }
+    // No configForms at all.
+    const bare = renderDock(view, { quotaResult: windows })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(propsOf(bare.rerender().element, 'dsh-orc-quota'), [])
+    assert.deepEqual(bare.quotaCalls, [])
+    // Form still loading (first paint after ⌘R).
+    const loading = renderDock(view, { quotaResult: windows, configForms: quotaForm({}, 'loading') })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(propsOf(loading.rerender().element, 'dsh-orc-quota'), [])
+    assert.deepEqual(loading.quotaCalls, [])
+    // Ready but the key is absent: still closed.
+    const absent = renderDock(view, { quotaResult: windows, configForms: quotaForm({}) })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(absent.quotaCalls, [])
+  })
+
+  it('zero rpc calls while disabled: refresh() and tick() stay silent', async () => {
+    let calls = 0
+    const store = (__test.createQuotaStore as (call: unknown, now?: () => number, isEnabled?: () => boolean) => QuotaStoreLike)(
+      async () => { calls++; return { ok: true, value: { windows: [{ key: '5h', usedPct: 30 }] } } }, Date.now, () => false)
+    await store.refresh('opencode-go')
+    store.tick()
+    assert.equal(calls, 0, 'a disabled store must not call out')
+    // The dock render path with the switch off: the chip never mounts, so
+    // its first-fetch effect never fires either.
+    const { ctx, registrations, quotaCalls } = fakeContext({ configForms: quotaForm({ quotaEnabled: false }), quotaResult: { ok: true, value: { windows: [{ key: '5h', usedPct: 30 }] } } })
+    mod.apply(ctx)
+    const dock = registrations.find(entry => entry.options.name === 'conversation.input.dock')
+    renderWithState(() => (dock?.Component as (props: unknown) => unknown)({ t: tWithParamsDock, useProjection: () => ({ ...barView, selection: { provider: 'opencode-go', model: 'm', reasoningEffort: 'max' } }) }))
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(quotaCalls.length, 0)
+  })
+
+  it('invalidateAll keeps the old snapshot visible and re-pulls it', async () => {
+    let calls = 0
+    let answer = { ok: true, value: { windows: [{ key: '5h', usedPct: 30 }] } }
+    const store = __test.createQuotaStore(async () => { calls++; return answer }, Date.now) as unknown as QuotaStoreLike
+    await store.refresh('opencode-go')
+    assert.equal(calls, 1)
+    answer = { ok: true, value: { windows: [{ key: '5h', usedPct: 70 }] } }
+    store.invalidateAll()
+    // Old value stays readable while the re-pull is in flight.
+    assert.equal(store.snapshot('opencode-go')?.text, '5h 30%')
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(calls, 2, 'invalidateAll must re-pull despite the rate limit')
+    assert.equal(store.snapshot('opencode-go')?.text, '5h 70%')
+  })
+
+  it('switching provider never shows the previous provider\'s quota', async () => {
+    const replies: Record<string, unknown> = {
+      'opencode-go': { ok: true, value: { windows: [{ key: '5h', usedPct: 30 }] } },
+      'zai-coding-cn': { ok: true, value: { windows: [{ key: 'w', usedPct: 12 }] } },
+      deepseek: { ok: true, value: { windows: [] } },
+    }
+    const store = __test.createQuotaStore(async (route: string) => replies[route]) as unknown as QuotaStoreLike
+    await store.refresh('opencode-go')
+    await store.refresh('zai-coding-cn')
+    const render = (provider: string) => {
+      resetFakeState()
+      return (__test.QuotaChip as (props: unknown) => unknown)({ t: tWithParamsDock, provider, store })
+    }
+    assert.ok(textsOf(render('opencode-go')).some(text => text.includes('5h 30%')))
+    // The dock remounts with `key`, so the fresh mount must read the new
+    // provider's own snapshot: unsupported → nothing, cached zai → its value.
+    assert.equal(render('deepseek'), null)
+    assert.ok(textsOf(render('zai-coding-cn')).some(text => text.includes('W 12%')))
+  })
+
+  it('a hover timer orphaned by a re-render is still cleared on mouseleave', async () => {
+    let calls = 0
+    const store = __test.createQuotaStore(async () => { calls++; return { ok: true, value: { windows: [{ key: '5h', usedPct: 30 }] } } }, Date.now)
+    await store.refresh('opencode-go')
+    resetFakeState()
+    const chipOf = () => (__test.QuotaChip as (props: unknown) => unknown)({ t: tWithParamsDock, provider: 'opencode-go', store }) as FakeElement
+    const first = chipOf()
+    const enterProps = first.props as Record<string, unknown>
+    ;(enterProps.onMouseEnter as () => void)()
+    // Re-render (e.g. a store publish): a fresh closure, same ref slot.
+    const second = chipOf()
+    ;((second.props as Record<string, unknown>).onMouseLeave as () => void)()
+    await new Promise(resolve => setTimeout(resolve, 1400))
+    assert.equal(calls, 1, 'mouseleave after a re-render must cancel the pending hover refresh')
+  })
+
+  it('the tooltip pairs the named window with its own reset time', () => {
+    const now = Date.now()
+    const render = (windows: unknown[]) => {
+      const store = __test.createQuotaStore(async () => ({ ok: true, value: { windows } }))
+      resetFakeState()
+      const chip = (__test.QuotaChip as (props: unknown) => unknown)({ t: tWithParamsDock, provider: 'opencode-go', store: { snapshot: () => ({ windows, text: '' }), subscribe: () => () => {}, refresh: async () => {}, invalidateAll: () => {}, tick: () => {} } })
+      return (chip as FakeElement).props?.title as string
+    }
+    // 5h has no reset, month resets in 3d: the tip must not borrow it.
+    const tip = render([{ key: '5h', usedPct: 30 }, { key: 'm', usedPct: 3, resetsAt: now + 3 * 86400000 }])
+    assert.ok(!tip.includes('3d'), `tip must not borrow another window's reset: ${tip}`)
+    assert.ok(tip.includes('quotaTipNoReset'))
+    assert.equal(__test.quotaResetIn([{ key: 'w', resetsAt: 0 }, { key: 'm', resetsAt: now + 7200000 }], now), '2h 0m', 'an expired reset must not swallow another window')
+    assert.equal(__test.quotaResetIn([{ key: 'w', resetsAt: now - 5 }, { key: 'm', resetsAt: now + 7200000 }], now), '2h 0m')
+    assert.equal(__test.quotaResetIn([{ key: 'w', resetsAt: now + 30000 }], now), '<1m')
+  })
+
+  it('a throwing call marks an existing snapshot stale', async () => {
+    let fail = false
+    let now = 1000
+    const store = __test.createQuotaStore(async () => {
+      if (fail) throw new Error('502')
+      return { ok: true, value: { windows: [{ key: '5h', usedPct: 30 }] } }
+    }, () => now) as unknown as QuotaStoreLike
+    await store.refresh('opencode-go')
+    assert.equal(store.snapshot('opencode-go')?.stale, false)
+    fail = true
+    now += 60000 // past the rate limit, so the refresh really runs
+    await store.refresh('opencode-go')
+    assert.equal(store.snapshot('opencode-go')?.stale, true)
+  })
+
+  it('a disabled→enabled hot switch re-renders the dock with the chip', async () => {
+    const view = { ...barView, selection: { provider: 'opencode-go', model: 'glm-5.4', reasoningEffort: 'max' } }
+    const config = quotaForm({ quotaEnabled: false })
+    const windows = { ok: true, value: { windows: [{ key: '5h', usedPct: 30 }] } }
+    const dock = renderDock(view, { quotaResult: windows, configForms: config })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(propsOf(dock.rerender().element, 'dsh-orc-quota'), [])
+    // The user flips the switch in the panel; the form notifies subscribers
+    // and the dock re-renders. The module store pulls (now unblocked) and the
+    // chip shows the quota on the next render.
+    config.set({ quotaEnabled: true })
+    const moduleStore = (mod.__test as { quotaStoreOf?: () => { refresh(route: string): Promise<void>, snapshot(route: string): unknown } }).quotaStoreOf?.()
+    assert.ok(moduleStore, 'apply must have created the module quota store')
+    await moduleStore.refresh('opencode-go')
+    const chips = propsOf(dock.rerender().element, 'dsh-orc-quota')
+    assert.equal(chips.length, 1, 'the chip must appear after the switch flips on')
+    assert.ok(textsOf(dock.rerender().element).some(text => text.includes('5h 30%')))
+  })
 })
+
+/** A `configForms` entry whose snapshot a test can flip; `ready` + on by default. */
+function quotaForm(value: Record<string, unknown> = { quotaEnabled: true }, status = 'ready'): { get: (entryId: string) => unknown, set: (next: Record<string, unknown>) => void } {
+  const listeners = new Set<() => void>()
+  let snapshot: Record<string, unknown> = { status, value, revision: 1, writable: true }
+  const form = {
+    getSnapshot: () => snapshot,
+    subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener) } },
+    mutate: async () => true,
+  }
+  return {
+    get: () => form,
+    set: (next) => {
+      snapshot = { ...snapshot, status: 'ready', value: next, revision: 2 }
+      for (const listener of [...listeners]) listener()
+    },
+  }
+}
+
+function quotaFormOn(): { get: (entryId: string) => unknown, set: (next: Record<string, unknown>) => void } {
+  return quotaForm()
+}
 
 describe('step chips', () => {
   it('returns numbered titles from the Steps section, ignoring indented sub-items', () => {

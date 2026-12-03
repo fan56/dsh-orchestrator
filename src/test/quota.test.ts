@@ -1,0 +1,271 @@
+/**
+ * Quota parsing and provider identification tests. Real response shapes from
+ * the three providers' documented usage endpoints (see src/quota.ts header).
+ */
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import {
+  formatQuota,
+  identifyProvider,
+  isChinaRoute,
+  parseMinimaxRemains,
+  parseOpencodeUsage,
+  parseQuotaBody,
+  parseZaiLimit,
+  quotaLevel,
+} from '../quota.js'
+
+// ---------------------------------------------------------------- identification
+
+test('identifyProvider: route-id prefixes', () => {
+  assert.equal(identifyProvider('opencode-go', undefined), 'opencode')
+  assert.equal(identifyProvider('opencode-go-chat', undefined), 'opencode')
+  assert.equal(identifyProvider('opencode-go-resp', ''), 'opencode')
+  assert.equal(identifyProvider('zai-coding-cn', undefined), 'zai')
+  assert.equal(identifyProvider('zai', undefined), 'zai')
+  assert.equal(identifyProvider('minimax-cn', undefined), 'minimax')
+  assert.equal(identifyProvider('minimax', undefined), 'minimax')
+})
+
+test('identifyProvider: baseURL domain fallback', () => {
+  assert.equal(identifyProvider('custom-gateway', 'https://api.z.ai/v1'), 'zai')
+  assert.equal(identifyProvider('custom-gateway', 'https://open.bigmodel.cn/api/paas/v4'), 'zai')
+  assert.equal(identifyProvider('custom-gateway', 'https://www.minimax.cn/v1'), 'minimax')
+  assert.equal(identifyProvider('custom-gateway', 'https://api.minimaxi.com/v1'), 'minimax')
+  assert.equal(identifyProvider('opencode-go', 'https://opencode.ai/inference/go/v1'), 'opencode')
+  // A declared baseURL that is not a provider's official host makes the route
+  // unsupported: a proxy/gateway key must never reach a provider endpoint.
+  assert.equal(identifyProvider('minimax-proxy', 'https://openrouter.ai/api/v1'), undefined)
+  assert.equal(identifyProvider('zai-gateway', 'https://internal.corp/v1'), undefined)
+  assert.equal(identifyProvider('custom-gateway', 'https://api.example.com/v1'), undefined)
+  assert.equal(identifyProvider('custom-gateway', 'not a url'), undefined)
+  assert.equal(identifyProvider('custom-gateway', undefined), undefined)
+})
+
+test('identifyProvider: id matching respects separator boundaries', () => {
+  // Bare-substring collisions must not match.
+  assert.equal(identifyProvider('zaicn', undefined), undefined)
+  assert.equal(identifyProvider('minimaxproxy', undefined), undefined)
+  assert.equal(identifyProvider('mycnproxy', undefined), undefined)
+})
+
+test('identifyProvider: an unparsable declared baseURL is unsupported, not built-in', () => {
+  // A declared-but-unparsable baseURL (e.g. a missing scheme on a proxy)
+  // must never fall back to id-based identification and its official hosts.
+  assert.equal(identifyProvider('minimax-cn', '127.0.0.1:8080/v1'), undefined)
+  assert.equal(identifyProvider('zai-coding-cn', '[::1]:8080/v1'), undefined)
+  assert.equal(isChinaRoute('minimax-cn', '127.0.0.1:8080/v1'), false)
+})
+
+test('identifyProvider: id wins only when no baseURL is declared', () => {
+  // Built-in catalog routes carry no baseURL, so the id decides.
+  assert.equal(identifyProvider('opencode-go', undefined), 'opencode')
+  // A declared baseURL decides even when the id names another provider.
+  assert.equal(identifyProvider('opencode-go', 'https://api.z.ai/v1'), 'zai')
+})
+
+test('isChinaRoute', () => {
+  // Built-in route ids: separator-boundary `-cn` segments only.
+  assert.equal(isChinaRoute('zai-coding-cn', undefined), true)
+  assert.equal(isChinaRoute('minimax-cn', undefined), true)
+  assert.equal(isChinaRoute('minimax_2_cn', undefined), true)
+  // Bare substrings and unrelated segments must not read as China.
+  assert.equal(isChinaRoute('zai-cny', undefined), false)
+  assert.equal(isChinaRoute('zaicn', undefined), false)
+  assert.equal(isChinaRoute('mycnproxy', undefined), false)
+  assert.equal(isChinaRoute('zai', undefined), false)
+  assert.equal(isChinaRoute('opencode-go', undefined), false)
+})
+
+test('isChinaRoute: declared baseURL hostname decides', () => {
+  assert.equal(isChinaRoute('zai', 'https://open.bigmodel.cn/v1'), true)
+  assert.equal(isChinaRoute('zai', 'https://api.z.ai/v1'), false)
+  assert.equal(isChinaRoute('zai-coding-cn', 'https://api.z.ai/v1'), false)
+  assert.equal(isChinaRoute('my-minimax', 'https://api.minimaxi.com/v1'), true)
+  assert.equal(isChinaRoute('my-minimax', 'https://www.minimax.cn/v1'), true)
+  assert.equal(isChinaRoute('my-minimax', 'https://www.minimax.io/v1'), false)
+  // An unsupported host falls back to the `.cn` suffix heuristic.
+  assert.equal(isChinaRoute('custom', 'https://mirror.example.cn/v1'), true)
+  assert.equal(isChinaRoute('custom', 'https://api.example.com/v1'), false)
+})
+
+// ---------------------------------------------------------------- opencode go
+
+test('parseOpencodeUsage: three windows', () => {
+  const body = {
+    rolling: { status: 'ok', percent: 30, resetsAt: '2026-12-03T18:00:00Z' },
+    weekly: { status: 'ok', percent: 12, resetsAt: 1766000000 },
+    monthly: { status: 'ok', percent: 3, resetsAt: '2026-12-31T00:00:00Z' },
+  }
+  const parsed = parseOpencodeUsage(body)
+  assert.equal(parsed.error, undefined)
+  assert.deepEqual(parsed.windows.map(w => [w.key, w.usedPct]), [['5h', 30], ['w', 12], ['m', 3]])
+  assert.equal(typeof parsed.windows[0].resetsAt, 'number')
+  // Bare epoch seconds normalized to ms.
+  assert.equal(parsed.windows[1].resetsAt, 1766000000000)
+})
+
+test('parseOpencodeUsage: missing and malformed windows are skipped', () => {
+  const parsed = parseOpencodeUsage({ rolling: { percent: 'x' }, weekly: null, monthly: { percent: 55 } })
+  assert.deepEqual(parsed.windows.map(w => [w.key, w.usedPct]), [['m', 55]])
+  assert.equal(parseOpencodeUsage([]).error, 'body is not an object')
+  assert.equal(parseOpencodeUsage({}).error, 'no usable usage windows')
+  assert.equal(parseOpencodeUsage(null).error, 'body is not an object')
+})
+
+// ---------------------------------------------------------------- zai
+
+test('parseZaiLimit: 5h + weekly + monthly', () => {
+  const body = {
+    limits: [
+      { kind: 'TOKENS_LIMIT', unit: 3, number: 5, percent: 30, resetTime: '2026-12-04T02:00:00+08:00' },
+      { kind: 'CREDIT_LIMIT', unit: 6, number: 1, percent: 12, resetTime: '2026-12-08T00:00:00+08:00' },
+      { kind: 'TIME_LIMIT', percent: 3, resetTime: '2027-01-01T00:00:00+08:00' },
+    ],
+  }
+  const parsed = parseZaiLimit(body)
+  assert.equal(parsed.error, undefined)
+  assert.deepEqual(parsed.windows.map(w => [w.key, w.usedPct]), [['5h', 30], ['w', 12], ['m', 3]])
+})
+
+test('parseZaiLimit: pro protocol without monthly row', () => {
+  const parsed = parseZaiLimit({
+    limits: [
+      { kind: 'TOKENS_LIMIT', unit: 3, number: 5, percent: 41 },
+      { kind: 'CREDIT_LIMIT', unit: 6, number: 1, percent: 7 },
+    ],
+  })
+  assert.equal(parsed.error, undefined)
+  assert.deepEqual(parsed.windows.map(w => w.key), ['5h', 'w'])
+})
+
+test('parseZaiLimit: malformed rows, unknown units, duplicate keys', () => {
+  assert.equal(parseZaiLimit({}).error, 'body has no limits array')
+  assert.equal(parseZaiLimit({ limits: [{ unit: 3, number: 5 }] }).error, 'no usable limit rows')
+  const parsed = parseZaiLimit({
+    limits: [
+      { kind: 'TOKENS_LIMIT', unit: 3, number: 5, percent: 10 },
+      { kind: 'TOKENS_LIMIT', unit: 3, number: 5, percent: 99 },
+      { kind: 'OTHER', unit: 9, number: 9, percent: 50 },
+      null,
+    ],
+  })
+  assert.deepEqual(parsed.windows.map(w => w.key), ['5h'])
+})
+
+test('parseZaiLimit: window length guards against shorter quotas', () => {
+  // A 1h quota (unit 3, number 1) must not displace the real 5h window.
+  const parsed = parseZaiLimit({
+    limits: [
+      { kind: 'TOKENS_LIMIT', unit: 3, number: 1, percent: 70 },
+      { kind: 'TOKENS_LIMIT', unit: 3, number: 5, percent: 30 },
+    ],
+  })
+  assert.deepEqual(parsed.windows.map(w => [w.key, w.usedPct]), [['5h', 30]])
+})
+
+// ---------------------------------------------------------------- minimax
+
+test('parseMinimaxRemains: inversion and status filter', () => {
+  const parsed = parseMinimaxRemains({
+    detail: [{
+      model_name: 'general',
+      five_hour_remains_percent: 70,
+      five_hour_status: 2,
+      week_remains_percent: 97,
+      week_status: 2,
+      month_remains_percent: 100,
+      month_status: 3,
+    }],
+  })
+  assert.equal(parsed.error, undefined)
+  // month status 3 hidden; others inverted remaining → used.
+  assert.deepEqual(parsed.windows.map(w => [w.key, w.usedPct]), [['5h', 30], ['w', 3]])
+})
+
+test('parseMinimaxRemains: plan not found', () => {
+  const parsed = parseMinimaxRemains({ message: 'plan not found', detail: [] })
+  assert.equal(parsed.error, 'plan not found')
+  assert.deepEqual(parsed.windows, [])
+})
+
+test('parseMinimaxRemains: per-window reset times', () => {
+  const fiveHourReset = 1766000000
+  const weekReset = 1766500000
+  const monthReset = '2027-01-01T00:00:00Z'
+  const parsed = parseMinimaxRemains({
+    detail: [{
+      model_name: 'general',
+      five_hour_remains_percent: 70,
+      five_hour_reset_time: fiveHourReset,
+      week_remains_percent: 97,
+      week_reset_time: weekReset,
+      month_remains_percent: 100,
+      month_reset_time: monthReset,
+    }],
+  })
+  assert.equal(parsed.error, undefined)
+  assert.deepEqual(parsed.windows.map(w => w.resetsAt), [fiveHourReset * 1000, weekReset * 1000, Date.parse(monthReset)])
+})
+
+test('parseMinimaxRemains: plan not found only in the top-level message', () => {
+  // Copy in an unrelated field must not hide a valid detail row.
+  const parsed = parseMinimaxRemains({
+    detail: [{
+      model_name: 'general',
+      five_hour_remains_percent: 70,
+      five_hour_status: 2,
+      note: 'upgrade from plan not found legacy tier',
+    }],
+  })
+  assert.equal(parsed.error, undefined)
+  assert.deepEqual(parsed.windows.map(w => [w.key, w.usedPct]), [['5h', 30]])
+  // Top-level error fields still hide the chip.
+  assert.equal(parseMinimaxRemains({ message: 'plan not found', detail: [] }).error, 'plan not found')
+  assert.equal(parseMinimaxRemains({ error: 'Plan Not Found' }).error, 'plan not found')
+  assert.equal(parseMinimaxRemains({ base_resp: { status_msg: 'plan not found' } }).error, 'plan not found')
+})
+
+test('parseMinimaxRemains: malformed bodies', () => {
+  assert.equal(parseMinimaxRemains({}).error, 'body has no detail array')
+  assert.equal(parseMinimaxRemains({ detail: [] }).error, 'no plan row')
+  assert.equal(parseMinimaxRemains(null).error, 'body is not an object')
+  const parsed = parseMinimaxRemains({ detail: [{ model_name: 'other', five_hour_remains_percent: 10 }] })
+  // Falls back to the only row when no `general` row exists.
+  assert.deepEqual(parsed.windows.map(w => w.key), ['5h'])
+})
+
+// ---------------------------------------------------------------- dispatch + format
+
+test('parseQuotaBody dispatches by provider', () => {
+  assert.equal(parseQuotaBody('opencode', {}).error, 'no usable usage windows')
+  assert.equal(parseQuotaBody('zai', {}).error, 'body has no limits array')
+  assert.equal(parseQuotaBody('minimax', {}).error, 'body has no detail array')
+})
+
+test('formatQuota renders existing windows only', () => {
+  assert.equal(formatQuota([{ key: '5h', usedPct: 30 }, { key: 'm', usedPct: 3 }]), '5h 30% | M 3%')
+  assert.equal(formatQuota([{ key: '5h', usedPct: 30 }, { key: 'w', usedPct: 3 }]), '5h 30% | W 3%')
+  assert.equal(formatQuota([]), '')
+})
+
+test('quotaLevel thresholds', () => {
+  assert.equal(quotaLevel([{ key: '5h', usedPct: 30 }]), 'ok')
+  assert.equal(quotaLevel([{ key: '5h', usedPct: 80 }]), 'warn')
+  assert.equal(quotaLevel([{ key: '5h', usedPct: 99 }]), 'warn')
+  assert.equal(quotaLevel([{ key: '5h', usedPct: 100 }]), 'err')
+  assert.equal(quotaLevel([{ key: '5h', usedPct: 20 }, { key: 'm', usedPct: 85 }]), 'warn')
+})
+
+test('clampPct range-checks the raw value before rounding', () => {
+  // Exposed through the parsers: 99.6% used is exhaustion, 100.4% is junk.
+  assert.deepEqual(parseOpencodeUsage({ rolling: { percent: 99.6 } }).windows.map(w => w.usedPct), [100])
+  assert.deepEqual(parseOpencodeUsage({ rolling: { percent: 99.4 } }).windows.map(w => w.usedPct), [99])
+  assert.equal(parseOpencodeUsage({ rolling: { percent: 100.4 } }).error, 'no usable usage windows')
+  assert.equal(parseOpencodeUsage({ rolling: { percent: -0.4 } }).error, 'no usable usage windows')
+})
+
+test('epochOf rejects the not-set sentinel', () => {
+  const parsed = parseOpencodeUsage({ rolling: { percent: 30, resetsAt: 0 } })
+  assert.equal(parsed.windows[0].resetsAt, undefined)
+})

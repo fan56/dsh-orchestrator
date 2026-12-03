@@ -26,6 +26,13 @@ test('Config(...) yields volatile leaves (boolean and string) with defaults', ()
   assert.deepEqual(config.plannerSkills.get(), [])
 })
 
+test('quotaEnabled defaults to true and accepts an explicit false', () => {
+  const defaults = Config({})
+  assert.equal(defaults.quotaEnabled.get(), true)
+  const off = Config({ quotaEnabled: false })
+  assert.equal(off.quotaEnabled.get(), false)
+})
+
 test('Config(...) accepts plannerSkills and keeps skill allowed for planner', async () => {
   const config = Config({ plannerSkills: ['wayfinder', 'grill-me'] })
   assert.deepEqual(config.plannerSkills.get(), ['wayfinder', 'grill-me'])

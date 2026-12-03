@@ -43,6 +43,7 @@ import { gitInspectTool } from './git-inspect.js'
 import type { AskUserQuestionAnswerItem, AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
 import type {} from '@deepseek-ai/dsh-skill'
 import type {} from '@deepseek-ai/dsh-working-directory'
+import { QuotaService, registerQuotaRpc } from './quota-rpc.js'
 import {
   extractDependenciesFromInjectedMessages,
   extractSkillDependencies,
@@ -774,6 +775,20 @@ export default class Orchestrator extends Service {
         input: { hint: '[on [combo]|off|status|config]' },
         handler: (invocation) => this.command(invocation.agent, invocation.rawInput.trim(), invocation.signal),
       })
+    })
+
+    // The dock's quota chip reads provider plan usage through one exact /api
+    // route. `connection` is the only injected service; credentials,
+    // launchEnvironment and settings are read lazily inside the service, so a
+    // profile without them just answers empty windows. The route stays
+    // registered while `quotaEnabled` is volatile-hot-switched, but the
+    // service's gate keeps a disabled feature from reading keys or network.
+    ctx.inject(['connection'], (connectionCtx) => {
+      try {
+        registerQuotaRpc(connectionCtx, new QuotaService(connectionCtx, fetch, () => this.config.quotaEnabled.get()))
+      } catch (error: unknown) {
+        ctx.logger.warn('dsh-orchestrator: quota route registration failed: %o', error)
+      }
     })
   }
 
