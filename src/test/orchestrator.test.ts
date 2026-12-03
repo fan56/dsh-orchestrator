@@ -793,6 +793,137 @@ const GLM_COMBO = {
   executor: { provider: 'g', model: 'glm-exec', effort: 'low' },
 }
 
+test('bare /orchestrator on activates the default combo; orchestrator-orchestrator is rejected', async () => {
+  const env = await mountRealSessionOrchestrator({ combos: { glm: GLM_COMBO } })
+  try {
+    const session = env.ctx.sessions.create('s-bare-on' as never)
+    const agent = makeFakeAgent(session, { provider: 'zai', model: 'glm-5.4' })
+    env.agents.set(session.header.id, agent)
+    const cmd = env.commands.get('orchestrator')
+    assert.ok(cmd)
+    const bare = await cmd({ agent, rawInput: 'on', signal: new AbortController().signal }) as { kind: string, text: string }
+    assert.equal(bare.kind, 'success')
+    assert.equal(env.orchestrator.state(session).role, 'planner')
+    const status = await cmd({ agent, rawInput: 'status', signal: new AbortController().signal }) as { kind: string, text: string }
+    assert.match(status.text, /combo: orchestrator\./)
+    const bad = await cmd({ agent, rawInput: 'on orchestrator-orchestrator', signal: new AbortController().signal }) as { kind: string, text: string }
+    assert.equal(bad.kind, 'error')
+    assert.match(bad.text, /Unknown combination/)
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('a missing or unready named combo fails loudly instead of falling back to the default routes', async () => {
+  const env = await mountOrchestrator({
+    config: {
+      combos: {
+        broken: { planner: { provider: 'g', model: 'x', effort: '' }, executor: { provider: '', model: '', effort: '' } },
+      },
+    },
+  })
+  try {
+    const config = makeConfig({
+      combos: {
+        broken: { planner: { provider: 'g', model: 'x', effort: '' }, executor: { provider: '', model: '', effort: '' } },
+      },
+    })
+    const adapter = new OrchestratorAdapter(env.ctx as never, config)
+    const session = { header: { id: 's-unready', delegationDepth: 0 } }
+    await assert.rejects(
+      async () => { for await (const _ of adapter.stream({ provider: ROUTE, model: 'orchestrator-broken', sessionId: 's-unready', messages: [] } as never)) { /* drain */ } },
+      /combination orchestrator-broken is not configured/,
+    )
+    assert.equal(env.streamCalls.length, 0)
+    await assert.rejects(() => adapter.resolveModel(ROUTE, 'orchestrator-broken'), /combination orchestrator-broken is not configured/)
+    await assert.rejects(() => adapter.resolveModel(ROUTE, 'orchestrator-nope'), /available:/)
+  } finally {
+    await env.fiber.dispose()
+  }
+})
+
+test('listModels filters reserved, invalid and unusable combos', async () => {
+  const env = await mountOrchestrator({
+    config: {
+      combos: {
+        orchestrator: GLM_COMBO,
+        Bad_Name: GLM_COMBO,
+        same: { planner: { provider: 'g', model: 'x', effort: 'hi' }, executor: { provider: 'g', model: 'x', effort: 'hi' } },
+        glm: GLM_COMBO,
+      },
+    },
+  })
+  try {
+    const config = makeConfig({
+      combos: {
+        orchestrator: GLM_COMBO,
+        Bad_Name: GLM_COMBO,
+        same: { planner: { provider: 'g', model: 'x', effort: 'hi' }, executor: { provider: 'g', model: 'x', effort: 'hi' } },
+        glm: GLM_COMBO,
+      },
+    })
+    const adapter = new OrchestratorAdapter(env.ctx as never, config)
+    assert.deepEqual((await adapter.listModels(ROUTE)).map(m => m.id), ['orchestrator', 'orchestrator-glm'])
+  } finally {
+    await env.fiber.dispose()
+  }
+})
+
+test('switching combos while active keeps the record count and restore, including mid-turn', async () => {
+  const env = await mountRealSessionOrchestrator({ combos: { glm: GLM_COMBO } })
+  try {
+    const session = env.ctx.sessions.create('s-mid-switch' as never)
+    const agent = makeFakeAgent(session, { provider: 'zai', model: 'glm-5.4' })
+    env.agents.set(session.header.id, agent)
+    const cmd = env.commands.get('orchestrator')
+    assert.ok(cmd)
+    await cmd({ agent, rawInput: 'on glm', signal: new AbortController().signal })
+    await new Promise(resolve => setImmediate(resolve))
+    const before = roleRecordsOf(session)
+    const restoreBefore = before.at(-1)?.data.restore
+    // Instant switch while idle: no off/activate, restore unchanged.
+    await cmd({ agent, rawInput: 'on orchestrator', signal: new AbortController().signal })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(roleRecordsOf(session).length, before.length)
+    assert.deepEqual(roleRecordsOf(session).at(-1)?.data.restore, restoreBefore)
+    // Mid-turn switch: queued until the next pre-step.
+    env.setOpenTurn(5)
+    agent.model.select({ provider: ROUTE, model: 'orchestrator-glm' })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(roleRecordsOf(session).length, before.length)
+    env.setOpenTurn(null)
+    const preStep = env.listeners.get('agent/pre-step')?.[0]
+    assert.ok(preStep)
+    await preStep({ agent, messages: [], signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    const status = await cmd({ agent, rawInput: 'status', signal: new AbortController().signal }) as { kind: string, text: string }
+    assert.match(status.text, /combo: orchestrator-glm/)
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('off clears the combo so a later on re-activates cleanly', async () => {
+  const env = await mountRealSessionOrchestrator({ combos: { glm: GLM_COMBO } })
+  try {
+    const session = env.ctx.sessions.create('s-off-on' as never)
+    const agent = makeFakeAgent(session, { provider: 'zai', model: 'glm-5.4' })
+    env.agents.set(session.header.id, agent)
+    const cmd = env.commands.get('orchestrator')
+    assert.ok(cmd)
+    await cmd({ agent, rawInput: 'on glm', signal: new AbortController().signal })
+    await new Promise(resolve => setImmediate(resolve))
+    const off = await cmd({ agent, rawInput: 'off', signal: new AbortController().signal }) as { kind: string, text: string }
+    assert.equal(off.kind, 'success')
+    const status = await cmd({ agent, rawInput: 'status', signal: new AbortController().signal }) as { kind: string, text: string }
+    assert.match(status.text, /Orchestrator is off\./)
+    const again = await cmd({ agent, rawInput: 'on glm', signal: new AbortController().signal }) as { kind: string, text: string }
+    assert.equal(again.kind, 'success')
+    assert.equal(env.orchestrator.state(session).role, 'planner')
+  } finally {
+    await env.dispose()
+  }
+})
+
 test('named combos: listModels, resolveModel and stream follow the selected combination', async () => {
   const env = await mountOrchestrator({
     config: {
@@ -861,13 +992,17 @@ test('/orchestrator on <combo> selects the named virtual model, status shows the
     const status = await cmd({ agent, rawInput: 'status', signal: new AbortController().signal }) as { kind: string, text: string }
     assert.match(status.text, /combo: orchestrator-glm/)
 
-    // Selecting the default virtual model while active: off record, then activate on the default combo.
+    // Switching the combo while active: routes switch in place — no off/activate
+    // churn, no extra records, and the original restore selection survives.
+    const beforeSwitch = roleRecordsOf(session).length
+    const restoreBefore = roleRecordsOf(session).at(-1)?.data.restore
     agent.model.select({ provider: ROUTE, model: 'orchestrator' })
     await new Promise(resolve => setImmediate(resolve))
     const records = roleRecordsOf(session).map(r => [r.data.reason, r.data.role])
-    assert.deepEqual(records.slice(-2), [['off', null], ['activate', 'planner']])
+    assert.equal(records.length, beforeSwitch)
+    assert.deepEqual(roleRecordsOf(session).at(-1)?.data.restore, restoreBefore)
     const back = await cmd({ agent, rawInput: 'status', signal: new AbortController().signal }) as { kind: string, text: string }
-    assert.match(back.text, /combo: orchestrator\./)
+    assert.match(back.text, /combo: orchestrator(\.|$)/)
   } finally {
     await env.dispose()
   }

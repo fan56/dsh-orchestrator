@@ -123,15 +123,25 @@ function comboName(model: string): string {
   return model === DEFAULT_COMBO ? 'Orchestrator' : `Orchestrator · ${model.slice(COMBO_PREFIX.length)}`
 }
 
+/** Bare combination names accepted by the model-menu picker (same口径 as the client regex). */
+const COMBO_NAME = /^[a-z0-9][a-z0-9-]{0,31}$/
+
+/** Both routes present, real (not the virtual provider) and different from each other. */
+function usableRoutes(values: ConfigValues | undefined): boolean {
+  if (values === undefined) return false
+  const planner = routeOf(values.planner)
+  const executor = routeOf(values.executor)
+  return planner !== undefined && executor !== undefined
+    && planner.provider !== ROUTE && executor.provider !== ROUTE
+    && !sameSelection(planner, executor)
+}
+
 /** Bare combination names that are fully configured, default first. */
 function availableCombos(config: OrchestratorConfig): string[] {
   const names = [DEFAULT_COMBO]
   for (const name of Object.keys(config.combos.get() ?? {})) {
-    if (name === DEFAULT_COMBO) continue
-    const values = comboValues(config, `${COMBO_PREFIX}${name}`)
-    if (values !== undefined && routeOf(values.planner) !== undefined && routeOf(values.executor) !== undefined) {
-      names.push(name)
-    }
+    if (name === DEFAULT_COMBO || !COMBO_NAME.test(name)) continue
+    if (usableRoutes(comboValues(config, `${COMBO_PREFIX}${name}`))) names.push(name)
   }
   return names
 }
@@ -141,6 +151,9 @@ function comboModelArg(config: OrchestratorConfig, arg: string | undefined): { m
   const names = availableCombos(config)
   if (arg === undefined || arg === '') return { model: DEFAULT_COMBO, names }
   const model = arg === DEFAULT_COMBO || arg.startsWith(COMBO_PREFIX) ? arg : `${COMBO_PREFIX}${arg}`
+  // `orchestrator` is the default combo; the double-prefixed id is reserved and
+  // must never name a second combination.
+  if (model.slice(COMBO_PREFIX.length) === DEFAULT_COMBO) return { names }
   if (model !== DEFAULT_COMBO && !names.includes(model.slice(COMBO_PREFIX.length))) return { names }
   return { model, names }
 }
@@ -219,15 +232,43 @@ export class OrchestratorAdapter extends LlmAdapter {
     return baseValues(this.config)
   }
 
-  /** Route one request: the role's model for conversation, the planner for auxiliary calls. */
-  private routeFor(sessionId: string | undefined, purpose: string | undefined): RoleSelection | undefined {
-    const recorded = sessionId === undefined ? undefined : this.routes.get(sessionId)
+  /** A named combo must be live and complete; a missing one is an error, never the global combo. */
+  private namedComboValues(model: string): ConfigValues {
+    const values = comboValues(this.config, model)
+    if (values === undefined || !usableRoutes(values)) {
+      throw new Error(`dsh-orchestrator: combination ${model} is not configured (available: ${availableCombos(this.config).join(', ')})`)
+    }
+    return values
+  }
+
+  /** Routes a request must run as. A named virtual model always resolves from config, never from the cached/global fallback. */
+  private resolveRequestedValues(options: { sessionId?: unknown, model?: string }): SessionRoutes {
+    const model = options.model
+    if (model !== undefined && model !== DEFAULT_COMBO && isVirtualModel(model)) {
+      const values = this.namedComboValues(model)
+      return { planner: routeOf(values.planner)!, executor: routeOf(values.executor)! }
+    }
+    const id = options.sessionId === undefined ? undefined : String(options.sessionId)
+    const recorded = id === undefined ? undefined : this.routes.get(id)
     const global = this.global()
     const planner = recorded?.planner ?? routeOf(global.planner)
-    if (purpose !== undefined && PLANNER_PURPOSES.has(purpose)) return planner
+    if (planner === undefined || planner.provider === ROUTE) {
+      throw new Error('dsh-orchestrator: planner route not configured (run /orchestrator config)')
+    }
     const executor = recorded?.executor ?? routeOf(global.executor)
-    const role = sessionId === undefined ? undefined : this.roles.get(sessionId)
-    return role === 'executor' && executor !== undefined ? executor : planner
+    return {
+      planner,
+      ...(executor !== undefined && executor.provider !== ROUTE ? { executor } : {}),
+    }
+  }
+
+  /** Route one request: the role's model for conversation, the planner for auxiliary calls. */
+  private routeFor(options: { sessionId?: unknown, purpose?: string, model?: string }): RoleSelection | undefined {
+    const requested = this.resolveRequestedValues(options)
+    if (options.purpose !== undefined && PLANNER_PURPOSES.has(options.purpose)) return requested.planner
+    const id = options.sessionId === undefined ? undefined : String(options.sessionId)
+    const role = id === undefined ? undefined : this.roles.get(id)
+    return role === 'executor' && requested.executor !== undefined ? requested.executor : requested.planner
   }
 
   override providerInfo(provider: string): LlmProviderInfo {
@@ -238,17 +279,19 @@ export class OrchestratorAdapter extends LlmAdapter {
     if (!this.global().enabled) return Promise.resolve([])
     const models: LlmModelInfo[] = [{ provider: ROUTE, id: DEFAULT_COMBO, name: comboName(DEFAULT_COMBO) }]
     for (const name of Object.keys(this.config.combos.get() ?? {})) {
+      if (name === DEFAULT_COMBO || !COMBO_NAME.test(name)) continue
       const id = `${COMBO_PREFIX}${name}`
-      const model = comboValues(this.config, id)
-      if (model !== undefined && routeOf(model.planner) !== undefined && routeOf(model.executor) !== undefined) {
-        models.push({ provider: ROUTE, id, name: comboName(id) })
-      }
+      if (usableRoutes(comboValues(this.config, id))) models.push({ provider: ROUTE, id, name: comboName(id) })
     }
     return Promise.resolve(models)
   }
 
   override async resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
-    const values = comboValues(this.config, model) ?? this.global()
+    // A named virtual model resolves from its own combo; a missing one fails
+    // loudly instead of being served by the default (global) routes.
+    const values = model !== DEFAULT_COMBO && isVirtualModel(model)
+      ? this.namedComboValues(model)
+      : comboValues(this.config, model) ?? this.global()
     const planner = routeOf(values.planner)
     if (planner !== undefined) {
       try {
@@ -268,10 +311,9 @@ export class OrchestratorAdapter extends LlmAdapter {
   }
 
   override stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-    const route = this.routeFor(
-      options.sessionId === undefined ? undefined : String(options.sessionId),
-      options.purpose,
-    )
+    // Pass the requested virtual model too: a deleted/incomplete combo must
+    // fail here rather than forwarding the default combo's route.
+    const route = this.routeFor(options)
     if (route === undefined || route.provider === ROUTE) {
       throw new Error('dsh-orchestrator: planner route not configured (run /orchestrator config)')
     }
@@ -320,6 +362,8 @@ export default class Orchestrator extends Service {
   private readonly lastSelection = new WeakMap<Session, ModelSelection>()
   /** Virtual model id (combination) that activated each session's loop. */
   private readonly comboOfSession = new WeakMap<Session, string>()
+  /** Combo switch requested mid-turn while ON: applied at the next accepted pre-step (no off/activate churn). */
+  private readonly pendingCombo = new WeakMap<Session, string>()
   /** Latest async/hook error queued to surface at the next step boundary. */
   private readonly pendingErrors = new WeakMap<Session, string>()
   /** Last error surfaced into a session, preventing identical per-step notice spam. */
@@ -354,7 +398,9 @@ export default class Orchestrator extends Service {
   /** Keep the virtual route selected: it is the loop's badge and the adapter's entry. */
   private ensureVirtual(agent: Agent, model: string = this.comboOfSession.get(agent.session) ?? DEFAULT_COMBO): void {
     const current = agent.model.current()
-    if (current?.provider !== ROUTE || this.hasLegacyVirtualEffort(current)) {
+    if (current?.provider !== ROUTE
+      || this.hasLegacyVirtualEffort(current)
+      || (current.provider === ROUTE && current.model !== model)) {
       agent.model.select({ provider: ROUTE, model })
     }
   }
@@ -815,6 +861,11 @@ export default class Orchestrator extends Service {
   private atStepStart(agent: Agent, messages: readonly UserMessage[], decision: PreStepDecision): PreStepDecision {
     const session = agent.session
     this.flushPendingUserRole(session)
+    const pendingCombo = this.pendingCombo.get(session)
+    if (pendingCombo !== undefined) {
+      this.pendingCombo.delete(session)
+      if (this.state(session).role !== null) this.switchCombo(session, agent, pendingCombo)
+    }
     const state = this.state(session)
     const values = this.values(session)
     const current = agent.model.current()
@@ -1034,10 +1085,33 @@ export default class Orchestrator extends Service {
     return decision
   }
 
+  /**
+   * Switch the active combination without leaving the loop: keep the current
+   * role and the original restore selection, only re-resolve routes + badge.
+   * No `off`/`activate` pair is appended, so the loop's counters and the
+   * model-menu toggle's restore target survive the switch.
+   */
+  private switchCombo(session: Session, agent: Agent, model: string): void {
+    const values = this.values(session, model)
+    const planner = routeOf(values.planner)
+    const executor = routeOf(values.executor)
+    if (planner === undefined || planner.provider === ROUTE || executor === undefined) {
+      this.recordFailure(session, 'combo-switch', new Error(`combination ${model} is not configured`))
+      return
+    }
+    this.comboOfSession.set(session, model)
+    // Keep the current role; only the adapter's route table changes.
+    this.adapter.setRole(session, this.state(session).role, this.routesOf(values))
+    this.ensureVirtual(agent, model)
+  }
+
   /** Leave the loop; the virtual route stays selected and the adapter keeps serving it. */
   private off(session: Session): void {
     this.pendingOff.delete(session)
+    this.pendingActivate.delete(session)
+    this.pendingCombo.delete(session)
     this.pendingUserRole.delete(session)
+    this.comboOfSession.delete(session)
     this.transition(session, null, 'off', { plan: null, selection: null })
     this.adapter.setRole(session, null)
   }
@@ -1065,13 +1139,17 @@ export default class Orchestrator extends Service {
       // `ensureVirtual` also appends a virtual selection, which re-enters this
       // method once the loop is already active: the guard must come first.
       if (state.role !== null && !isVirtualModel(selection.model)) return
-      // Another combination of the same virtual provider: restart the loop on it.
+      // Another combination of the same virtual provider: switch the routes in
+      // place, keeping the loop and its restore selection (no off→activate churn).
       if (state.role !== null && selection.model !== this.comboOfSession.get(session)) {
         if (this.hasOpenTurn(session)) {
-          this.pendingActivate.add(session)
+          // The running step already captured its model/prompt: apply at the
+          // next accepted pre-step rather than dropping the switch.
+          this.pendingCombo.set(session, selection.model)
           return
         }
-        this.off(session)
+        this.switchCombo(session, agent, selection.model)
+        return
       }
       if (this.state(session).role !== null) return
       if (this.hasOpenTurn(session)) {
@@ -1109,7 +1187,7 @@ export default class Orchestrator extends Service {
       if (verb === 'on') {
         const cleaned = input.trim().replace(/^\/?\s*orchestrator\b/i, '').trim()
         const [, arg = ''] = cleaned.split(/\s+/).filter(Boolean)
-        if (arg === '') return { kind: 'error', text: `Usage: /orchestrator on [${availableCombos(this.config).join('|')}]` }
+        // No argument selects the default combination (comboModelArg handles '').
         const picked = comboModelArg(this.config, arg)
         const combo = picked.model
         if (combo === undefined) {
@@ -1125,8 +1203,9 @@ export default class Orchestrator extends Service {
         this.pendingOff.delete(session)
         if (this.hasOpenTurn(session)) {
           this.pendingActivate.add(session)
+          // The model/selection append below drives atSelectionChanged → pendingCombo,
+          // which atStepStart applies without off→activate churn.
           agent.model.select({ provider: ROUTE, model: combo })
-          this.comboOfSession.set(session, combo)
           return { kind: 'success', text: `Activating the orchestrator (${combo}) from the next step.` }
         }
         // Same restore computation as `activate`: the current real route, or
@@ -1134,11 +1213,16 @@ export default class Orchestrator extends Service {
         // selection.
         const current = agent.model.current()
         const restore = current === undefined || current.provider === ROUTE ? planner : current
-        if (this.state(session).role !== null) this.off(session)
-        this.comboOfSession.set(session, combo)
-        this.transition(session, 'planner', 'activate', { plan: null, notes: null, selection: planner, restore })
-        this.adapter.setRole(session, 'planner', this.routesOf(values))
-        this.ensureVirtual(agent, combo)
+        if (this.state(session).role !== null) {
+          // Already active: switch routes in place, keeping the role and the
+          // original restore selection (no off→activate churn).
+          this.switchCombo(session, agent, combo)
+        } else {
+          this.comboOfSession.set(session, combo)
+          this.transition(session, 'planner', 'activate', { plan: null, notes: null, selection: planner, restore })
+          this.adapter.setRole(session, 'planner', this.routesOf(values))
+          this.ensureVirtual(agent, combo)
+        }
         return { kind: 'success', text: `Orchestrator on (${combo}) — you are the planner. Use /orchestrator off to leave.` }
       }
       if (verb === 'off') {
