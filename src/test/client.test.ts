@@ -231,17 +231,17 @@ function fakeContext(services: { configForms?: { get: (entryId: string) => unkno
   const events: string[] = []
   const registeredDefinitions: unknown[] = []
   const selectModelCalls: Record<string, unknown>[] = []
-  const quotaCalls: string[] = []
+  const quotaCalls: Array<{ route: string; force?: boolean }> = []
   const ctx = {
     connection: {
       rpc: {
-        call: async (channel: string, path: string, payload: { route: string }) => {
+        call: async (channel: string, path: string, payload: { route: string; force?: boolean }) => {
           // The real `connection.rpc.call('/api', <method>)` splits the method
           // on '/' and rejects a leading empty segment; assert the exact
           // contract here so a regression fails loudly in tests, not in GUI.
           assert.equal(channel, '/api', 'quota rpc channel must be /api')
           assert.equal(path, 'dsh-orchestrator/quota', 'quota rpc method must be channel-relative')
-          quotaCalls.push(payload?.route ?? '')
+          quotaCalls.push({ route: payload?.route ?? '', force: payload?.force === true })
           return (services.quotaResult ?? { ok: true, value: { windows: [] } })
         },
       },
@@ -1359,7 +1359,7 @@ const propsOf = (node: unknown, className: string): Record<string, unknown>[] =>
 
 /** The part of the quota store the tests read. */
 type QuotaStoreLike = {
-  refresh(route: string): Promise<void>
+  refresh(route: string, opts?: { force?: boolean }): Promise<void>
   tick(): void
   invalidateAll(): void
   snapshot(route: string): { text?: string, stale?: boolean, windows?: unknown[] } | null
@@ -1372,7 +1372,7 @@ describe('the dock displays whole-session state and phase cards live in the tran
   const renderDock = (
     view: unknown,
     opts: { sessionRunning?: boolean, useSession?: boolean, translate?: Translate, quotaResult?: unknown, configForms?: { get: (entryId: string) => unknown } } = {},
-  ): { texts: string[], classes: string[], element: unknown, quotaCalls: string[], rerender: () => { texts: string[], classes: string[], element: unknown } } => {
+  ): { texts: string[], classes: string[], element: unknown, quotaCalls: Array<{ route: string; force?: boolean }>, rerender: () => { texts: string[], classes: string[], element: unknown } } => {
     resetFakeState()
     const { ctx, registrations, quotaCalls } = fakeContext({ ...(opts.quotaResult === undefined ? {} : { quotaResult: opts.quotaResult }), ...(opts.configForms === undefined ? {} : { configForms: opts.configForms }) })
     mod.apply(ctx)
@@ -1813,7 +1813,7 @@ describe('the dock displays whole-session state and phase cards live in the tran
     const view = { ...barView, selection: { provider: 'opencode-go', model: 'glm-5.4', reasoningEffort: 'max' } }
     const windows = { ok: true, value: { windows: [{ key: '5h', usedPct: 30 }, { key: 'm', usedPct: 3 }] } }
     const dock = renderDock(view, { quotaResult: windows, configForms: quotaFormOn() })
-    assert.ok(dock.quotaCalls.includes('opencode-go'))
+    assert.ok(dock.quotaCalls.some(call => call.route === 'opencode-go'))
     // Chip unit level: same store semantics, driven directly because the fake
     // React keeps child components lazy (hooks in the dock render never run).
     const store = __test.createQuotaStore(async () => ({ ok: true, value: windows.value }))
@@ -1941,8 +1941,136 @@ describe('the dock displays whole-session state and phase cards live in the tran
     // Re-render (e.g. a store publish): a fresh closure, same ref slot.
     const second = chipOf()
     ;((second.props as Record<string, unknown>).onMouseLeave as () => void)()
-    await new Promise(resolve => setTimeout(resolve, 1400))
+    await new Promise(resolve => setTimeout(resolve, 1100))
     assert.equal(calls, 1, 'mouseleave after a re-render must cancel the pending hover refresh')
+  })
+
+  it('hover forces a refresh: its payload carries force=true; mount and tick do not', async () => {
+    let now = 1000
+    const calls: Array<{ route: string; force?: boolean }> = []
+    const store = __test.createQuotaStore(async (route: string, opts: { force?: boolean } = {}) => {
+      calls.push({ route, force: opts.force === true })
+      return { ok: true, value: { windows: [{ key: '5h', usedPct: 30 }] } }
+    }, () => now) as unknown as QuotaStoreLike
+    await store.refresh('opencode-go')
+    assert.deepEqual(calls, [{ route: 'opencode-go', force: false }], 'mount pull is not forced')
+    now += 30000
+    store.tick()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(calls.length, 1, 'tick inside the 1-minute rate limit must be swallowed')
+    now += 35000
+    await store.refresh('opencode-go')
+    assert.deepEqual(calls[1], { route: 'opencode-go', force: false }, 'tick past the window is not forced')
+    // A hover-triggered refresh carries force=true through to the RPC payload.
+    now += 61000
+    await store.refresh('opencode-go', { force: true })
+    assert.deepEqual(calls[2], { route: 'opencode-go', force: true })
+  })
+
+  it('a role switch forces a quota refresh even when the provider is unchanged', async () => {
+    const windows = { ok: true, value: { windows: [{ key: '5h', usedPct: 30 }] } }
+    resetFakeState()
+    const { ctx, registrations, quotaCalls } = fakeContext({ quotaResult: windows, configForms: quotaFormOn() })
+    mod.apply(ctx)
+    const dock = registrations.find(entry => entry.options.name === 'conversation.input.dock')
+    const Component = dock?.Component as (props: unknown) => unknown
+    const render = (view: unknown) => renderWithState(() => Component({
+      t: tWithParamsDock,
+      useProjection: (name: string) => {
+        assert.equal(name, 'orchestrator')
+        return view
+      },
+      useSession: (selector: (s: { running: boolean }) => unknown) => selector({ running: false }),
+    }))
+    const selection = { provider: 'opencode-go', model: 'glm-5.4', reasoningEffort: 'max' }
+    // First render (planner): the fake React keeps QuotaChip lazy, so its
+    // mount effect never runs — no RPC yet. The dock's own role effect
+    // records { mounted, role: 'planner' } only. No resetFakeState between
+    // renders, so that ref survives.
+    render({ ...barView, role: 'planner', reason: 'activate', selection })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(quotaCalls.length, 0, 'no RPC without a role switch')
+    // Second render, same provider, role flips planner→executor: the switch
+    // effect fires exactly one forced refresh for the route.
+    render({ ...barView, role: 'executor', reason: 'handoff', selection })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(quotaCalls, [{ route: 'opencode-go', force: true }],
+      'a same-provider role switch must fire exactly one forced refresh')
+    // A third render with an unchanged role fires nothing.
+    render({ ...barView, role: 'executor', reason: 'progress', selection })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(quotaCalls.length, 1, 'a same-role re-render is not a switch')
+  })
+
+  it('off→on forces a quota refresh for the new role', async () => {
+    const windows = { ok: true, value: { windows: [{ key: '5h', usedPct: 30 }] } }
+    resetFakeState()
+    const { ctx, registrations, quotaCalls } = fakeContext({ quotaResult: windows, configForms: quotaFormOn() })
+    mod.apply(ctx)
+    const dock = registrations.find(entry => entry.options.name === 'conversation.input.dock')
+    const Component = dock?.Component as (props: unknown) => unknown
+    const render = (view: unknown) => renderWithState(() => Component({
+      t: tWithParamsDock,
+      useProjection: (name: string) => {
+        assert.equal(name, 'orchestrator')
+        return view
+      },
+      useSession: (selector: (s: { running: boolean }) => unknown) => selector({ running: false }),
+    }))
+    const selection = { provider: 'opencode-go', model: 'glm-5.4', reasoningEffort: 'max' }
+    // First render already on (planner): ref captures { mounted: true, role: 'planner' }.
+    render({ ...barView, role: 'planner', reason: 'activate', selection })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(quotaCalls.length, 0)
+    // Fold to off (null, no fire), then back on — the transition null→planner is a switch.
+    render({ ...barView, role: null, reason: 'off', selection })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(quotaCalls.length, 0, 'folding off fires nothing')
+    render({ ...barView, role: 'planner', reason: 'activate', selection })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(quotaCalls, [{ route: 'opencode-go', force: true }],
+      'off→on must fire exactly one forced refresh')
+  })
+
+  it('a forced refresh inside the 1-minute rate limit is swallowed', async () => {
+    let now = 1000
+    const calls: Array<{ route: string; force?: boolean }> = []
+    const store = __test.createQuotaStore(async (route: string, opts: { force?: boolean } = {}) => {
+      calls.push({ route, force: opts.force === true })
+      return { ok: true, value: { windows: [{ key: '5h', usedPct: 30 }] } }
+    }, () => now) as unknown as QuotaStoreLike
+    await store.refresh('opencode-go', { force: true })
+    assert.equal(calls.length, 1)
+    // 30s later: still inside the window, forced or not.
+    now += 30000
+    await store.refresh('opencode-go', { force: true })
+    store.tick()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(calls.length, 1, 'force must not bypass the client rate limit')
+    // 61s later: the window has passed, the forced refresh really runs.
+    now += 31000
+    await store.refresh('opencode-go', { force: true })
+    assert.equal(calls.length, 2)
+    assert.deepEqual(calls[1], { route: 'opencode-go', force: true })
+  })
+
+  it('invalidateAll re-pulls every cached route with force=true', async () => {
+    let now = 1000
+    const calls: Array<{ route: string; force?: boolean }> = []
+    const store = __test.createQuotaStore(async (route: string, opts: { force?: boolean } = {}) => {
+      calls.push({ route, force: opts.force === true })
+      return { ok: true, value: { windows: [{ key: '5h', usedPct: 30 }] } }
+    }, () => now) as unknown as QuotaStoreLike
+    await store.refresh('opencode-go')
+    await store.refresh('zai-coding-cn')
+    assert.equal(calls.length, 2)
+    now += 30000 // inside the rate limit for both routes
+    store.invalidateAll()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(calls.slice(2), [
+      { route: 'opencode-go', force: true },
+      { route: 'zai-coding-cn', force: true },
+    ], 'invalidateAll clears the rate limit and forces every cached route')
   })
 
   it('the tooltip pairs the named window with its own reset time', () => {

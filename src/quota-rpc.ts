@@ -77,8 +77,8 @@ interface CacheEntry {
 
 const CACHE_TTL_MS = 5 * 60 * 1000
 const FETCH_TIMEOUT_MS = 8000
-/** After any failed fetch, the route rests this long before the next attempt. */
-const FAILURE_BACKOFF_MS = 60 * 1000
+/** After ANY fetch (success or failure), the route rests this long before the next attempt — even a forced one. */
+const THROTTLE_MS = 60 * 1000
 const REF_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/
 /** A key must consist of visible ASCII only, to stay a valid HTTP header value. */
 const KEY_PATTERN = /^[\x21-\x7E]+$/
@@ -123,7 +123,7 @@ function deriveKeyRef(provider: string): string {
 export class QuotaService {
   private readonly cache = new Map<string, CacheEntry>()
   private readonly inflight = new Map<string, Promise<QuotaReply>>()
-  /** Routes resting after a failed fetch, until this epoch ms. */
+  /** Routes resting in the 1-minute throttle window, until this epoch ms. */
   private readonly blocked = new Map<string, number>()
 
   constructor(
@@ -224,7 +224,7 @@ export class QuotaService {
   }
 
   /**
-   * Test hook: expire one route's cached value and clear its failure
+   * Test hook: expire one route's cached value and clear its throttle
    * backoff, so the next `quotaFor` really fetches. Named `ForTest` on
    * purpose; not used by the route handler.
    */
@@ -236,27 +236,35 @@ export class QuotaService {
 
   /**
    * Cached quota for one route: 5-minute TTL, concurrent merges, stale
-   * fallback, and a 60s backoff after any failure. The `isEnabled` gate is
-   * checked first: disabled answers empty without touching keys or the
-   * network. Never throws.
+   * fallback, and a unified 1-minute throttle after ANY fetch. `force` (a
+   * hover/role-switch refresh) skips the TTL check so the host really
+   * fetches — but not the throttle: within 60s of the last attempt even a
+   * forced call answers the cache (stale marker preserved). The
+   * `isEnabled` gate is checked first: disabled answers empty without
+   * touching keys or the network. Never throws.
    */
-  quotaFor(route: string): Promise<QuotaReply> {
+  quotaFor(route: string, { force = false }: { force?: boolean } = {}): Promise<QuotaReply> {
     const empty: QuotaReply = { windows: [] }
     if (!this.isEnabled()) return Promise.resolve(empty)
     if (typeof route !== 'string' || route.trim() === '') return Promise.resolve(empty)
     const now = Date.now()
     const cached = this.cache.get(route)
-    if (cached !== undefined && now - cached.at < CACHE_TTL_MS) return Promise.resolve(cached.value)
+    if (!force && cached !== undefined && now - cached.at < CACHE_TTL_MS) return Promise.resolve(cached.value)
+    // Ride an in-flight fetch before the throttle: the eager `blocked` stamp
+    // below is already set for that attempt, and a merge must win over it.
+    const existing = this.inflight.get(route)
+    if (existing !== undefined) return existing
     const blockedUntil = this.blocked.get(route)
     if (blockedUntil !== undefined) {
       if (now < blockedUntil) {
+        // A fresh cached value stays fresh: the throttle only says "no new
+        // fetch", not "the data is old". Only a retained value past the TTL
+        // is genuinely stale.
+        if (cached !== undefined && now - cached.at < CACHE_TTL_MS) return Promise.resolve(cached.value)
         return Promise.resolve(cached !== undefined ? { ...cached.value, stale: true } : empty)
       }
       this.blocked.delete(route)
     }
-
-    const existing = this.inflight.get(route)
-    if (existing !== undefined) return existing
 
     const profile = profileOf(this.ctx, route)
     const promise = this.fetchQuota(route, profile)
@@ -265,7 +273,7 @@ export class QuotaService {
           this.cache.set(route, { value: { windows: outcome.windows }, at: Date.now() })
           return { windows: outcome.windows }
         }
-        this.blocked.set(route, Date.now() + FAILURE_BACKOFF_MS)
+        this.blocked.set(route, Date.now() + THROTTLE_MS)
         if (outcome.kind === 'terminal') {
           // Subscription cancelled or key removed: the old value is wrong now.
           this.cache.delete(route)
@@ -276,13 +284,17 @@ export class QuotaService {
         return empty
       })
       .catch((): QuotaReply => {
-        this.blocked.set(route, Date.now() + FAILURE_BACKOFF_MS)
+        this.blocked.set(route, Date.now() + THROTTLE_MS)
         return cached !== undefined ? { ...cached.value, stale: true } : empty
       })
       .finally(() => {
         if (this.inflight.get(route) === promise) this.inflight.delete(route)
       })
     this.inflight.set(route, promise)
+    // Open the throttle window immediately for this attempt: a second call
+    // (even forced) before the fetch settles rides the inflight merge now,
+    // and after it settles answers from `blocked` for the rest of the minute.
+    this.blocked.set(route, now + THROTTLE_MS)
     return promise
   }
 }
@@ -357,17 +369,21 @@ class QuotaRpcError extends Error {
   }
 }
 
-/** The endpoint's payload: exactly one non-empty `route` string. */
-function routeOfPayload(payload: unknown): string {
+/** The endpoint's payload: one non-empty `route` string, plus optional `force: boolean`. */
+function routeOfPayload(payload: unknown): { route: string; force: boolean } {
   if (!isRecord(payload)) throw new QuotaRpcError('invalid_input', 'payload 必须是对象')
   for (const key of Object.keys(payload)) {
-    if (key !== 'route') throw new QuotaRpcError('invalid_input', `未知参数：${key}`)
+    if (key !== 'route' && key !== 'force') throw new QuotaRpcError('invalid_input', `未知参数：${key}`)
   }
   const route = payload.route
   if (typeof route !== 'string' || route.trim() === '') {
     throw new QuotaRpcError('invalid_input', 'route 必须是非空字符串')
   }
-  return route.trim()
+  const force = payload.force
+  if (force !== undefined && typeof force !== 'boolean') {
+    throw new QuotaRpcError('invalid_input', 'force 必须是布尔值')
+  }
+  return { route: route.trim(), force: force === true }
 }
 
 /**
@@ -401,8 +417,8 @@ export function registerQuotaRpc(ctx: Context, service: QuotaService): void {
         }
         rpcId = envelope.data.rpcId
         request.signal.throwIfAborted()
-        const route = routeOfPayload(envelope.data.payload)
-        const value = await service.quotaFor(route)
+        const { route, force } = routeOfPayload(envelope.data.payload)
+        const value = await service.quotaFor(route, { force })
         return Response.json({ type: 'server-response', rpcId, result: { ok: true, value } })
       } catch (error) {
         const code = error instanceof QuotaRpcError ? error.code : 'io_error'

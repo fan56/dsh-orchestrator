@@ -749,8 +749,10 @@ window.__ModuleLoader__.load({
 
     // ---------------------------------------------------------------- quota store
 
-    /** Refresh rate limit for explicit (hover/event) refreshes. */
-    const QUOTA_MIN_INTERVAL_MS = 15000
+    /** Refresh rate limit for every trigger: one true fetch per route per minute. */
+    const QUOTA_MIN_INTERVAL_MS = 60000
+    /** Hover dwell before a forced refresh; a glance never fires a request. */
+    const QUOTA_HOVER_DELAY_MS = 1000
     /** Periodic refresh interval; provider windows are 5h/week scale. */
     const QUOTA_POLL_INTERVAL_MS = 5 * 60 * 1000
     /** The exact /api route the host registers for quota reads (test-facing export). */
@@ -806,11 +808,13 @@ window.__ModuleLoader__.load({
 
     /**
      * Per-route quota cache shared by every surface. `refresh` is rate-limited
-     * (15s), skipped while the page is hidden, gated by `isEnabled` (the
-     * quotaEnabled switch — off means zero outbound calls), and merges
-     * concurrent calls; a failed refresh keeps the last value and marks it
-     * stale — the chip dims instead of vanishing. Returns `null` until a
-     * reply carries windows.
+     * (one attempt per route per minute), skipped while the page is hidden,
+     * gated by `isEnabled` (the quotaEnabled switch — off means zero outbound
+     * calls), and merges concurrent calls; a failed refresh keeps the last
+     * value and marks it stale — the chip dims instead of vanishing. Returns
+     * `null` until a reply carries windows. `force` (hover, role switch,
+     * invalidation) asks the host to skip its 5-minute cache; the host's own
+     * 1-minute throttle still bounds real fetches.
      */
     function createQuotaStore(call, now = Date.now, isEnabled = () => true) {
       let snapshotByRoute = new Map()
@@ -831,7 +835,7 @@ window.__ModuleLoader__.load({
           return () => { listeners.delete(listener) }
         },
         /** The reply's windows decide; an empty/failed reply without an old value leaves the route `null`. */
-        refresh: async (route) => {
+        refresh: async (route, { force = false } = {}) => {
           if (!isEnabled()) return
           if (typeof route !== 'string' || route === '') return
           if (typeof document !== 'undefined' && document.hidden === true) return
@@ -842,7 +846,7 @@ window.__ModuleLoader__.load({
           lastAttempt.set(route, at)
           inflight.add(route)
           try {
-            const result = await call(route)
+            const result = await call(route, { force })
             // `connection.rpc.call` answers the RemoteResult envelope
             // `{ok, value|error}`; a plain `{windows}` is accepted for tests.
             const payload = result !== null && typeof result === 'object' && result.ok === true && result.value !== undefined && typeof result.value === 'object'
@@ -875,12 +879,13 @@ window.__ModuleLoader__.load({
         /**
          * Drop freshness for every cached route (Host events that can change
          * routes/keys). Old snapshots stay visible and are re-pulled right
-         * away — the rate limit is cleared, so the refresh really happens;
+         * away, forced: the rate limit is cleared and the host is asked to
+         * skip its cache, so a changed key/baseURL takes effect at once;
          * the chip updates in place instead of vanishing.
          */
         invalidateAll: () => {
           lastAttempt.clear()
-          for (const route of snapshotByRoute.keys()) void store.refresh(route)
+          for (const route of snapshotByRoute.keys()) void store.refresh(route, { force: true })
           publish()
         },
         /** Periodic tick: refresh routes currently cached (visible, non-stale ones follow their TTL). */
@@ -2814,9 +2819,10 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
         : firstResetIn === ''
           ? t('quotaTipNoReset', tipArgs)
           : t('quotaTip', tipArgs)
-      // Hover ≥1.2s refreshes (the store rate-limits to 15s), so a glance
-      // never fires a request but a deliberate pause does. The timer lives
-      // in a ref so a re-render cannot orphan it past onMouseLeave.
+      // Hover ≥1s forces a refresh (the store rate-limits to one per route
+      // per minute), so a glance never fires a request but a deliberate
+      // pause does. The timer lives in a ref so a re-render cannot orphan
+      // it past onMouseLeave.
       return h('span', {
         className: 'dsh-orc-quota',
         'data-level': quotaLevelOf(windows),
@@ -2825,7 +2831,7 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
         onMouseEnter: () => {
           if (store === null) return
           clearHoverTimer()
-          hoverTimerRef.current = setTimeout(() => { void store.refresh(provider) }, 1200)
+          hoverTimerRef.current = setTimeout(() => { void store.refresh(provider, { force: true }) }, QUOTA_HOVER_DELAY_MS)
         },
         onMouseLeave: clearHoverTimer,
       },
@@ -2873,6 +2879,22 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
           return false
         }
       })()
+      // Role switch (planner↔executor, on/off): force a quota refresh for
+      // the route the new role runs on, even when the provider is unchanged
+      // (a key/plan may have been edited meanwhile). Reads the raw
+      // projection fields so the effect sits above the early return, and
+      // the provider comes from the same render as the role. `mounted`
+      // keeps the first render from firing, so off→on (null→planner) still
+      // counts as a switch.
+      const rawRole = raw === undefined || raw === null || raw.role === undefined ? null : (raw.role === 'executor' ? 'executor' : raw.role === 'planner' ? 'planner' : null)
+      const rawProvider = raw && raw.selection && typeof raw.selection.provider === 'string' ? raw.selection.provider : ''
+      const mountedRoleRef = useRef({ mounted: false, role: null })
+      useEffect(() => {
+        const prev = mountedRoleRef.current
+        mountedRoleRef.current = { mounted: true, role: rawRole }
+        if (!prev.mounted || rawRole === null || rawRole === prev.role) return
+        if (quotaStore !== null && rawProvider !== '') void quotaStore.refresh(rawProvider, { force: true })
+      }, [rawRole, rawProvider])
       if (!raw || raw.role === null || raw.role === undefined) return null
 
       const role = raw.role === 'executor' ? 'executor' : 'planner'
@@ -3178,10 +3200,10 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
       // `connection` is read like the other optional services, not injected:
       // a mount surface without one must still load the rest of the bundle,
       // and the chip then never renders (the degrade path stays silent).
-      const quotaCall = async (route) => {
+      const quotaCall = async (route, { force = false } = {}) => {
         const connection = typeof ctx.get === 'function' ? ctx.get('connection') : ctx.connection
         if (!connection || typeof connection.rpc?.call !== 'function') return { windows: [] }
-        return connection.rpc.call('/api', QUOTA_RPC_METHOD, { route })
+        return connection.rpc.call('/api', QUOTA_RPC_METHOD, { route, force })
       }
       const quotaSwitchOn = () => {
         if (pluginCtx === null) return false

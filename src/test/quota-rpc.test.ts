@@ -149,13 +149,17 @@ test('the response body never contains the key, on any failure mode', async () =
 
 // ---------------------------------------------------------------- ③ backoff ④ terminal
 
-test('a transient failure backs off: repeated calls within 60s make exactly one fetch', async () => {
+test('the unified 1-minute throttle: success or failure, exactly one fetch per minute — even forced', async () => {
+  // Failure case: repeated calls within 60s make exactly one fetch.
   const { fetch, calls } = stubFetch(() => jsonResponse({ error: 'boom' }, 500))
   const service = new QuotaService(fakeCtx({ key: FAKE_KEY }), fetch)
   await service.quotaFor('zai-coding-cn')
   await service.quotaFor('zai-coding-cn')
   await service.quotaFor('zai-coding-cn')
-  assert.equal(calls.length, 1, 'the 60s backoff must suppress retries')
+  assert.equal(calls.length, 1, 'the 1-minute throttle must suppress retries')
+  // A forced call inside the throttle window must not fetch either.
+  await service.quotaFor('zai-coding-cn', { force: true })
+  assert.equal(calls.length, 1, 'force must not bypass the 1-minute throttle')
 })
 
 test('a transient failure after a good value serves it stale; a terminal one clears it', async () => {
@@ -179,13 +183,48 @@ test('a transient failure after a good value serves it stale; a terminal one cle
   assert.deepEqual(await service.quotaFor('zai-coding-cn'), { windows: [] }, 'and stays cleared')
 })
 
-// ---------------------------------------------------------------- ⑧ inflight merge
+// ---------------------------------------------------------------- ③ inflight merge
 
 test('two concurrent quotaFor calls share one fetch', async () => {
   const { fetch, calls } = stubFetch(() => jsonResponse(GOOD_WINDOW_BODY))
   const service = new QuotaService(fakeCtx({ key: FAKE_KEY }), fetch)
   const [a, b] = await Promise.all([service.quotaFor('zai-coding-cn'), service.quotaFor('zai-coding-cn')])
   assert.equal(calls.length, 1)
+  assert.deepEqual(a, b)
+})
+
+// ---------------------------------------------------------------- ③b force
+
+test('force skips the cache TTL but not the throttle or the inflight merge', async () => {
+  let answer = GOOD_WINDOW_BODY
+  const { fetch, calls } = stubFetch(() => jsonResponse(answer))
+  const service = new QuotaService(fakeCtx({ key: FAKE_KEY }), fetch)
+  // Fresh fetch.
+  const first = await service.quotaFor('zai-coding-cn')
+  assert.equal(first.windows.length, 1)
+  assert.equal(calls.length, 1)
+  // Inside the cache TTL a plain call answers the cache; a forced one
+  // hits the throttle and also answers the cache — fresh, NOT stale.
+  answer = { limits: [{ kind: 'TOKENS_LIMIT', unit: 3, number: 5, percent: 80 }] }
+  const cached = await service.quotaFor('zai-coding-cn')
+  assert.equal(calls.length, 1, 'plain call inside the TTL must answer the cache')
+  assert.equal(cached.windows[0]?.usedPct, 30, 'the cached value, not the new one')
+  const forced = await service.quotaFor('zai-coding-cn', { force: true })
+  assert.equal(calls.length, 1, 'a forced call inside the 1-minute throttle answers the cache')
+  assert.equal(forced.windows[0]?.usedPct, 30)
+  assert.equal(forced.stale, undefined, 'a fresh cached value must not be dimmed by the throttle')
+  // Past the throttle (test hook), the forced call really fetches.
+  service.expireCacheForTest('zai-coding-cn')
+  const fresh = await service.quotaFor('zai-coding-cn', { force: true })
+  assert.equal(calls.length, 2, 'a forced call past the throttle must really fetch')
+  assert.equal(fresh.windows[0]?.usedPct, 80)
+  // Concurrent forced calls still merge into one fetch.
+  service.expireCacheForTest('zai-coding-cn')
+  const [a, b] = await Promise.all([
+    service.quotaFor('zai-coding-cn', { force: true }),
+    service.quotaFor('zai-coding-cn', { force: true }),
+  ])
+  assert.equal(calls.length, 3, 'concurrent forced calls must merge (not double)')
   assert.deepEqual(a, b)
 })
 
@@ -241,6 +280,7 @@ test('the route rejects malformed payloads with invalid_input and never echoes a
   const handler = registeredHandler(new QuotaService(fakeCtx({ key: FAKE_KEY }), stubFetch(() => jsonResponse(GOOD_WINDOW_BODY)).fetch))
   const cases: Array<[string, RegExp]> = [
     [envelope({ route: 'zai-coding-cn', extra: 1 }), /未知参数：extra/],
+    [envelope({ route: 'zai-coding-cn', force: 'yes' }), /force 必须是布尔值/],
     [envelope('not an object'), /payload 必须是对象/],
     [envelope({ route: '   ' }), /route 必须是非空字符串/],
   ]
@@ -267,4 +307,7 @@ test('a valid request returns a server-response envelope with windows only', asy
   assert.equal(json.type, 'server-response')
   assert.equal(json.result.ok, true)
   assert.deepEqual(json.result.value.windows.map(w => [w.key, w.usedPct]), [['5h', 30]])
+  // An optional boolean force rides through to the service and still works.
+  const forced = await post(handler, envelope({ route: 'zai-coding-cn', force: true }))
+  assert.equal((await forced.json()).result.ok, true)
 })
