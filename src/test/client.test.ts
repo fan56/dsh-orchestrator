@@ -1542,6 +1542,10 @@ describe('mute phase replies', () => {
   const tool = () => wrap(null, { 'data-chat-flow-kind': 'tool-call' })
   const role = (kind: string) => wrap(node({ 'data-role': kind }, 'dsh-orc-card'), { 'data-chat-flow-kind': kind === 'handoff' ? 'orchestrator-executor' : kind === 'done' ? 'orchestrator-final' : 'orchestrator-planner' })
   const offRow = () => wrap(null, { 'data-chat-flow-kind': 'orchestrator-off' })
+  const modelChangedRow = () => wrap(null, {
+    'data-chat-flow-kind': 'orchestrator-off',
+    'data-reason': 'model-changed',
+  })
   const user = () => wrap(null, { 'data-chat-flow-kind': 'user' })
   const muted = (n: FakeNode) => n.getAttribute('data-orchestrator-muted') === ''
 
@@ -1595,6 +1599,30 @@ describe('mute phase replies', () => {
     __test.mutePhaseReplies(root)
     assert.equal(muted(e1), true)
     assert.equal(muted(e2), true, 'the executor\'s final report is hidden: the card is the only thing left')
+  })
+
+  it('a direct done keeps muting until an off/model-changed row ends the orchestrator span', () => {
+    // By design the loop stays on after a direct done, so replies in the next
+    // planner turn are still folded into the card. The role:null boundary row
+    // written when the user switches models is what returns replies to normal.
+    const activate = role('activate')
+    const answer = response()
+    const directDone = role('done') // direct-final-card: plan-less planner answer closes with a final card
+    const off = offRow()
+    const nextReply = response()
+    const root = siblings([activate, answer, directDone, off, nextReply])
+    __test.mutePhaseReplies(root)
+    assert.equal(muted(answer), true, 'the direct answer is folded into the final card')
+    assert.equal(muted(nextReply), false, 'the normal reply after the off row is visible')
+
+    // A manual model switch writes a `role: null` / `reason: 'model-changed'`
+    // record that the client renders with kind `orchestrator-off`; it ends the
+    // span exactly like /off.
+    const switched = modelChangedRow()
+    const afterSwitch = response()
+    const switchedRoot = siblings([activate, response(), directDone, switched, afterSwitch])
+    __test.mutePhaseReplies(switchedRoot)
+    assert.equal(muted(afterSwitch), false, 'a model-changed row also ends muting')
   })
 
   it('mutes reasoning and tool calls, and leaves the role rows alone', () => {
