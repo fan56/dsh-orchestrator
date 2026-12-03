@@ -1,0 +1,112 @@
+# @aiwayds/dsh-orchestrator
+
+[![CI](https://github.com/fan56/dsh-orchestrator/actions/workflows/ci.yml/badge.svg)](https://github.com/fan56/dsh-orchestrator/actions/workflows/ci.yml) [![npm](https://img.shields.io/npm/v/@aiwayds/dsh-orchestrator)](https://www.npmjs.com/package/@aiwayds/dsh-orchestrator)
+
+[English](README.md) | 简体中文
+
+## Demo
+
+<video src="https://github.com/user-attachments/assets/704f211c-4f4d-440b-8011-40a039b63808" controls muted loop playsinline></video>
+
+agy 风格的 **planner → executor → review** 循环：强模型负责规划与审查，低成本模型负责执行。[观看演示视频](https://github.com/user-attachments/assets/704f211c-4f4d-440b-8011-40a039b63808)。
+
+显式启用：在模型选择器中选 **Orchestrator**、运行 `/orchestrator on`，或在会话模型菜单中打开 **Enable Orchestrator**；取消勾选即回到之前选择的模型。
+
+![Orchestrator 运行画面](docs/screenshots/orchestrator-3.png)
+
+## Install（安装）
+
+```bash
+dsh plugin --profile <web|desktop> add @aiwayds/dsh-orchestrator
+```
+
+安装完成后重启应用。
+
+## Configure（配置）
+
+![Orchestrator 配置页面](docs/screenshots/orchestrator-1.png)
+
+三个入口，编辑的是同一份配置：
+
+- **侧栏页面** — 左侧导航中的 **Orchestrator**。
+- **Web / 桌面设置页** — **Plugins → Orchestrator → Configure**。
+- **命令向导** — `/orchestrator config`（TUI 下同样可用）。用 `/orchestrator status` 查看当前状态。
+
+| 配置项 | 含义 | 默认值 |
+|---|---|---|
+| `planner`、`executor` | 两个角色的 provider、model 和推理强度 —— 默认组合 | 空（需设置两者） |
+| `combos` | 额外的具名组合（`orchestrator-<名>`），各有一套 `planner` / `executor` 路由；启用开关与循环阈值为全局共用 | `{}` |
+| `enabled` | 总开关；关闭后插件不生效 | `false` |
+| `executorStepCap` | 执行多少步后触发一次进度审查 | `30` |
+| `toolFailThreshold` | 连续工具失败多少次后交回 planner | `2` |
+| `maxReviewRounds` | 每份计划最多打回多少次，之后 planner 必须给出结论 | `2` |
+| `workspaceScoped` | 是否启用按工作区覆盖配置 | `true` |
+| `workspaces` | 以工作区绝对路径为键的覆盖项 | `{}` |
+
+等价 YAML（profile 的 `cordis.patch.yml`）：
+
+```yaml
+- id: dsh-orchestrator
+  name: '@aiwayds/dsh-orchestrator'
+  config:
+    enabled: true
+    planner:  { provider: opencode-go, model: hy4-flash-free, effort: high }
+    executor: { provider: zai-coding-cn, model: glm-5.3-flash, effort: high }
+    combos:
+      glm:
+        planner:  { provider: opencode-go, model: hy4-flash-free, effort: high }
+        executor: { provider: zai-coding-cn, model: glm-5.3-flash, effort: high }
+    executorStepCap: 30
+    toolFailThreshold: 2
+    maxReviewRounds: 2
+    workspaceScoped: true
+    workspaces:
+      /Users/you/work/project-a:
+        executor: { model: glm-5.3-flash }
+        executorStepCap: 5
+      /Users/you/work/project-b:
+        planner: { effort: max }
+```
+
+`workspaceScoped` 开启时，当前工作区的配置会覆盖全局值；只覆盖其中列出的键，其余继承全局值。关闭后所有工作区只用全局值（已保存的覆盖项仍保留在文件中，但被忽略）。工作区覆盖只作用于默认组合，不影响具名组合。planner 与 executor 的 provider + model + effort 完全相同就没有可编排的差异——循环不会激活。
+
+### 切换组合
+
+三个入口都能即时切换到具名组合（模型徽章显示 `Orchestrator · <名>`）：
+
+- 配置页的**组合**区域：在具名 tab 下编辑并保存；tab 负责新建/删除组合。
+- 会话模型菜单中，**Enable Orchestrator** 旁的组合选择器。
+- 运行 `/orchestrator on <名>`（如 `/orchestrator on glm`）；`/orchestrator status` 显示 `combo: orchestrator-glm`。
+
+第一个组合固定为 `orchestrator`（顶层 `planner` / `executor` 路由）；其余组合以虚拟模型 `orchestrator-<名>` 暴露。启用开关与循环阈值为全局共用。
+
+## Commands（命令）
+
+| 命令 | 作用 |
+|---|---|
+| `/orchestrator on [名]` | 在下一个可接受的步骤激活（回合进行中则排队）；选择具名组合 |
+| `/orchestrator off` | 停用；不改动当前模型 |
+| `/orchestrator status` | 当前角色、原因、执行步数、连续失败次数 |
+| `/orchestrator config` | 打开配置向导 |
+
+## Notes（注意事项）
+
+- planner 只规划和审查，不执行 shell 命令、不写文件；它可以写长期记忆。
+- executor 不直接向用户提问，问题由 planner 转达。
+- TUI 没有设置页，请用 `/orchestrator config`。
+- 每个 profile 都需要单独安装和配置。
+- 只有两个角色：planner 同时担任审查者；没有并行 executor。
+
+## Development（开发）
+
+```bash
+pnpm install     # 按提交的 lockfile 安装依赖
+pnpm build       # tsc → lib/
+pnpm test        # build + node --test lib/test/
+```
+
+`scripts/link-dsh-closure.mjs` 把 peer 依赖 `@deepseek-ai/*` 链接到已安装 dsh CLI 自身的依赖闭包。
+
+## CI / Release（持续集成与发布）
+
+每次推送到 `master` 和每个 PR 都会运行 [CI](.github/workflows/ci.yml)：构建、测试和真实宿主启动冒烟测试。推送 `v*` 标签会发布到 npm；详见 [docs/ci-release.md](docs/ci-release.md)。
