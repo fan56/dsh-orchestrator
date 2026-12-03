@@ -8,7 +8,7 @@ import type { SessionEvent, SessionHeader, SessionLogOffset } from '@deepseek-ai
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
 import { PHASE_RECORD, PHASE_REPLIES_CAP, REPLY_MAX_CHARS, ROLE_RECORD, TOOL_CONTENT_MAX_CHARS } from './types.js'
 import type {
-  OrchestratorView, PhaseAskBatch, PhaseAskItem, PhaseCardSnapshot, PhaseSealEvent,
+  OrchestratorView, PhaseAskBatch, PhaseAskItem, PhaseCardSnapshot, PhaseReply, PhaseSealEvent,
   PhaseTodoItem, PhaseToolCall, Role, RoleActivity, RoleEvent, RoleSelection, RoleUnitState,
 } from './types.js'
 
@@ -216,11 +216,26 @@ function capSingleLine(raw: unknown, limit = TOOL_CONTENT_MAX_CHARS): string {
   return `${oneLine.slice(0, limit - 1)}…`
 }
 
-/** Cap a markdown reply to `REPLY_MAX_CHARS`. */
-function capReplyText(raw: string): string {
+/** Cap a reply to `limit`, leaving a visible truncation marker. */
+function capReplyText(raw: string, limit = REPLY_MAX_CHARS): string {
   const trimmed = raw.trim()
-  if (trimmed.length <= REPLY_MAX_CHARS) return trimmed
-  return `${trimmed.slice(0, REPLY_MAX_CHARS - 1)}…`
+  if (trimmed.length <= limit) return trimmed
+  return `${trimmed.slice(0, limit - 1)}…`
+}
+
+/**
+ * Fit the replies list after an append. The newest entry is stored as-is —
+ * the answer the user is currently reading must not be silently truncated.
+ * Any entry that is demoted (a newer reply arrived) is capped to
+ * `REPLY_MAX_CHARS` at that moment, and the entry count stays within
+ * `PHASE_REPLIES_CAP`.
+ */
+function fitReplies(replies: PhaseReply[]): PhaseReply[] {
+  return replies
+    .map((reply, index) => (index === replies.length - 1
+      ? reply
+      : (reply.text.length > REPLY_MAX_CHARS ? { ...reply, text: capReplyText(reply.text) } : reply)))
+    .slice(-PHASE_REPLIES_CAP)
 }
 
 function parseJsonObject(raw: unknown): Record<string, unknown> | undefined {
@@ -779,7 +794,7 @@ export const roleProjectionDefinition = {
           if (!activeCard.replies.some(r => r.seq === seq)) {
             activeCard = {
               ...activeCard,
-              replies: [...activeCard.replies, { seq, text: capReplyText(text) }].slice(-PHASE_REPLIES_CAP),
+              replies: fitReplies([...activeCard.replies, { seq, text }]),
             }
           }
         }

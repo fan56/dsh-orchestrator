@@ -169,3 +169,21 @@ export function plannerDenialReason(name: string, args?: unknown): string | unde
   return `The planner role cannot call "${name}" that way: ${detail}. `
     + 'Adjust the call, or hand the work to the executor with orchestrator_handoff(plan).'
 }
+
+/**
+ * Tools only the planner may use to reach the user. The executor works for the
+ * planner: every question, clarification or report goes into its final message
+ * (a no-tool-call stop), never into a direct user-facing channel.
+ */
+export const EXECUTOR_DENIED: readonly string[] = ['ask_user_question']
+
+/**
+ * Why `name` is denied for the executor, or undefined. Pure like
+ * `plannerDenialReason` (the deny path runs twice per call). The message must
+ * route the executor back to the planner: stop and report.
+ */
+export function executorDenialReason(name: string): string | undefined {
+  if (!EXECUTOR_DENIED.includes(name)) return undefined
+  return `"${name}" is planner-only: the executor never addresses the user. `
+    + 'Stop with no tool call and report the missing information to the planner.'
+}

@@ -155,6 +155,11 @@ window.__ModuleLoader__.load({
         statusReviewing: '复核中',
         statusExecuting: '执行中',
         statusDone: '已完成',
+        statusAnswering: '回答中',
+        answerLabel: '回答',
+        answerLiveLabel: '回答中',
+        internalReportLabel: '内部执行报告',
+        internalReportExpand: '展开报告',
         current: '当前模型',
         emptyPlan: '还没有计划',
         emptyTimeline: '还没有角色切换',
@@ -170,6 +175,7 @@ window.__ModuleLoader__.load({
         reasonUser: '新消息',
         reasonModel: '手动切换模型',
         reasonDone: '已完成总结',
+        reasonDirect: '直接回答',
         badgePlanner: 'Planner',
         badgeExecutor: 'Executor',
         badgeFinal: '最终回复',
@@ -309,6 +315,11 @@ window.__ModuleLoader__.load({
         statusReviewing: 'Reviewing',
         statusExecuting: 'Executing',
         statusDone: 'Done',
+        statusAnswering: 'Answering',
+        answerLabel: 'Answer',
+        answerLiveLabel: 'Answering',
+        internalReportLabel: 'Internal execution report',
+        internalReportExpand: 'Expand report',
         current: 'Current model',
         emptyPlan: 'No plan yet',
         emptyTimeline: 'No role switches yet',
@@ -324,6 +335,7 @@ window.__ModuleLoader__.load({
         reasonUser: 'New message',
         reasonModel: 'Model switched by hand',
         reasonDone: 'Completed with summary',
+        reasonDirect: 'Direct answer',
         badgePlanner: 'Planner',
         badgeExecutor: 'Executor',
         badgeFinal: 'Final reply',
@@ -1357,6 +1369,8 @@ window.__ModuleLoader__.load({
       user: 'reasonUser',
       'model-changed': 'reasonModel',
       done: 'reasonDone',
+      // A plan-less planner phase sealed by a PHASE_RECORD (the direct answer).
+      direct: 'reasonDirect',
     }
 
     /** Clock time (host local) of one event (epoch ms). */
@@ -1743,6 +1757,8 @@ window.__ModuleLoader__.load({
     function phaseStatusText(data, t) {
       if (!data.closed) {
         if (data.role === 'executor') return t('statusExecuting')
+        // A plan-less planner phase is a direct answer in progress.
+        if (isAnswerPhase(data)) return t('statusAnswering')
         if (data.reason === 'review' || data.reason === 'progress' || data.reason === 'tool-failures') {
           return t('statusReviewing')
         }
@@ -1753,6 +1769,16 @@ window.__ModuleLoader__.load({
       return t('doneTitle')
     }
 
+    /**
+     * A plan-less planner phase is the planner answering the user directly
+     * (reason `user`/`activate`, no handoff): the timeline state carries
+     * `plan: ''` for it, so that is the predicate for the answer card.
+     * A planner with a plan keeps the old collapsed reply rows.
+     */
+    function isAnswerPhase(data) {
+      return data.role !== 'executor' && data.plan === ''
+    }
+
     const RECENT_REPLIES_LIMIT = 2
 
     /** Transcript card for one Planner or Executor phase (tool latest, ask/todo, clickable 1-line replies). */
@@ -1761,6 +1787,7 @@ window.__ModuleLoader__.load({
       const liveView = typeof props.useProjection === 'function' ? props.useProjection('orchestrator') : undefined
       const [openReplies, setOpenReplies] = useState({})
       const [showAllReplies, setShowAllReplies] = useState(false)
+      const [showReport, setShowReport] = useState(false)
       const node = props.node
       const data = node && node.data ? node.data : {}
       const role = data.role === 'executor' ? 'executor' : 'planner'
@@ -1783,6 +1810,8 @@ window.__ModuleLoader__.load({
       const latestTool = card ? card.latestTool : null
       const asks = card ? card.asks : []
       const replies = card ? card.replies : []
+      const isAnswer = isAnswerPhase(data)
+      const isExecutor = role === 'executor'
       const hasMoreReplies = replies.length > RECENT_REPLIES_LIMIT
       const visibleReplies = hasMoreReplies && !showAllReplies
         ? replies.slice(-RECENT_REPLIES_LIMIT)
@@ -1793,6 +1822,87 @@ window.__ModuleLoader__.load({
       // Hide idle pre-prompt activation cards until a turn actually starts or produces work.
       if (!closed && data.reason === 'activate' && !hasBody && !(liveView && liveView.running === true)) {
         return null
+      }
+
+      // Reply region, by role (handoff §2: only the planner talks to the user):
+      //  - plan-less planner → the ANSWER, one expanded body per reply, zero
+      //    clicks (live and sealed look the same, so reload changes nothing);
+      //  - executor → the internal report, collapsed by default, never styled
+      //    or labelled as a user-facing reply;
+      //  - planner with a plan → the legacy click-to-expand "LLM reply" rows.
+      let repliesNode = null
+      if (isAnswer) {
+        // One wrapper element: array children would be invisible to the fake
+        // DOM helpers and complicate keyed reconciliation downstream.
+        repliesNode = h('div', { className: 'dsh-orc-answers' },
+          ...replies.map(reply => h('div', {
+            key: String(reply.seq),
+            className: 'dsh-orc-finalBody',
+            'data-kind': 'answer',
+          },
+          h('div', { className: 'dsh-orc-answerTag' }, t(closed ? 'answerLabel' : 'answerLiveLabel')),
+          h(CardMarkdown, { text: reply.text, variant: 'body', t }))))
+      } else if (isExecutor && replies.length > 0) {
+        repliesNode = h('div', { className: 'dsh-orc-internalReport', 'data-open': showReport ? '1' : '0' },
+          h('button', {
+            type: 'button',
+            className: 'dsh-orc-reportBtn',
+            'aria-expanded': showReport ? 'true' : 'false',
+            onClick: () => setShowReport(prev => !prev),
+          },
+          h('span', { className: 'dsh-orc-replyChev', 'aria-hidden': 'true' },
+            h('svg', { width: 11, height: 11, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2.2, strokeLinecap: 'round', strokeLinejoin: 'round' },
+              h('path', { d: 'm9 18 6-6-6-6' }))),
+          h('span', { className: 'dsh-orc-replyTag' }, t('internalReportLabel')),
+          h('span', { className: 'dsh-orc-replyHint' }, showReport ? t('replyCollapse') : t('internalReportExpand'))),
+          showReport
+            ? h('div', { className: 'dsh-orc-reportBody' },
+              ...replies.map(reply => h(CardMarkdown, { key: String(reply.seq), text: reply.text, variant: 'compact', t })))
+            : null)
+      } else if (!isExecutor && replies.length > 0) {
+        repliesNode = h('div', { className: 'dsh-orc-replies' },
+          hasMoreReplies
+            ? h('button', {
+              type: 'button',
+              className: 'dsh-orc-repliesToggle',
+              'data-open': showAllReplies ? '1' : '0',
+              'aria-expanded': showAllReplies ? 'true' : 'false',
+              onClick: () => setShowAllReplies(prev => !prev),
+            },
+            h('span', { className: 'dsh-orc-replyChev', 'aria-hidden': 'true' },
+              h('svg', { width: 11, height: 11, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2.2, strokeLinecap: 'round', strokeLinejoin: 'round' },
+                h('path', { d: 'm9 18 6-6-6-6' }))),
+            h('span', { className: 'dsh-orc-repliesSummary' },
+              showAllReplies
+                ? t('repliesAllTitle', { total: String(replies.length) })
+                : t('repliesCollapsedTitle', { hidden: String(hiddenRepliesCount), total: String(replies.length), visible: String(RECENT_REPLIES_LIMIT) })),
+            h('span', { className: 'dsh-orc-replyHint' },
+              showAllReplies
+                ? t('repliesCollapseRecent', { count: String(RECENT_REPLIES_LIMIT) })
+                : t('repliesExpandAll', { total: String(replies.length) })))
+            : null,
+          ...visibleReplies.map((reply) => {
+            const key = String(reply.seq)
+            const open = openReplies[key] === true
+            const preview = stripMarkdownLine(reply.text) || reply.text.trim()
+            return h('div', { key, className: 'dsh-orc-reply', 'data-open': open ? '1' : '0' },
+              h('button', {
+                type: 'button',
+                className: 'dsh-orc-replyBtn',
+                'aria-expanded': open ? 'true' : 'false',
+                onClick: () => setOpenReplies(prev => ({ ...prev, [key]: !prev[key] })),
+              },
+              h('span', { className: 'dsh-orc-replyChev', 'aria-hidden': 'true' },
+                h('svg', { width: 11, height: 11, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2.2, strokeLinecap: 'round', strokeLinejoin: 'round' },
+                  h('path', { d: 'm9 18 6-6-6-6' }))),
+              h('span', { className: 'dsh-orc-replyTag' }, t('replyLabel')),
+              h('span', { className: 'dsh-orc-replyPreview' }, preview),
+              h('span', { className: 'dsh-orc-replyHint' }, t(open ? 'replyCollapse' : 'replyExpand'))),
+              open
+                ? h('div', { className: 'dsh-orc-replyBody' },
+                  h(CardMarkdown, { text: reply.text, variant: 'compact', t }))
+                : null)
+          }))
       }
 
       return h('div', {
@@ -1869,51 +1979,7 @@ window.__ModuleLoader__.load({
                     ? t('askCancelled')
                     : t('askPending')))))
           }),
-          replies.length > 0
-            ? h('div', { className: 'dsh-orc-replies' },
-              hasMoreReplies
-                ? h('button', {
-                  type: 'button',
-                  className: 'dsh-orc-repliesToggle',
-                  'data-open': showAllReplies ? '1' : '0',
-                  'aria-expanded': showAllReplies ? 'true' : 'false',
-                  onClick: () => setShowAllReplies(prev => !prev),
-                },
-                h('span', { className: 'dsh-orc-replyChev', 'aria-hidden': 'true' },
-                  h('svg', { width: 11, height: 11, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2.2, strokeLinecap: 'round', strokeLinejoin: 'round' },
-                    h('path', { d: 'm9 18 6-6-6-6' }))),
-                h('span', { className: 'dsh-orc-repliesSummary' },
-                  showAllReplies
-                    ? t('repliesAllTitle', { total: String(replies.length) })
-                    : t('repliesCollapsedTitle', { hidden: String(hiddenRepliesCount), total: String(replies.length), visible: String(RECENT_REPLIES_LIMIT) })),
-                h('span', { className: 'dsh-orc-replyHint' },
-                  showAllReplies
-                    ? t('repliesCollapseRecent', { count: String(RECENT_REPLIES_LIMIT) })
-                    : t('repliesExpandAll', { total: String(replies.length) })))
-                : null,
-              ...visibleReplies.map((reply) => {
-                const key = String(reply.seq)
-                const open = openReplies[key] === true
-                const preview = stripMarkdownLine(reply.text) || reply.text.trim()
-                return h('div', { key, className: 'dsh-orc-reply', 'data-open': open ? '1' : '0' },
-                  h('button', {
-                    type: 'button',
-                    className: 'dsh-orc-replyBtn',
-                    'aria-expanded': open ? 'true' : 'false',
-                    onClick: () => setOpenReplies(prev => ({ ...prev, [key]: !prev[key] })),
-                  },
-                  h('span', { className: 'dsh-orc-replyChev', 'aria-hidden': 'true' },
-                    h('svg', { width: 11, height: 11, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2.2, strokeLinecap: 'round', strokeLinejoin: 'round' },
-                      h('path', { d: 'm9 18 6-6-6-6' }))),
-                  h('span', { className: 'dsh-orc-replyTag' }, t('replyLabel')),
-                  h('span', { className: 'dsh-orc-replyPreview' }, preview),
-                  h('span', { className: 'dsh-orc-replyHint' }, t(open ? 'replyCollapse' : 'replyExpand'))),
-                  open
-                    ? h('div', { className: 'dsh-orc-replyBody' },
-                      h(CardMarkdown, { text: reply.text, variant: 'compact', t }))
-                    : null)
-              }))
-            : null,
+          repliesNode,
           renderCardMetrics(phase, data.phaseSteps, role === 'executor', t, 'dsh-orc-cardMetrics'))
         : null)
     }
@@ -2028,6 +2094,14 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
 .dsh-orc-reply[data-open="1"] .dsh-orc-replyPreview{color:var(--dsw-alias-label-primary);font-weight:500}
 .dsh-orc-replyHint{flex:none;font-size:11px;color:var(--dsw-alias-label-tertiary)}
 .dsh-orc-replyBody{padding:9px 12px 11px 26px;border-top:1px solid var(--orc-border-soft);background:var(--orc-surface-inset);min-width:0;overflow-wrap:anywhere}
+.dsh-orc-answerTag{flex:none;font-size:11px;font-weight:600;color:var(--dsw-alias-label-tertiary);margin-bottom:4px}
+.dsh-orc-answers{display:flex;flex-direction:column;gap:8px;min-width:0}
+.dsh-orc-internalReport{border:1px solid var(--orc-border-soft);border-radius:8px;background:var(--orc-surface-sub);min-width:0;overflow:hidden}
+.dsh-orc-reportBtn{width:100%;display:flex;align-items:center;gap:7px;padding:6px 9px;border:0;background:transparent;cursor:pointer;text-align:left;color:inherit;font:inherit;min-width:0}
+.dsh-orc-reportBtn:hover{background:var(--dsw-alias-interactive-bg-hover)}
+.dsh-orc-reportBtn:focus-visible{outline:2px solid var(--dsw-alias-state-focus-border);outline-offset:-2px}
+.dsh-orc-reportBody{padding:9px 12px 11px 26px;border-top:1px solid var(--orc-border-soft);background:var(--orc-surface-inset);min-width:0;overflow-wrap:anywhere;display:flex;flex-direction:column;gap:8px}
+.dsh-orc-internalReport[data-open="1"] .dsh-orc-replyChev{transform:rotate(90deg);color:var(--orc-accent)}
 .dsh-orc-finalBody{padding:11px 14px 13px;min-width:0;overflow-wrap:anywhere}
 .dsh-orc-md,.dsh-orc-mdFallback{min-width:0;font-size:13px;line-height:1.6;color:var(--dsw-alias-label-primary)}
 .dsh-orc-mdFallback{white-space:pre-wrap;word-break:break-word}

@@ -131,6 +131,10 @@ test('interrupted executor leaves a hint; executor notes render outside <plan> w
   const e = executorSection('# P', 'fix the test', false)
   assert.match(e, /Never re-plan on your own/)
   assert.match(e, /Do not call `orchestrator_handoff`/)
+  // The executor never asks the user: missing information goes back to the
+  // planner through the final report (dialogue-boundary rule 5).
+  assert.match(e, /ask_user_question/)
+  assert.match(e, /report the missing information/)
   assert.match(e, /<\/plan>\n\n## Review notes from the planner\n<review_notes>\nfix the test\n<\/review_notes>/)
   assert.doesNotMatch(executorSection('# P', null, false), /review_notes/)
 })

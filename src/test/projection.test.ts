@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { isExecutorFailure, nextReviewRound, phaseDataOf, planTodosOf, roleDataOf, roleEvent, roleEventSchema, roleProjectionDefinition, sameSelection, summarizeToolCall } from '../projection.js'
-import { PHASE_REPLIES_CAP, PHASE_RECORD, ROLE_RECORD, SUMMARY_MAX_CHARS, TOOL_CONTENT_MAX_CHARS } from '../types.js'
+import { PHASE_REPLIES_CAP, PHASE_RECORD, REPLY_MAX_CHARS, ROLE_RECORD, SUMMARY_MAX_CHARS, TOOL_CONTENT_MAX_CHARS } from '../types.js'
 import { formatSummary } from '../index.js'
 import { NOTICES } from '../prompts.js'
 import type { RoleEvent, RoleUnitState } from '../types.js'
@@ -540,6 +540,30 @@ test('v8 activeCard & whole-session fields track latestTool, asks, todos, replie
   }
   state = fold(manyMsgs, state)
   assert.equal(state.activeCard?.replies.length, PHASE_REPLIES_CAP)
+
+  // A direct answer must not be silently truncated: the NEWEST reply is kept
+  // as-is (16500 chars — deliberately beyond the 4000 cap, proving there is no
+  // newest-replies cap), and a demoted reply is capped to the old
+  // REPLY_MAX_CHARS as soon as a newer reply arrives.
+  const longOld = 'A'.repeat(16500)
+  const longNew = 'B'.repeat(16500)
+  state = fold([
+    ev('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: longOld }] } }, 'append'),
+  ], state)
+  const newestEntry = state.activeCard?.replies.at(-1)
+  assert.ok(newestEntry, 'long reply is retained')
+  assert.equal(newestEntry.text.length, 16500, 'the newest reply keeps its full length')
+  state = fold([
+    ev('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: longNew }] } }, 'append'),
+  ], state)
+  const demoted = state.activeCard?.replies.at(-2)
+  const finalEntry = state.activeCard?.replies.at(-1)
+  assert.ok(demoted, 'older reply is retained')
+  assert.ok(finalEntry, 'final long reply is retained')
+  assert.ok(demoted.text.length <= REPLY_MAX_CHARS, 'a demoted long reply is capped again')
+  assert.ok(demoted.text.endsWith('…'), 'the cap leaves a visible truncation marker')
+  assert.equal(finalEntry.text.length, 16500, 'the newest reply keeps its full length')
+  assert.equal(state.activeCard?.replies.length, PHASE_REPLIES_CAP, 'the entry count cap is unchanged')
 
   // 5. Running orchestrator_handoff gets marked done inside frozen closedCard
   state = fold([

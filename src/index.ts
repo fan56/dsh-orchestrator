@@ -38,7 +38,7 @@ import type { ConfigValues, RouteValues } from './workspace.js'
 import { PHASE_RECORD, PLAN_MAX_CHARS, ROLE_RECORD, SUMMARY_MAX_CHARS } from './types.js'
 import type { Role, RoleEvent, RoleSelection, RoleUnitState } from './types.js'
 import { NOTICES, executorSection, plannerSection } from './prompts.js'
-import { plannerDenialReason } from './policy.js'
+import { executorDenialReason, plannerDenialReason } from './policy.js'
 import { gitInspectTool } from './git-inspect.js'
 import type { AskUserQuestionAnswerItem, AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
 import type { LlmCatalog, WizardValues } from './wizard.js'
@@ -519,7 +519,7 @@ export default class Orchestrator extends Service {
       }
     })
 
-    const plannerDenial = (exec: { agent?: Agent, name: string, arguments?: unknown }): string | undefined => {
+    const roleDenial = (exec: { agent?: Agent, name: string, arguments?: unknown }): string | undefined => {
       const agent = exec.agent
       if (agent === undefined || depthOf(agent.session) !== 0) return undefined
       // `??` is deliberate: `stepRole` records `null` for a step that began
@@ -528,17 +528,20 @@ export default class Orchestrator extends Service {
       // planner section). A recorded `planner` still wins after a handoff, so
       // a write in the same assistant message stays denied.
       const role = this.stepRole.get(agent.session) ?? this.state(agent.session).role
+      // The executor's user-facing channel is its final report, not a tool:
+      // asking the user directly would bypass the planner's dialogue boundary.
+      if (role === 'executor') return executorDenialReason(exec.name)
       if (role !== 'planner') return undefined
       return plannerDenialReason(exec.name, exec.arguments)
     }
     ctx.on('tools/pre-execute', async (exec, next) => {
-      const reason = plannerDenial(exec)
+      const reason = roleDenial(exec)
       if (reason === undefined) return next()
       return { kind: 'deny', reason }
     })
     // Monotonic second layer: `tools/pre-execute` is a waterfall, so an earlier
     // listener that answers without calling next() would hide the rule.
-    ctx.tools.guard(exec => plannerDenial(exec))
+    ctx.tools.guard(exec => roleDenial(exec))
 
     ctx.tools.register(defineTool({
       name: HANDOFF,

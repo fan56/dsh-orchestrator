@@ -1017,12 +1017,16 @@ describe('the dock displays whole-session state and phase cards live in the tran
 
   const tWithParams: Translate = (key, params) => key + JSON.stringify(params ?? {})
 
+  // A PLANNED planner phase in review (plan !== ''), NOT a plan-less direct
+  // answer: its replies stay click-to-expand "LLM reply" lines. Plan-less
+  // planner phases render the answer expanded — see the
+  // "answer card & role split" describe below.
   it('Planner phase card shows latest tool (1 line), ask_user_question Q->A, and click-to-expand Markdown replies', () => {
     resetFakeState()
     const plannerClosed = {
       seq: 10, time: 1_700_000_000_000, closeTime: 1_700_000_005_000,
-      role: 'planner', prev: 'off', reason: 'activate', reviewRound: 0,
-      plan: '', model: 'glm-5.4', closed: true, closedReason: 'handoff',
+      role: 'planner', prev: 'executor', reason: 'review', reviewRound: 1,
+      plan: '# P', model: 'glm-5.4', closed: true, closedReason: 'done',
       closedCard: {
         openSeq: 10, role: 'planner', startedAt: 1_700_000_000_000,
         latestTool: { callId: 'c2', name: 'grep', content: 'src/projection.ts', status: 'done' },
@@ -1118,15 +1122,17 @@ describe('the dock displays whole-session state and phase cards live in the tran
     ]
     const cardData = {
       seq: 10, time: 1_700_000_000_000, closeTime: 1_700_000_005_000,
-      role: 'executor', prev: 'planner', reason: 'handoff', reviewRound: 0,
+      // A planned PLANNER card in review: the owner of the legacy
+      // click-to-expand reply rows (the executor card reports collapsed).
+      role: 'planner', prev: 'executor', reason: 'review', reviewRound: 1,
       plan: '# P', model: 'glm-5.3', closed: true, closedReason: 'review',
       closedCard: {
-        openSeq: 10, role: 'executor', startedAt: 1_700_000_000_000,
+        openSeq: 10, role: 'planner', startedAt: 1_700_000_000_000,
         latestTool: null, asks: [], todos: [],
         replies: manyReplies,
       },
       phase: { toolCalls: 0, toolFailures: 0, reasoningBlocks: 0 },
-      phaseSteps: 5,
+      phaseSteps: 0,
     }
     const render = () => renderWithState(() => __test.OrchestratorPhaseCard({ t: tWithParams, node: { data: cardData } }))
 
@@ -1184,6 +1190,145 @@ describe('the dock displays whole-session state and phase cards live in the tran
     assert.equal(capturedCalls[0]?.streaming, false)
     assert.equal(capturedCalls[0]?.variant, 'body')
     assert.ok((capturedCalls[0]?.labels as { code?: unknown, footnotes?: unknown })?.code)
+  })
+
+  // Planner 与 Executor 的对话边界（handoff §2/§4.B）：
+  //  - plan === ''（无计划的直接回答）的 Planner 卡：回复以单个展开块呈现，无需点击；
+  //  - Executor 卡：报告折叠为内部报告块，标签不含「LLM 回复」；
+  //  - 有计划的复核态 Planner 卡保持旧的「LLM 回复」折叠行。
+  describe('answer card & role split', () => {
+    /** A sealed (PHASE_RECORD) plan-less planner direct answer. */
+    const directAnswerCard = (replies: { seq: number, text: string }[]) => ({
+      seq: 10, time: 1_700_000_000_000, closeTime: 1_700_000_005_000,
+      role: 'planner', prev: 'off', reason: 'activate', reviewRound: 0,
+      plan: '', model: 'glm-5.4', closed: true, closedReason: 'direct',
+      closedCard: {
+        openSeq: 10, role: 'planner', startedAt: 1_700_000_000_000,
+        latestTool: null, asks: [], todos: [],
+        replies,
+      },
+      phase: { toolCalls: 0, toolFailures: 0, reasoningBlocks: 1 },
+      phaseSteps: 0,
+    })
+    const ANSWER_TEXT = '## 直接回答\n\n状态卡片只保留阶段卡，回答在卡片里完整展开。'
+
+    it('(a) sealed planner direct answer: one expanded block, no reply button, answer label, reasonDirect status', () => {
+      resetFakeState()
+      const el = renderWithState(() => __test.OrchestratorPhaseCard({
+        t: tWithParams,
+        node: { data: directAnswerCard([{ seq: 15, text: ANSWER_TEXT }]) },
+      }))
+      const texts = textsOf(el)
+      assert.ok(texts.some(text => text.startsWith('answerLabel')), 'labels the block as the answer (answerLabel)')
+      assert.ok(texts.some(text => text.startsWith('reasonDirect')), 'status word is reasonDirect, not 已完成/reasonDone')
+      assert.ok(texts.includes(ANSWER_TEXT), 'the full answer text is present without any click')
+      assert.equal(propsOf(el, 'dsh-orc-replyBtn').length, 0, 'no click-to-expand reply button on an answer card')
+      assert.equal(classNamesOf(el).includes('dsh-orc-replyBody'), false, 'no collapsed reply body either')
+      assert.equal(classNamesOf(el).includes('dsh-orc-internalReport'), false, 'the planner answer is not an internal report')
+    })
+
+    it('(b) live plan-less planner (user/activate): answerLiveLabel, statusAnswering, expanded the same way', () => {
+      resetFakeState()
+      const liveAnswerCard = {
+        ...directAnswerCard([{ seq: 15, text: ANSWER_TEXT }]),
+        closed: false, closeTime: null, closedReason: '',
+        reason: 'user', closedCard: null,
+      }
+      const el = renderWithState(() => __test.OrchestratorPhaseCard({
+        t: tWithParams,
+        node: { data: liveAnswerCard },
+        useProjection: () => ({
+          activeCard: {
+            openSeq: 10, role: 'planner', startedAt: 1_700_000_000_000,
+            latestTool: null, asks: [], todos: [],
+            replies: [{ seq: 15, text: ANSWER_TEXT }],
+          },
+        }),
+      }))
+      const texts = textsOf(el)
+      assert.ok(texts.some(text => text.startsWith('answerLiveLabel')), 'live label is answerLiveLabel')
+      assert.ok(texts.some(text => text.startsWith('statusAnswering')), 'status word is statusAnswering while answering')
+      assert.ok(texts.includes(ANSWER_TEXT), 'streaming answer is readable without a click')
+      assert.equal(propsOf(el, 'dsh-orc-replyBtn').length, 0, 'no reply button while the answer streams either')
+    })
+
+    it('(c) executor card: replies live in a collapsed internal-report block, never labelled as LLM/answer', () => {
+      resetFakeState()
+      const el = renderWithState(() => __test.OrchestratorPhaseCard({
+        t: tWithParams,
+        node: {
+          data: {
+            seq: 42, time: 1_700_000_010_000, closeTime: 1_700_000_020_000,
+            role: 'executor', prev: 'planner', reason: 'handoff', reviewRound: 1,
+            plan: '# P', model: 'cheap · low', closed: true, closedReason: 'review',
+            closedCard: {
+              openSeq: 42, role: 'executor', startedAt: 1_700_000_010_000,
+              latestTool: null, asks: [], todos: [],
+              replies: [{ seq: 48, text: '报告：构建通过，测试全绿。' }],
+            },
+            phase: { toolCalls: 3, toolFailures: 0, reasoningBlocks: 1 },
+            phaseSteps: 4,
+          },
+        },
+      }))
+      const texts = textsOf(el)
+      assert.ok(texts.some(text => text.startsWith('internalReportLabel')), 'the block is labelled as an internal report')
+      const reportBtn = propsOf(el, 'dsh-orc-reportBtn')[0]
+      assert.ok(reportBtn, 'the internal report has its own toggle button')
+      assert.equal(reportBtn?.['aria-expanded'], 'false', 'the internal report starts collapsed')
+      assert.ok(classNamesOf(el).includes('dsh-orc-internalReport'), 'the internal report carries its own block class')
+      assert.equal(texts.some(text => text.startsWith('replyLabel')), false, 'no "LLM 回复" label on the executor card')
+      assert.equal(texts.some(text => text.startsWith('answerLabel')), false, 'no answer label on the executor card')
+    })
+
+    it('(d) review-state planner (review/progress/tool-failures or closed as such) keeps the old collapsed LLM-reply lines', () => {
+      resetFakeState()
+      const el = renderWithState(() => __test.OrchestratorPhaseCard({
+        t: tWithParams,
+        node: {
+          data: {
+            seq: 60, time: 1_700_000_030_000, closeTime: 1_700_000_040_000,
+            role: 'planner', prev: 'executor', reason: 'review', reviewRound: 1,
+            plan: '# P', model: 'glm-5.4', closed: true, closedReason: 'review',
+            closedCard: {
+              openSeq: 60, role: 'planner', startedAt: 1_700_000_030_000,
+              latestTool: null, asks: [], todos: [],
+              replies: [{ seq: 65, text: '复核完成：步骤全部通过。' }],
+            },
+            phase: { toolCalls: 1, toolFailures: 0, reasoningBlocks: 0 },
+            phaseSteps: 0,
+          },
+        },
+      }))
+      const texts = textsOf(el)
+      assert.ok(texts.some(text => text.startsWith('replyLabel')), 'review-state planner keeps the LLM-reply label')
+      assert.equal(propsOf(el, 'dsh-orc-replyBtn').length, 1, 'replies stay behind the click-to-expand button')
+      assert.equal(propsOf(el, 'dsh-orc-replyBtn')[0]?.['aria-expanded'], 'false', 'and start collapsed')
+      assert.equal(texts.some(text => text.startsWith('answerLabel')), false, 'not labelled as an answer')
+      assert.equal(texts.some(text => text.startsWith('internalReportLabel')), false, 'planner is never an internal report')
+    })
+
+    it('(e) both dictionaries carry the six answer/report keys; REASON_KEYS maps direct', () => {
+      for (const locale of ['zh', 'en']) {
+        for (const key of ['answerLabel', 'answerLiveLabel', 'internalReportLabel', 'internalReportExpand', 'statusAnswering', 'reasonDirect']) {
+          assert.ok(__test.dictionaries[locale]?.[key], `${locale}.${key}`)
+        }
+      }
+      assert.equal(__test.REASON_KEYS.direct, 'reasonDirect')
+    })
+
+    it('(f) FinalReplyCard keeps its own body and labels', () => {
+      resetFakeState()
+      const doneNode = {
+        seq: 75, time: 1_700_000_050_000, role: 'final', reason: 'done',
+        reviewRound: 1, model: 'glm · high',
+        summary: '## 最终回复', phase: { toolCalls: 5, toolFailures: 0, reasoningBlocks: 2 }, phaseSteps: 3,
+      }
+      const el = renderWithState(() => __test.FinalReplyCard({ t: tWithParams, node: { data: doneNode } }))
+      assert.ok(classNamesOf(el).includes('dsh-orc-finalBody'))
+      assert.ok(textsOf(el).some(text => text.startsWith('badgeFinal')))
+      assert.equal(textsOf(el).some(text => text.startsWith('answerLabel')), false)
+    })
   })
 
   it('DOCK_CSS enforces valid host theme tokens, Light/Dark overrides, running animation keyframes, and single-line ellipsis on toolContent & replyPreview', () => {
@@ -1330,6 +1475,13 @@ describe('mute phase replies', () => {
    *   :630 "marks a reply appended to the running phase on the next recompute"
    * Each asserted that a phase's FINAL reply (or every reasoning/tool row)
    * stayed visible. Under the new rule nothing inside a phase stays visible.
+   *
+   * RE-INVERTED FOR DIRECT ANSWERS (2026-12-03): hiding a plan-less Planner
+   * answer behind both the mute and a collapsed "LLM reply" line made the GUI
+   * look silent while the model HAD answered (handoff: response-visibility).
+   * The decision: host rows stay muted (option B), but the Planner card itself
+   * renders the answer — expanded, labelled as the answer. Planned and
+   * executor phases keep the full mute of this rule.
    */
   it('mutes every reply of a closed phase too, not just the ones before it', () => {
     // planner phase: activate → handoff
@@ -1405,7 +1557,7 @@ describe('mute phase replies', () => {
     const root = siblings([planner, u, reason1, resp1])
     __test.mutePhaseReplies(root)
     assert.equal(muted(reason1), true)
-    assert.equal(muted(resp1), true)
+    assert.equal(muted(resp1), true, 'host rows stay muted under option B; the card carries the answer')
     assert.equal(planner.getAttribute('data-orchestrator-muted'), null)
   })
 
@@ -1621,7 +1773,7 @@ describe('activity counters on the card', () => {
 
   it('carries every status phrase in both dictionaries', () => {
     for (const locale of ['zh', 'en']) {
-      for (const key of ['statusPlanning', 'statusReviewing', 'statusExecuting', 'statusDone', 'doneTitle', 'doneFallbackSummary', 'reasonDone']) {
+      for (const key of ['statusPlanning', 'statusReviewing', 'statusExecuting', 'statusDone', 'statusAnswering', 'doneTitle', 'doneFallbackSummary', 'reasonDone', 'reasonDirect']) {
         assert.ok(__test.dictionaries[locale]?.[key], `${locale}.${key}`)
       }
     }
@@ -1748,7 +1900,7 @@ describe('orchestrator dock helpers', () => {
   it('clocks a transition and maps every reason to a dictionary key', () => {
     assert.match(__test.clockOf(Date.now()), /^\d{2}:\d{2}:\d{2}$/)
     assert.equal(__test.clockOf(undefined), '')
-    for (const reason of ['activate', 'off', 'handoff', 'review', 'progress', 'tool-failures', 'user', 'model-changed', 'done']) {
+    for (const reason of ['activate', 'off', 'handoff', 'review', 'progress', 'tool-failures', 'user', 'model-changed', 'done', 'direct']) {
       assert.ok(__test.REASON_KEYS[reason], reason)
     }
   })

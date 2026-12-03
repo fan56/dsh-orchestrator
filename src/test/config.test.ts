@@ -71,3 +71,19 @@ test('an unknown tool defaults to denied with the allowlist rule', async () => {
   assert.ok(reason !== undefined)
   assert.match(reason as string, /not on the planner allowlist/)
 })
+
+test('the executor may not ask the user directly; the planner still can', async () => {
+  const { executorDenialReason, plannerDenialReason } = await import('../policy.js')
+  for (const name of ['ask_user_question']) {
+    const reason = executorDenialReason(name)
+    assert.ok(reason !== undefined, `${name} must be denied for the executor`)
+    // The denial must route the question back to the planner, not the user.
+    assert.match(reason as string, /planner/i)
+    assert.match(reason as string, /stop/i)
+  }
+  // Anything not on the executor deny list stays untouched (the executor has
+  // the full toolset), and the planner's ask path is unaffected.
+  assert.equal(executorDenialReason('bash'), undefined)
+  assert.equal(executorDenialReason('read'), undefined)
+  assert.equal(plannerDenialReason('ask_user_question'), undefined)
+})

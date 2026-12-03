@@ -108,6 +108,7 @@ Carry out the plan below exactly. Never re-plan on your own.
 ${notes === null ? '' : `- The last review sent the work back; fix exactly those points first, then re-verify everything the acceptance criteria list.`}
 - Blocked, or a re-plan trigger fires → stop immediately with no tool call and report what happened; the planner decides next.
 - Do not call \`orchestrator_handoff\` (planner only).
+- Never call \`ask_user_question\`: missing information → stop and report the missing information to the planner.
 - **Done** = a final message to the planner summarizing what changed, how it was verified, and open issues, with **no tool call**. That returns control to the planner. Do not address the user directly or ask the user to confirm.
 
 ## Plan
