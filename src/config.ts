@@ -127,7 +127,7 @@ export const Config = z.object({
   enabled: z.boolean().default(false).volatile(),
   executorStepCap: z.number().default(30).volatile(),
   toolFailThreshold: z.number().default(2).volatile(),
-  maxReviewRounds: z.number().default(2).volatile(),
+  maxReviewRounds: z.number().default(5).volatile(),
   workspaceScoped: z.boolean().default(true).volatile(),
   workspaces: z.dict(WorkspaceOverrideConfig).default({}).volatile(),
   plannerSkills: z.array(z.string()).default([]).volatile(),

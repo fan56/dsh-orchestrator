@@ -39,7 +39,7 @@ Three entry points, all editing the same config:
 | `enabled` | Master switch; off makes the plugin inert | `false` |
 | `executorStepCap` | Executor steps before a progress review | `30` |
 | `toolFailThreshold` | Consecutive tool failures before returning to the planner | `2` |
-| `maxReviewRounds` | Send-backs per plan before the planner must report | `2` |
+| `maxReviewRounds` | Send-backs per plan before the planner must report | `5` |
 | `workspaceScoped` | Enable per-workspace overrides | `true` |
 | `workspaces` | Overrides keyed by absolute workspace path | `{}` |
 
@@ -58,7 +58,7 @@ Equivalent YAML (profile `cordis.patch.yml`):
         executor: { provider: zai-coding-cn, model: glm-5.3-flash, effort: high }
     executorStepCap: 30
     toolFailThreshold: 2
-    maxReviewRounds: 2
+    maxReviewRounds: 5
     workspaceScoped: true
     workspaces:
       /Users/you/work/project-a:

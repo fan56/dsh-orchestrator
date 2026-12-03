@@ -9,7 +9,7 @@ const current: WizardValues = {
   executor: { provider: 'zai-coding-cn', model: 'glm-5.3-flash', effort: '' },
   executorStepCap: 30,
   toolFailThreshold: 2,
-  maxReviewRounds: 2,
+  maxReviewRounds: 5,
 }
 
 const catalog: LlmCatalog = {
@@ -51,7 +51,7 @@ test('modelQuestions derives effort options from the chosen model catalog', asyn
 test('opsFromAnswers: picked provider + model + effort + counts → full op set with enabled=true', () => {
   const r = opsFromAnswers(current,
     [answer('planner-route', ['opencode-go']), answer('executor-route', ['zai-coding-cn'])],
-    [answer('planner-model', [], 'hy4'), answer('planner-effort', ['(default)']), answer('executor-model', ['glm-5.3-flash']), answer('executor-effort', ['low']), answer('step-cap', ['50']), answer('fail-threshold', [], '3'), answer('review-rounds', ['2'])])
+    [answer('planner-model', [], 'hy4'), answer('planner-effort', ['(default)']), answer('executor-model', ['glm-5.3-flash']), answer('executor-effort', ['low']), answer('step-cap', ['50']), answer('fail-threshold', [], '3'), answer('review-rounds', ['5'])])
   assert.ok(!('error' in r))
   const ops = Object.fromEntries(r.ops.map(o => [o.path.join('.'), o.value]))
   assert.equal(ops['planner.provider'], 'opencode-go')
@@ -62,7 +62,7 @@ test('opsFromAnswers: picked provider + model + effort + counts → full op set 
   assert.equal(ops['executor.effort'], 'low')
   assert.equal(ops['executorStepCap'], 50)
   assert.equal(ops['toolFailThreshold'], 3)
-  assert.equal(ops['maxReviewRounds'], 2)
+  assert.equal(ops['maxReviewRounds'], 5)
   assert.equal(ops['enabled'], true)
 })
 

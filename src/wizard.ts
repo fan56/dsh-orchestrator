@@ -152,7 +152,7 @@ export async function modelQuestions(
     effortQuestion('executor', executorModels, routes.executor, current.executor),
     count('step-cap', '每多少个 executor 步做一次 progress review？', current.executorStepCap, [15, 30, 50, 100], n => (n === 100 ? '几乎不打断' : n <= 15 ? '频繁复核' : '默认节奏')),
     count('fail-threshold', 'executor 连续几次工具失败后回到 planner？', current.toolFailThreshold, [1, 2, 3, 5], n => (n === 1 ? '一次失败即回' : n === 2 ? '默认' : '更宽容')),
-    count('review-rounds', 'plan 最多 send-back 几轮？', current.maxReviewRounds, [1, 2, 3, 5], n => (n === 1 ? '一轮即止' : n === 2 ? '默认' : '更宽松')),
+    count('review-rounds', 'plan 最多 send-back 几轮？', current.maxReviewRounds, [1, 3, 5, 8], n => (n === 1 ? '一轮即止' : n === 3 ? '更严格' : n === 5 ? '默认' : '更宽松')),
   ]
   return { questions, models: { planner: plannerModels, executor: executorModels } }
 }

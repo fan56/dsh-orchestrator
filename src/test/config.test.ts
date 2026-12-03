@@ -22,7 +22,7 @@ test('Config(...) yields volatile leaves (boolean and string) with defaults', ()
   assert.equal(config.executor.provider.get(), '')
   assert.equal(config.executorStepCap.get(), 30)
   assert.equal(config.toolFailThreshold.get(), 2)
-  assert.equal(config.maxReviewRounds.get(), 2)
+  assert.equal(config.maxReviewRounds.get(), 5)
   assert.deepEqual(config.plannerSkills.get(), [])
 })
 
@@ -41,11 +41,11 @@ test('Config(...) accepts the enabled flag and numeric overrides from YAML', () 
     executor: { provider: 'zai-coding-cn', model: 'glm-5.3-flash', effort: 'high' },
     executorStepCap: 30,
     toolFailThreshold: 2,
-    maxReviewRounds: 2,
+    maxReviewRounds: 5,
   })
   assert.equal(config.enabled.get(), true)
   assert.equal(config.executor.model.get(), 'glm-5.3-flash')
-  assert.equal(config.maxReviewRounds.get(), 2)
+  assert.equal(config.maxReviewRounds.get(), 5)
 })
 
 test('the planner policy allows reads and memory writes, denies running the work', async () => {

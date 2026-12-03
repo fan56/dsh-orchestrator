@@ -273,7 +273,7 @@ const draft = (over: Partial<Draft> = {}): Draft => ({
   combos: {},
   executorStepCap: 30,
   toolFailThreshold: 2,
-  maxReviewRounds: 2,
+  maxReviewRounds: 5,
   ...over,
 })
 
@@ -335,7 +335,7 @@ describe('draft normalization', () => {
       combos: {},
       executorStepCap: 30,
       toolFailThreshold: 2,
-      maxReviewRounds: 2,
+      maxReviewRounds: 5,
     })
   })
 

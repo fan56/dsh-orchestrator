@@ -39,7 +39,7 @@ dsh plugin --profile <web|desktop> add @aiwayds/dsh-orchestrator
 | `enabled` | 总开关；关闭后插件不生效 | `false` |
 | `executorStepCap` | 执行多少步后触发一次进度审查 | `30` |
 | `toolFailThreshold` | 连续工具失败多少次后交回 planner | `2` |
-| `maxReviewRounds` | 每份计划最多打回多少次，之后 planner 必须给出结论 | `2` |
+| `maxReviewRounds` | 每份计划最多打回多少次，之后 planner 必须给出结论 | `5` |
 | `workspaceScoped` | 是否启用按工作区覆盖配置 | `true` |
 | `workspaces` | 以工作区绝对路径为键的覆盖项 | `{}` |
 
@@ -58,7 +58,7 @@ dsh plugin --profile <web|desktop> add @aiwayds/dsh-orchestrator
         executor: { provider: zai-coding-cn, model: glm-5.3-flash, effort: high }
     executorStepCap: 30
     toolFailThreshold: 2
-    maxReviewRounds: 2
+    maxReviewRounds: 5
     workspaceScoped: true
     workspaces:
       /Users/you/work/project-a:

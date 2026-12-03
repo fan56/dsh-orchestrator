@@ -60,7 +60,7 @@ window.__ModuleLoader__.load({
     const LIMITS = {
       executorStepCap: { min: 5, max: 500, fallback: 30, label: 'stepCapShort' },
       toolFailThreshold: { min: 1, max: 20, fallback: 2, label: 'failShort' },
-      maxReviewRounds: { min: 1, max: 10, fallback: 2, label: 'roundsShort' },
+      maxReviewRounds: { min: 1, max: 10, fallback: 5, label: 'roundsShort' },
     }
     const ROLES = ['planner', 'executor']
     const ROUTE_FIELDS = ['provider', 'model', 'effort']
