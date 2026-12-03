@@ -1811,6 +1811,10 @@ test('bundled skills: registers all 8 vendored skills as model-invocable runtime
     },
   })
   try {
+    // The registration log fires inside ctx.plugin() (before this line), so
+    // read it back from the logger's message buffer.
+    const logger = (env.ctx as unknown as { logger?: { buffer?: Array<{ type: string, args: unknown[] }> } }).logger
+    const buffered = logger?.buffer ?? []
     const { BUILTIN_SKILLS } = await import('../builtin-skills.js')
     assert.equal(registered.length, 8)
     assert.deepEqual(registered.map(s => s.name).sort(), [...BUILTIN_SKILLS].map(s => s.name).sort())
@@ -1822,6 +1826,12 @@ test('bundled skills: registers all 8 vendored skills as model-invocable runtime
       assert.equal(skill.resourceBase?.kind, 'directory', skill.name)
     }
     assert.match(registered.find(s => s.name === 'proof-it-works')!.content, /\$DSH_PROOF_HOME/)
+    assert.ok(
+      buffered.some(m => m.type === 'info'
+        && String(m.args[0]).includes('registered %d bundled skills')
+        && String(m.args[1]) === '8'),
+      `expected a "registered 8 bundled skills" info log in the logger buffer, got: ${JSON.stringify(buffered.map(m => [m.type, ...m.args.map(String)]))}`,
+    )
   } finally {
     await env.dispose()
   }

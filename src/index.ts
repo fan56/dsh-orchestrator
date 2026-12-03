@@ -853,6 +853,9 @@ export default class Orchestrator extends Service {
           ctx.logger.warn('dsh-orchestrator: registering skill %s failed: %o', builtin.name, error)
         }
       }
+      // Positive proof for the boot log: fires only when the loop above ran
+      // to completion, so its absence means registration never happened.
+      skillsCtx.logger.info('dsh-orchestrator: registered %d bundled skills', BUILTIN_SKILLS.length)
     })
 
     ctx.inject(['commands'], (commandCtx) => {
