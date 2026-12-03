@@ -17,6 +17,8 @@ interface Mod {
     VIRTUAL: string
     DOCK_CSS: string
     normalize: (value: unknown) => Draft
+    combosOf?: (value: unknown) => Record<string, { planner: Route, executor: Route }>
+    comboOptionsOf?: (values: unknown, catalog: unknown) => { name: string, model: string }[]
     scopedOf: (value: unknown) => boolean
     overridesOf: (value: unknown) => Record<string, Record<string, unknown>>
     applied: (base: Draft, override: Record<string, unknown>) => Draft
@@ -97,6 +99,7 @@ interface Draft {
   workspaceScoped?: boolean
   planner: Route
   executor: Route
+  combos?: Record<string, { planner: Route, executor: Route }>
   executorStepCap: number
   toolFailThreshold: number
   maxReviewRounds: number
@@ -245,6 +248,7 @@ const draft = (over: Partial<Draft> = {}): Draft => ({
   enabled: true,
   planner: route('p', 'strong'),
   executor: route('p', 'cheap', 'low'),
+  combos: {},
   executorStepCap: 30,
   toolFailThreshold: 2,
   maxReviewRounds: 2,
@@ -306,6 +310,7 @@ describe('draft normalization', () => {
       workspaceScoped: true,
       planner: route('', ''),
       executor: route('', ''),
+      combos: {},
       executorStepCap: 30,
       toolFailThreshold: 2,
       maxReviewRounds: 2,
@@ -323,6 +328,19 @@ describe('draft normalization', () => {
     assert.deepEqual(value.planner, route('a', 'b', 'high'))
     assert.deepEqual(value.executor, route('', ''))
     assert.equal(value.executorStepCap, 42)
+  })
+
+  it('normalizes named combinations and ignores malformed ones', () => {
+    const value = __test.normalize({
+      combos: {
+        glm: { planner: { provider: 'p', model: 'strong', effort: 'high' }, executor: { provider: 'p', model: 'cheap' } },
+        broken: 'not an object',
+      },
+    })
+    assert.deepEqual(value.combos, {
+      glm: { planner: route('p', 'strong', 'high'), executor: route('p', 'cheap') },
+    })
+    assert.deepEqual(__test.combosOf?.({ combos: [] }), {})
   })
 })
 
@@ -343,6 +361,19 @@ describe('diffOps', () => {
     const next = draft({ planner: route('q', 'strong') })
     assert.deepEqual(__test.diffOps(draft(), next), [
       { op: 'set', path: ['planner', 'provider'], value: 'q' },
+    ])
+  })
+
+  it('sets and unsets named combinations', () => {
+    const added = draft({ combos: { glm: { planner: route('p', 'strong'), executor: route('p', 'cheap') } } })
+    assert.deepEqual(__test.diffOps(draft(), added), [
+      { op: 'set', path: ['combos', 'glm', 'planner', 'provider'], value: 'p' },
+      { op: 'set', path: ['combos', 'glm', 'planner', 'model'], value: 'strong' },
+      { op: 'set', path: ['combos', 'glm', 'executor', 'provider'], value: 'p' },
+      { op: 'set', path: ['combos', 'glm', 'executor', 'model'], value: 'cheap' },
+    ])
+    assert.deepEqual(__test.diffOps(added, draft()), [
+      { op: 'unset', path: ['combos', 'glm'] },
     ])
   })
 })
@@ -376,6 +407,20 @@ describe('validation', () => {
   it('refuses a collapsed pair', () => {
     const errors = __test.validate(draft({ executor: route('p', 'strong') }), t)
     assert.match(errors[0] ?? '', /errSame/)
+  })
+
+  it('validates named combinations with an error prefix', () => {
+    const combo = (over: Partial<{ planner: Route, executor: Route }> = {}) => ({
+      combos: {
+        glm: { planner: route('p', 'strong'), executor: route('p', 'cheap'), ...over },
+      },
+    })
+    assert.deepEqual(__test.validate(draft(combo()), t), [])
+    assert.match(__test.validate(draft(combo({ executor: route('', '') })), t)[0] ?? '', /^combos\.glm: .*errRoutes/)
+    assert.match(__test.validate(draft(combo({ executor: route(__test.VIRTUAL, 'orchestrator') })), t)[0] ?? '', /^combos\.glm: .*errSelf/)
+    assert.match(__test.validate(draft(combo({ executor: route('p', 'strong') })), t)[0] ?? '', /^combos\.glm: .*errSame/)
+    assert.match(__test.validate(draft({ combos: { Bad_Name: { planner: route('', ''), executor: route('', '') } } }), t)[0] ?? '', /combos\.Bad_Name: .*errComboName/)
+    assert.match(__test.validate(draft({ combos: { orchestrator: { planner: route('', ''), executor: route('', '') } } }), t)[0] ?? '', /combos\.orchestrator: .*errComboName/)
   })
 
   it('bounds every number to the loop clamps', () => {
@@ -423,6 +468,20 @@ describe('catalog helpers', () => {
   it('collapses only on provider, model and effort together', () => {
     assert.equal(__test.sameRoute(route('p', 'm'), route('p', 'm')), true)
     assert.equal(__test.sameRoute(route('p', 'm'), route('p', 'm', 'low')), false)
+  })
+
+  it('lists only ready combinations with the default first', () => {
+    assert.deepEqual(__test.comboOptionsOf?.({}, null), [])
+    const values = draft({
+      combos: {
+        glm: { planner: route('p', 'strong'), executor: route('p', 'cheap') },
+        partial: { planner: route('p', 'strong'), executor: route('', '') },
+      },
+    })
+    assert.deepEqual(__test.comboOptionsOf?.(values, null), [
+      { name: 'orchestrator', model: 'orchestrator' },
+      { name: 'glm', model: 'orchestrator-glm' },
+    ])
   })
 })
 
@@ -512,15 +571,16 @@ describe('model-menu toggle', () => {
     // will read.
     await new Promise(resolve => setImmediate(resolve))
     const entry = registrations.find(item => item.options.name === 'conversation.input.model.options')
-    const element = renderWithState(() => (entry?.Component as (props: Record<string, unknown>) => unknown)({
+    const props = {
       t,
       ...(opts.sessionId === undefined ? {} : { sessionId: opts.sessionId }),
       ...(opts.session === undefined ? {} : { useSession: (selector: (s: Record<string, unknown>) => unknown) => selector(opts.session!) }),
       ...(opts.sessionsById === undefined ? {} : { useSessions: (selector: (s: { byId: Record<string, { origin?: string }> }) => unknown) => selector({ byId: opts.sessionsById! }) }),
       useProjection: (name: string) => (name === 'modelSelection' ? projections.modelSelection : projections.orchestrator),
       ...(opts.reportFailure === undefined ? {} : { reportFailure: opts.reportFailure }),
-    }))
-    return { element, selectModelCalls }
+    }
+    const render = () => renderWithState(() => (entry?.Component as (props: Record<string, unknown>) => unknown)(props))
+    return { element: render(), reRender: render, selectModelCalls }
   }
 
   it('registers the conversation.input.model.options slot with the orchestrator id', () => {
@@ -672,6 +732,45 @@ describe('model-menu toggle', () => {
       assert.ok(key in (__test.dictionaries.en ?? {}), `missing en key ${key}`)
       assert.ok(key in (__test.dictionaries.zh ?? {}), `missing zh key ${key}`)
     }
+  })
+
+  it('enables the selected combination and switches combinations while active', async () => {
+    const config = {
+      getSnapshot: () => ({
+        status: 'ready',
+        value: {
+          planner: { provider: 'p', model: 'strong', effort: '' },
+          executor: { provider: 'p', model: 'cheap', effort: '' },
+          combos: { glm: { planner: { provider: 'p', model: 'g-strong', effort: '' }, executor: { provider: 'p', model: 'g-cheap', effort: '' } } },
+        },
+        revision: 1,
+        writable: true,
+      }),
+    }
+    const off = await renderToggle(
+      { modelSelection: { next: { provider: 'p', model: 'm' } }, orchestrator: null },
+      { session: { id: 'combo-s1', running: false }, configForms: { get: () => config }, catalogGroups: groups },
+    )
+    const comboSelect = propsOf(off.element, 'dsh-orc-toggleCombo')[0]
+    assert.ok(comboSelect)
+    assert.deepEqual(__test.comboOptionsOf?.(config.getSnapshot().value, null), [
+      { name: 'orchestrator', model: 'orchestrator' },
+      { name: 'glm', model: 'orchestrator-glm' },
+    ])
+    ;(comboSelect?.onChange as (event: { target: { value: string } }) => void)({ target: { value: 'orchestrator-glm' } })
+    const button = propsOf(off.reRender(), 'dsh-orc-toggleSwitch')[0]
+    ;(button?.onClick as () => void)()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(off.selectModelCalls, [{ sessionId: 'combo-s1', provider: __test.VIRTUAL, model: 'orchestrator-glm' }])
+
+    const on = await renderToggle(
+      { modelSelection: { next: { provider: __test.VIRTUAL, model: 'orchestrator' } }, orchestrator: { role: 'planner' } },
+      { session: { id: 'combo-s2', running: false }, configForms: { get: () => config }, catalogGroups: groups },
+    )
+    const activeSelect = propsOf(on.element, 'dsh-orc-toggleCombo')[0]
+    ;(activeSelect?.onChange as (event: { target: { value: string } }) => void)({ target: { value: 'orchestrator-glm' } })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(on.selectModelCalls, [{ sessionId: 'combo-s2', provider: __test.VIRTUAL, model: 'orchestrator-glm' }])
   })
 })
 
