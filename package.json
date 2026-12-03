@@ -40,13 +40,14 @@
     "lib",
     "client",
     "locale/*.json",
+    "skills",
     "cordis.patch.yml",
     "README.md",
     "README.zh-CN.md",
     "icon.svg"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "node --experimental-strip-types scripts/build-skills.ts && tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "check": "pnpm typecheck",
     "test": "pnpm build && node --test \"lib/test/*.test.js\"",

@@ -6,6 +6,7 @@
  */
 import { PLAN_MAX_CHARS } from './types.js'
 import { PLANNER_ALLOWED_TOOLS, PLANNER_DENIED_GROUPS } from './policy.js'
+import { parsePlanProof } from './skills.js'
 
 /** Shared header: what the loop is and who is listening. */
 const COMMON = `# Orchestrator loop
@@ -35,6 +36,8 @@ const PLAN_FORMAT = `### Plan format (markdown, starts with a \`# \` heading, �
 2. …
 ## Acceptance criteria
 - <observable, checkable>
+## Proof
+<required | none — required when the change has a runtime surface; the executor then runs the proof-it-works skill and reports evidence files under the proof root>
 ## Re-plan triggers
 - <condition under which the executor must stop and return instead of continuing>
 \`\`\``
@@ -71,8 +74,8 @@ ${exhausted
     parts.push(
       '## Requirement audit (first pass)',
       'Before writing a plan, audit the requirement against the user\'s intent:',
-      '- load the `grilling` and `domain-modeling` skills with the `skill` tool (exact names; if a load fails, continue planning without it — do not retry);',
-      '- every clarification the audit raises must go through `ask_user_question` — never question the user in your reply body (if a loaded skill like `grilling` suggests inline questions, translate them into `ask_user_question` calls);',
+      '- the grilling / domain-modeling / wayfinder skills (plus grill-me / grill-with-docs when the user names them) are injected below as skill-invocation messages — follow them; do not call the `skill` tool for them;',
+      '- after loading or being injected any skill, if following it raises a question, an ambiguity, or a decision the skill says to ask the user, you MUST call `ask_user_question`; never print questions in your reply body, and never proceed on an assumption the skill told you to confirm;',
       '- even if a loaded skill suggests dispatching a sub-agent to look up facts, do not call `subagent` — inspect directly with `read` / `grep` / `glob` / `git_inspect` / `web_search` / `web_fetch`;',
       '- if you cannot read an image the request depends on (`read_image` fails or is unavailable), write a plan step whose verify says the executor reads it.',
       '',
@@ -81,6 +84,7 @@ ${exhausted
   } else {
     parts.push(
       "The executor's report is the last assistant message. Check it against the plan and the acceptance criteria.",
+      'If the plan declared proof: required, check the executor\'s report cites evidence files under the proof root ($DSH_PROOF_HOME, default ~/.dsh/proof/<repo>/); no evidence → send back.',
       'On a "progress review" or "tool failures" notice, make the same decision.',
       '',
       '## Current plan',
@@ -97,6 +101,9 @@ ${exhausted
 }
 
 export function executorSection(plan: string, notes: string | null, planTruncated: boolean): string {
+  const proofLine = parsePlanProof(plan) === 'required'
+    ? '- The plan declares proof: required — the `proof-it-works` skill is injected as a skill-invocation message (model-invocable in this package). Run it before claiming done: evidence files go under the proof root and your final report cites them. Its PASS-BY-USER / USER-JUDGMENT paths need the user: do NOT call ask_user_question — stop and report the pending question to the planner.'
+    : ''
   return `${COMMON}
 
 ## Your role: EXECUTOR
@@ -107,6 +114,7 @@ Carry out the plan below exactly. Never re-plan on your own.
 - Work step by step; run each step's verification before moving on.
 - Keep your progress synced with \`todo_write\` matching the plan's steps (set the current step \`in_progress\` and each finished step \`completed\`) so the phase card reflects live progress.
 ${notes === null ? '' : `- The last review sent the work back; fix exactly those points first, then re-verify everything the acceptance criteria list.`}
+${proofLine}
 - Blocked, or a re-plan trigger fires → stop immediately with no tool call and report what happened; the planner decides next.
 - Do not call \`orchestrator_handoff\` (planner only).
 - Never call \`ask_user_question\`: missing information → stop and report the missing information to the planner.

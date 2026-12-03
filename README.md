@@ -85,6 +85,25 @@ The first combination is fixed as `orchestrator` (the top-level `planner` / `exe
 | `/orchestrator status` | role, reason, executor steps, consecutive failures, current combo |
 | `/orchestrator config` | open the configuration wizard |
 
+## Bundled skills
+
+The plugin vendors eight skills from [mattpocock/skills](https://github.com/mattpocock/skills) (commit `58af1d77`; each vendored `SKILL.md` carries a source-commit comment) and registers them at startup as runtime skills, so the loop never depends on skills installed in your `~/.agents/skills`. Each copy carries `modelInvocable: true` — overriding upstream's `disable-model-invocation` — so both roles can load them through the `skill` tool. Runtime skills rank below user-installed skills (rank 250 vs. 500): a same-name skill in your `~/.agents/skills` wins.
+
+| Skill | Used for |
+|---|---|
+| `grill-me`, `grill-with-docs` | Requirement interview entry points (the latter also writes ADRs and a glossary) |
+| `grilling`, `domain-modeling` | The interview and modeling discipline the entry points and `wayfinder` depend on |
+| `wayfinder` | Charting a large effort as decision tickets on a tracker |
+| `research`, `prototype` | `wayfinder` ticket types (background research, throwaway prototypes) |
+| `proof-it-works` | The proof gate: evidence files under `$DSH_PROOF_HOME` (default `~/.dsh/proof/<repo>/`) before "done" |
+
+Injection rules:
+
+- The **planner's first pass** (before any plan exists) is preloaded with the audit set: `grill-me`, `grill-with-docs`, `grilling`, `domain-modeling`, `wayfinder`.
+- When a plan declares `## Proof: required`, the **executor** is injected with `proof-it-works` on every step, and the **planner** gets it again on each review round to check the report cites evidence files.
+- `research` and `prototype` resolve `wayfinder`'s ticket-type references when they are injected transitively.
+- Skills configured via `plannerSkills` or mentioned by name still inject as before.
+
 ## Notes
 
 - The planner plans and reviews; it does not run shell commands or write files. It can write long-term memory.
