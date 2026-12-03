@@ -274,6 +274,18 @@ export default class Orchestrator extends Service {
   private readonly pendingErrors = new WeakMap<Session, string>()
   /** Last error surfaced into a session, preventing identical per-step notice spam. */
   private readonly lastReportedErrors = new WeakMap<Session, string>()
+  /**
+   * User-turn planner transition captured in `agent/pre-step` (`atStepStart`),
+   * deferred until `user/message` lands on the session log so the Planner
+   * timeline card is anchored after the user prompt rather than above it.
+   */
+  private readonly pendingUserRole = new WeakMap<Session, {
+    role: Role
+    reason: 'activate' | 'user'
+    prev: Role | null
+    selection: RoleSelection
+    restore?: RoleSelection
+  }>()
 
   constructor(ctx: Context, config: OrchestratorConfig = Config({})) {
     super(ctx, 'orchestrator')
@@ -350,12 +362,23 @@ export default class Orchestrator extends Service {
       order: ctx.systemPrompt.getSectionOrder('PLAN_POLICY') + 10,
       text: (context) => {
         if (context.agent === undefined) return ''
-        const state = this.state(context.agent.session)
+        const session = context.agent.session
+        const pending = this.pendingUserRole.get(session)
+        if (pending !== undefined) {
+          return plannerSection({
+            plan: null,
+            reviewRound: 0,
+            maxReviewRounds: this.values(session).maxReviewRounds,
+            interrupted: pending.prev === 'executor',
+            planTruncated: false,
+          })
+        }
+        const state = this.state(session)
         if (state.role === 'planner') {
           return plannerSection({
             plan: state.plan,
             reviewRound: state.reviewRound,
-            maxReviewRounds: this.values(context.agent.session).maxReviewRounds,
+            maxReviewRounds: this.values(session).maxReviewRounds,
             interrupted: state.reason === 'user' && state.prev === 'executor',
             planTruncated: state.planTruncated === true,
           })
@@ -391,8 +414,21 @@ export default class Orchestrator extends Service {
     // Listeners run inside the append publication, so a role append here would
     // trip the session's reenter guard — defer to a microtask.
     ctx.on('session/event', (session, event) => {
-      if (event.type !== 'model/selection') return
       if (depthOf(session) !== 0) return
+      if (event.type === 'user/message' && this.pendingUserRole.has(session)) {
+        const data = event.data as { source?: { kind?: string } } | undefined
+        if (data?.source?.kind === 'user' || data?.source?.kind === 'steering') {
+          queueMicrotask(() => {
+            try {
+              this.flushPendingUserRole(session)
+            } catch (error: unknown) {
+              this.recordFailure(session, 'pre-step', error)
+            }
+          })
+        }
+        return
+      }
+      if (event.type !== 'model/selection') return
       const selection = event.data
       // The selection the loop replaced: `agent.model.current()` is already the
       // virtual route by the time the microtask runs, so the previous entry is
@@ -402,8 +438,7 @@ export default class Orchestrator extends Service {
       queueMicrotask(() => {
         try {
           const agent = ctx.agents.get(session.header.id)
-          if (agent === undefined) return // the pre-step path still applies it
-          this.atSelectionChanged(agent, selection, previous)
+          this.atSelectionChanged(session, agent, selection, previous)
         } catch (error: unknown) {
           this.recordFailure(session, 'selection-change', error)
         }
@@ -420,22 +455,38 @@ export default class Orchestrator extends Service {
         // cut off. Without this the next user message clears `plan` and the
         // completion card can never appear for that loop.
         if (signal.aborted) {
+          this.pendingUserRole.delete(session)
           const aborted = this.state(session)
-          if (aborted.role === 'planner' && aborted.plan !== null && aborted.reason === 'review') {
-            if (!this.values(session).enabled || this.pendingOff.has(session)) return
+          if (aborted.role === null) {
+            this.pendingOff.delete(session)
+            return
+          }
+          if (this.pendingOff.has(session) || (aborted.restore !== null && agent.model.current()?.provider !== ROUTE)) {
+            this.off(session)
+            return
+          }
+          if (aborted.plan !== null && aborted.reason === 'review') {
+            if (!this.values(session).enabled) return
             this.transition(session, 'planner', 'done', { summary: NOTICES.abortedSummary })
           }
           return
         }
+        this.flushPendingUserRole(session)
         const state = this.state(session)
-        if (state.role === null) return
+        if (state.role === null) {
+          this.pendingOff.delete(session)
+          return
+        }
         const values = this.values(session)
         if (!values.enabled) return
-        // A queued /off wins over the review / completion: the next pre-step closes the loop.
-        if (this.pendingOff.has(session)) return
         // A steer already queued by an earlier listener belongs to the current role.
         if (agent.inbox.nextStep.length > 0) return
-        // The user switched models by hand: let the pre-step's model-changed rule close the loop.
+        // Queued /off or a manual model switch during the turn closes the loop once the turn stops.
+        if (this.pendingOff.has(session) || (state.restore !== null && agent.model.current()?.provider !== ROUTE)) {
+          this.off(session)
+          return
+        }
+        // Pre-v0.2.0 logs without `restore` defer non-virtual selections to the next pre-step.
         if (agent.model.current()?.provider !== ROUTE) return
 
         if (state.role === 'executor') {
@@ -518,6 +569,7 @@ export default class Orchestrator extends Service {
         if (agent === undefined) throw new Error(`${HANDOFF} needs an agent`)
         let state: RoleUnitState
         try {
+          this.flushPendingUserRole(agent.session)
           state = this.state(agent.session)
         } catch (error: unknown) {
           throw new Error(this.recordFailure(agent.session, 'handoff', error), { cause: error })
@@ -673,9 +725,30 @@ export default class Orchestrator extends Service {
     return this.ctx.agents.turnBoundaryOf(session).openTurnStartSeq !== null
   }
 
+  /** Flush a deferred user-turn planner transition after `user/message` commits. */
+  private flushPendingUserRole(session: Session): void {
+    const pending = this.pendingUserRole.get(session)
+    if (pending === undefined) return
+    this.pendingUserRole.delete(session)
+    const state = this.state(session)
+    if (state.role === 'planner' && state.activeCard !== null) {
+      appendPluginRecord(session, PHASE_RECORD, {
+        openSeq: state.activeCard.openSeq,
+        card: state.activeCard,
+      })
+    }
+    this.transition(session, pending.role, pending.reason, {
+      plan: null,
+      notes: null,
+      selection: pending.selection,
+      ...(pending.restore === undefined ? {} : { restore: pending.restore }),
+    })
+  }
+
   /** All step-boundary rules (004 v2 decision table), in order. */
   private atStepStart(agent: Agent, messages: readonly UserMessage[], decision: PreStepDecision): PreStepDecision {
     const session = agent.session
+    this.flushPendingUserRole(session)
     const state = this.state(session)
     const values = this.values(session)
     const current = agent.model.current()
@@ -690,13 +763,16 @@ export default class Orchestrator extends Service {
     }
     if (state.role === null) {
       if (current?.provider === ROUTE || this.pendingActivate.has(session)) {
-        const next = this.activate(agent, decision)
+        const deferForUser = messages.some(message => message.source.kind === 'user')
+        const next = this.activate(agent, decision, undefined, deferForUser)
         // The step started with no recorded role, so `stepRole` is null; record
         // the role the activation actually produced (or a handoff followed by a
         // write in the same assistant message would be judged as the executor).
         // `activate` can decline (unconfigured, same model): only claim the
         // planner when it really took.
-        if (this.state(session).role === 'planner') this.stepRole.set(session, 'planner')
+        if (this.state(session).role === 'planner' || this.pendingUserRole.get(session)?.role === 'planner') {
+          this.stepRole.set(session, 'planner')
+        }
         return next
       }
       return decision
@@ -705,10 +781,11 @@ export default class Orchestrator extends Service {
     // cannot resurrect the loop later (agy review #4.1).
     if (this.pendingActivate.has(session)) this.pendingActivate.delete(session)
     // The loop keeps the virtual route selected, so any other selection is the
-    // user picking a model by hand — except the real route an older release
-    // wrote into the selection, which is re-anchored instead of ending the loop.
+    // user picking a model (or clicking the toggle off) — except a pre-v0.2.0
+    // log (`restore === null`) that wrote the real route into `model/selection`
+    // before the virtual route stayed selected.
     if (current?.provider !== ROUTE) {
-      if (state.selection !== null && sameSelection(current, state.selection)) {
+      if (state.restore === null && state.selection !== null && sameSelection(current, state.selection)) {
         this.ensureVirtual(agent)
       } else {
         this.off(session)
@@ -725,15 +802,14 @@ export default class Orchestrator extends Service {
         this.off(session)
         return decision
       }
-      // Seal an open Planner phase card before opening the next user turn's
-      // Planner card so the closing & opening records stay distinct in timeline.
-      if (state.role === 'planner' && state.activeCard !== null) {
-        appendPluginRecord(session, PHASE_RECORD, {
-          openSeq: state.activeCard.openSeq,
-          card: state.activeCard,
-        })
-      }
-      this.transition(session, 'planner', 'user', { plan: null, notes: null, selection: planner })
+      // Defer appending the role record until `user/message` lands so the
+      // Planner card appears after the user's message in the transcript.
+      this.pendingUserRole.set(session, {
+        role: 'planner',
+        reason: 'user',
+        prev: state.role,
+        selection: planner,
+      })
       this.adapter.setRole(session, 'planner', this.routesOf(values))
       this.ensureVirtual(agent)
       return decision
@@ -767,7 +843,7 @@ export default class Orchestrator extends Service {
    * the virtual route already committed, so the caller passes the previous
    * selection it captured before the append landed.
    */
-  private activate(agent: Agent, decision: PreStepDecision, restore?: ModelSelection): PreStepDecision {
+  private activate(agent: Agent, decision: PreStepDecision, restore?: ModelSelection, deferForUser = false): PreStepDecision {
     const session = agent.session
     this.pendingActivate.delete(session)
     const values = this.values(session)
@@ -785,7 +861,17 @@ export default class Orchestrator extends Service {
     const restoreSelection = restore !== undefined && restore.provider !== ROUTE
       ? restore
       : (current === undefined || current.provider === ROUTE ? planner : current)
-    this.transition(session, 'planner', 'activate', { plan: null, notes: null, selection: planner, restore: restoreSelection })
+    if (deferForUser) {
+      this.pendingUserRole.set(session, {
+        role: 'planner',
+        reason: 'activate',
+        prev: null,
+        selection: planner,
+        restore: restoreSelection,
+      })
+    } else {
+      this.transition(session, 'planner', 'activate', { plan: null, notes: null, selection: planner, restore: restoreSelection })
+    }
     this.adapter.setRole(session, 'planner', this.routesOf(values))
     // The loop runs on the virtual route; the adapter picks the role's model.
     this.ensureVirtual(agent)
@@ -794,6 +880,8 @@ export default class Orchestrator extends Service {
 
   /** Leave the loop; the virtual route stays selected and the adapter keeps serving it. */
   private off(session: Session): void {
+    this.pendingOff.delete(session)
+    this.pendingUserRole.delete(session)
     this.transition(session, null, 'off', { plan: null, selection: null })
     this.adapter.setRole(session, null)
   }
@@ -801,13 +889,20 @@ export default class Orchestrator extends Service {
   /**
    * Instant application of a `model/selection` append (the model-menu toggle
    * and the picker both commit through it): activation must not wait for the
-   * user's next message, and a hand pick must end the loop the same way the
-   * pre-step's model-changed rule would.
+   * user's next message, and any selection away from the virtual route (even
+   * back to the planner route, which is also the toggle's restore target) must
+   * end the loop.
    */
-  private atSelectionChanged(agent: Agent, selection: ModelSelection, previous: ModelSelection | undefined): void {
-    const session = agent.session
+  private atSelectionChanged(
+    session: Session,
+    agent: Agent | undefined,
+    selection: ModelSelection,
+    previous: ModelSelection | undefined,
+  ): void {
     const state = this.state(session)
     if (selection.provider === ROUTE) {
+      this.pendingOff.delete(session)
+      if (agent === undefined) return // the pre-step path still applies it
       if (this.hasLegacyVirtualEffort(selection)) {
         this.ensureVirtual(agent)
       }
@@ -821,14 +916,14 @@ export default class Orchestrator extends Service {
       this.activate(agent, { kind: 'enter', messages: [] }, previous)
       return
     }
+    this.pendingActivate.delete(session)
     if (state.role === null) return
-    // The real route an older release wrote into the selection is re-anchored
-    // at the next pre-step instead of ending the loop.
-    if (state.selection !== null && sameSelection(selection, state.selection)) return
-    // Mid-turn: the pre-step rules and `pendingOff` still apply it.
-    if (this.hasOpenTurn(session)) return
+    // Mid-turn: queue deactivation so the next step or turn-stopping closes the loop.
+    if (this.hasOpenTurn(session)) {
+      this.pendingOff.add(session)
+      return
+    }
     this.off(session)
-    this.adapter.setRole(session, null)
   }
 
   /** `/orchestrator on|off|status|config`; `config` opens the ticket-010 wizard. */

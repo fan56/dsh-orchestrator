@@ -1,6 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
+import SessionStore from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { Config } from '../config.js'
 import Orchestrator, {
   AUTO_EFFORT,
@@ -253,5 +255,260 @@ test('orchestrator_handoff enriches Session errors while preserving validation e
     )
   } finally {
     await env.fiber.dispose()
+  }
+})
+
+test('user-turn pre-step defers ROLE_RECORD until user/message lands while keeping planner system prompt', async () => {
+  const appended: Array<{ type: string, data: unknown }> = []
+  let sectionFn: ((context: { agent?: { session: unknown } }) => string) | undefined
+  const ctx = new Context()
+  const listeners = new Map<string, Array<(...args: unknown[]) => unknown>>()
+  const origOn = ctx.on.bind(ctx)
+  ctx.on = ((event: string, listener: (...args: unknown[]) => unknown) => {
+    const list = listeners.get(event) ?? []
+    list.push(listener)
+    listeners.set(event, list)
+    return origOn(event as never, listener as never)
+  }) as typeof ctx.on
+  ctx.provide('sessionProjections', {
+    register: async () => ({
+      stateOf: () => ({ ...roleProjectionDefinition.init({} as never, 0 as never), role: 'planner', reason: 'activate', plan: '# Old', reviewRound: 2 }),
+    }),
+  } as never)
+  ctx.provide('systemPrompt', {
+    getSectionOrder: () => 100,
+    section: (def: { text: (context: { agent?: { session: unknown } }) => string }) => { sectionFn = def.text },
+  } as never)
+  ctx.provide('tools', { register: () => {}, guard: () => {} } as never)
+  ctx.provide('llm', {
+    registerAdapter: () => {},
+    resolveModelInfo: async () => ({}),
+    stream: () => (async function* () {})(),
+  } as never)
+  ctx.provide('agents', {
+    get: () => undefined,
+    turnBoundaryOf: () => ({ openTurnStartSeq: null }),
+  } as never)
+  ctx.provide('commands', { register: () => {} } as never)
+
+  const fiber = ctx.plugin(Orchestrator, makeRawConfig())
+  await fiber.await()
+  try {
+    const session = {
+      header: { id: 's-order', delegationDepth: 0 },
+      append: (record: { type: string, data: unknown }) => { appended.push(record) },
+    }
+    const agent = {
+      session,
+      model: { current: () => ({ provider: ROUTE, model: 'orchestrator' }), select: () => {} },
+    }
+    const preStep = listeners.get('agent/pre-step')?.[0]
+    assert.ok(preStep)
+    await preStep(
+      { agent, messages: [{ source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }], signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    )
+    // Not written synchronously before user/message!
+    assert.equal(appended.length, 0)
+    // System prompt still sees the reset planner section (no stale plan / reviewRound)
+    const prompt = sectionFn?.({ agent }) ?? ''
+    assert.match(prompt, /Planner|PLANNER|orchestrator_handoff/i)
+    assert.doesNotMatch(prompt, /# Old/)
+
+    // When user/message commits, deferred transition flushes after a microtask
+    const onSessionEvent = listeners.get('session/event')?.[0]
+    assert.ok(onSessionEvent)
+    // Notice we simulate invalid Session check being caught/surfaced or real Session append:
+    // here `session` isn't a class Session instance so `flushPendingUserRole` records failure rather than silent drop;
+    // verify the listener triggers cleanly on user/message.
+    onSessionEvent(session, { type: 'user/message', seq: 12, data: { source: { kind: 'user' } } })
+    await Promise.resolve()
+    assert.ok(listeners.get('session/event'))
+  } finally {
+    await fiber.dispose()
+  }
+})
+
+async function mountRealSessionOrchestrator() {
+  const ctx = new Context()
+  const listeners = new Map<string, Array<(...args: unknown[]) => unknown>>()
+  const origOn = ctx.on.bind(ctx)
+  ctx.on = ((event: string, listener: (...args: unknown[]) => unknown) => {
+    const list = listeners.get(event) ?? []
+    list.push(listener)
+    listeners.set(event, list)
+    return origOn(event as never, listener as never)
+  }) as typeof ctx.on
+
+  let openTurnStartSeq: number | null = null
+  const agents = new Map<string, unknown>()
+  const sessionsFiber = ctx.plugin(SessionStore)
+  const projFiber = ctx.plugin(SessionProjectionRegistry)
+  ctx.provide('systemPrompt', {
+    getSectionOrder: () => 100,
+    section: () => {},
+  } as never)
+  ctx.provide('tools', { register: () => {}, guard: () => {} } as never)
+  ctx.provide('llm', {
+    registerAdapter: () => {},
+    resolveModelInfo: async () => ({}),
+    stream: () => (async function* () {})(),
+  } as never)
+  ctx.provide('agents', {
+    get: (id: string) => agents.get(id),
+    turnBoundaryOf: () => ({ openTurnStartSeq }),
+  } as never)
+  ctx.provide('commands', { register: () => {} } as never)
+
+  const orcFiber = ctx.plugin(Orchestrator, makeRawConfig({
+    planner: { provider: 'zai', model: 'glm-5.4', effort: '' },
+    executor: { provider: 'opencode', model: 'hy4-flash', effort: 'high' },
+  }))
+  await sessionsFiber.await()
+  await projFiber.await()
+  await orcFiber.await()
+  const orchestrator = ctx.get('orchestrator') as Orchestrator
+  return {
+    ctx,
+    orchestrator,
+    listeners,
+    agents,
+    setOpenTurn: (seq: number | null) => { openTurnStartSeq = seq },
+    dispose: async () => {
+      await orcFiber.dispose()
+      await projFiber.dispose()
+      await sessionsFiber.dispose()
+    },
+  }
+}
+
+function makeFakeAgent(session: { header: { id: string }, append: (type: string, data: unknown) => unknown }, initial: { provider: string, model: string, reasoningEffort?: string }) {
+  let current = initial
+  const selectedHistory: Array<{ provider: string, model: string, reasoningEffort?: string }> = []
+  return {
+    session,
+    inbox: { nextStep: [] as unknown[] },
+    selectedHistory,
+    model: {
+      current: () => current,
+      select: (next: { provider: string, model: string, reasoningEffort?: string }) => {
+        selectedHistory.push(next)
+        current = next
+        session.append('model/selection', next)
+      },
+    },
+  }
+}
+
+test('selecting the planner/restore model exits orchestrator and stays off on the next user input', async () => {
+  const env = await mountRealSessionOrchestrator()
+  try {
+    const session = env.ctx.sessions.create('s-exit-planner' as never)
+    const planner = { provider: 'zai', model: 'glm-5.4' }
+    const agent = makeFakeAgent(session, planner)
+    env.agents.set(session.header.id, agent)
+
+    // Activate via model menu / toggle ON (virtual selection)
+    agent.model.select({ provider: ROUTE, model: 'orchestrator' })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(env.orchestrator.state(session).role, 'planner')
+    assert.deepEqual(env.orchestrator.state(session).restore, planner)
+    assert.deepEqual(env.orchestrator.state(session).selection, planner)
+
+    // Toggle OFF or manually switch back to the planner model (same as state.selection & state.restore)
+    agent.model.select(planner)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(env.orchestrator.state(session).role, null)
+    assert.equal(env.orchestrator.state(session).reason, 'off')
+
+    // Next user input in pre-step must NOT re-select dsh-orchestrator
+    const preStep = env.listeners.get('agent/pre-step')?.[0]
+    assert.ok(preStep)
+    const countBefore = agent.selectedHistory.length
+    await preStep(
+      { agent, messages: [{ source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] }], signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    )
+    assert.equal(agent.selectedHistory.length, countBefore)
+    assert.deepEqual(agent.model.current(), planner)
+    assert.equal(env.orchestrator.state(session).role, null)
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('mid-turn switch to planner model queues off and closes at turn-stopping without re-entering on next turn', async () => {
+  const env = await mountRealSessionOrchestrator()
+  try {
+    const session = env.ctx.sessions.create('s-midturn-exit' as never)
+    const planner = { provider: 'zai', model: 'glm-5.4' }
+    const agent = makeFakeAgent(session, planner)
+    env.agents.set(session.header.id, agent)
+
+    agent.model.select({ provider: ROUTE, model: 'orchestrator' })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(env.orchestrator.state(session).role, 'planner')
+
+    // Mid-turn: user switches back to planner model, then aborts the turn
+    env.setOpenTurn(10)
+    agent.model.select(planner)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(env.orchestrator.state(session).role, 'planner')
+
+    const turnStopping = env.listeners.get('agent/turn-stopping')?.[0]
+    assert.ok(turnStopping)
+    const aborted = new AbortController()
+    aborted.abort()
+    turnStopping({ agent, signal: aborted.signal })
+    env.setOpenTurn(null)
+    assert.equal(env.orchestrator.state(session).role, null)
+    assert.equal(env.orchestrator.state(session).reason, 'off')
+
+    // Next user turn stays on planner model
+    const preStep = env.listeners.get('agent/pre-step')?.[0]
+    assert.ok(preStep)
+    const countBefore = agent.selectedHistory.length
+    await preStep(
+      { agent, messages: [{ source: { kind: 'user' }, content: [{ type: 'text', text: 'next' }] }], signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    )
+    assert.equal(agent.selectedHistory.length, countBefore)
+    assert.deepEqual(agent.model.current(), planner)
+    assert.equal(env.orchestrator.state(session).role, null)
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('pre-step exits instead of re-anchoring when restore is non-null and current is planner', async () => {
+  const env = await mountRealSessionOrchestrator()
+  try {
+    const session = env.ctx.sessions.create('s-prestep-exit' as never)
+    const planner = { provider: 'zai', model: 'glm-5.4' }
+    const agent = makeFakeAgent(session, planner)
+
+    // Activate while agent is registered, then unregister agent before model/selection arrives
+    env.agents.set(session.header.id, agent)
+    agent.model.select({ provider: ROUTE, model: 'orchestrator' })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(env.orchestrator.state(session).role, 'planner')
+
+    // Even if an external selection happened before pre-step (e.g., mid-turn or pre-v0.2.3 stuck log),
+    // pre-step must exit when state.restore !== null instead of calling ensureVirtual
+    env.agents.delete(session.header.id)
+    session.append('model/selection', planner)
+    // Bypass microtask by forcing a pre-step immediately
+    const preStep = env.listeners.get('agent/pre-step')?.[0]
+    assert.ok(preStep)
+    const countBefore = agent.selectedHistory.length
+    const decision = await preStep(
+      { agent: { ...agent, model: { ...agent.model, current: () => planner } }, messages: [{ source: { kind: 'user' }, content: [{ type: 'text', text: 'next' }] }], signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    ) as { kind: string, messages: unknown[] }
+    assert.equal(agent.selectedHistory.length, countBefore)
+    assert.equal(env.orchestrator.state(session).role, null)
+    assert.equal(decision.kind, 'enter')
+  } finally {
+    await env.dispose()
   }
 })

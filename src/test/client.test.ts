@@ -171,7 +171,7 @@ function loadClient(opts: { MarkdownText?: unknown } = {}): { mod: Mod, id: stri
 }
 
 /** A context whose every effect runs immediately and whose registrations are recorded. */
-function fakeContext(services: { configForms?: { get: (entryId: string) => unknown }, uiConversation?: boolean, catalogGroups?: unknown[] } = {}) {
+function fakeContext(services: { configForms?: { get: (entryId: string) => unknown }, uiConversation?: boolean, catalogGroups?: unknown[], catalogDefault?: unknown } = {}) {
   const registrations: { options: Record<string, unknown>, Component: unknown }[] = []
   const injects: string[] = []
   const locales: string[] = []
@@ -195,7 +195,14 @@ function fakeContext(services: { configForms?: { get: (entryId: string) => unkno
         return () => {}
       },
       session: {
-        modelCatalog: async () => ({ ok: true, value: { groups: services.catalogGroups ?? [], failures: [] } }),
+        modelCatalog: async () => ({
+          ok: true,
+          value: {
+            groups: services.catalogGroups ?? [],
+            ...(services.catalogDefault === undefined ? {} : { default: services.catalogDefault }),
+            failures: [],
+          },
+        }),
         selectModel: async (req: Record<string, unknown>) => { selectModelCalls.push(req); return { ok: true } },
       },
     },
@@ -484,10 +491,15 @@ describe('model-menu toggle', () => {
       reportFailure?: (msg: string) => void
       configForms?: { get: (entryId: string) => unknown }
       catalogGroups?: unknown[]
+      catalogDefault?: unknown
     } = {},
   ) => {
     resetFakeState()
-    const { ctx, registrations, selectModelCalls } = fakeContext({ configForms: opts.configForms, catalogGroups: opts.catalogGroups })
+    const { ctx, registrations, selectModelCalls } = fakeContext({
+      configForms: opts.configForms,
+      catalogGroups: opts.catalogGroups,
+      catalogDefault: opts.catalogDefault,
+    })
     if (opts.selectModelResult !== undefined) {
       (ctx.remote.session as { selectModel: (req: Record<string, unknown>) => Promise<unknown> }).selectModel = async (req) => {
         selectModelCalls.push(req)
@@ -521,13 +533,38 @@ describe('model-menu toggle', () => {
     assert.ok(injects.includes('conversation.input.model.options'))
   })
 
-  it('derives checked from the model selection (virtual route = on)', async () => {
+  it('derives checked from the model selection, catalog default, or active orchestrator role', async () => {
     const on = await renderToggle({ modelSelection: { next: { provider: __test.VIRTUAL, model: 'orchestrator' } }, orchestrator: { role: 'planner' } })
     assert.equal(propsOf(on.element, 'dsh-orc-toggleRow')[0]?.['data-checked'], '1')
+    const defaultVirtual = await renderToggle(
+      { modelSelection: { next: null }, orchestrator: null },
+      { catalogDefault: { provider: __test.VIRTUAL, model: 'orchestrator' } },
+    )
+    assert.equal(propsOf(defaultVirtual.element, 'dsh-orc-toggleRow')[0]?.['data-checked'], '1')
+    const activeRole = await renderToggle({ modelSelection: { next: { provider: 'p', model: 'm' } }, orchestrator: { role: 'planner' } })
+    assert.equal(propsOf(activeRole.element, 'dsh-orc-toggleRow')[0]?.['data-checked'], '1')
     const off = await renderToggle({ modelSelection: { next: { provider: 'p', model: 'm' } }, orchestrator: null })
     assert.equal(propsOf(off.element, 'dsh-orc-toggleRow')[0]?.['data-checked'], '0')
     const absent = await renderToggle({}, {})
     assert.equal(propsOf(absent.element, 'dsh-orc-toggleRow')[0]?.['data-checked'], '0')
+  })
+
+  it('unchecking a fresh session whose catalog default is virtual restores the planner route', async () => {
+    const form = { getSnapshot: () => ({ status: 'ready', value: { planner: { provider: 'p', model: 'm', effort: '' } }, revision: 1, writable: true }) }
+    const { element, selectModelCalls } = await renderToggle(
+      { modelSelection: { next: null }, orchestrator: null },
+      {
+        session: { id: 's-default', running: false },
+        configForms: { get: () => form },
+        catalogGroups: groups,
+        catalogDefault: { provider: __test.VIRTUAL, model: 'orchestrator' },
+      },
+    )
+    assert.equal(propsOf(element, 'dsh-orc-toggleRow')[0]?.['data-checked'], '1')
+    const button = propsOf(element, 'dsh-orc-toggleSwitch')[0]
+    ;(button?.onClick as () => void)()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(selectModelCalls, [{ sessionId: 's-default', provider: 'p', model: 'm' }])
   })
 
   it('checking calls selectModel with the virtual route and the session id', async () => {
@@ -625,8 +662,9 @@ describe('model-menu toggle', () => {
       __test.toggleTargetOf({ restore: { provider: 'a', model: 'b', reasoningEffort: 'low' } }, planner),
       { provider: 'a', model: 'b', reasoningEffort: 'low' },
     )
-    // An incomplete restore (empty model) falls back too
+    // An incomplete restore (empty model) or virtual restore falls back too
     assert.deepEqual(__test.toggleTargetOf({ restore: { provider: 'a', model: '' } }, planner), planner)
+    assert.deepEqual(__test.toggleTargetOf({ restore: { provider: __test.VIRTUAL, model: 'orchestrator' } }, planner), planner)
   })
 
   it('both locales carry the four toggle keys', () => {
@@ -798,6 +836,45 @@ describe('transcript phase cards timeline', () => {
     assert.equal(node.groupTree, 'turn')
     assert.equal(node.anchorSeq, 10)
     assert.deepEqual(node.location, location)
+
+    // Empty closed pre-prompt activate card renders nothing
+    const emptyActivate = pDef.start({}, {
+      id: '4',
+      role: 'start',
+      event: roleEvent({ seq: 4, data: { role: 'planner', prev: null, reason: 'activate', reviewRound: 0, plan: null, notes: null, selection: { model: 'strong' } } }),
+      location: { kind: 'session' },
+    })
+    const emptyClosed = pDef.update({ state: emptyActivate }, {
+      id: '4',
+      role: 'end',
+      event: roleEvent({
+        seq: 9,
+        data: {
+          role: 'planner', prev: 'planner', reason: 'user', reviewRound: 0,
+          plan: null, notes: null, selection: { model: 'strong' },
+          phase: { toolCalls: 0, toolFailures: 0, reasoningBlocks: 0 },
+          phaseSteps: 0,
+          closedCard: { openSeq: 4, role: 'planner', startedAt: 1, latestTool: null, asks: [], todos: [], replies: [] },
+        },
+      }),
+      location: { kind: 'turn', turn: 1 },
+    })!
+    assert.equal(pDef.buildViewNode({ key: 'k4', id: '4', state: emptyClosed, matches: [{ location: { kind: 'session' } }] }), null)
+
+    // Older pre-step planner record (seq 9) anchors after user message and just before Step 1 assistant output (seq 21)
+    const userTurnPlanner = pDef.start({}, {
+      id: '9',
+      role: 'start',
+      event: roleEvent({ seq: 9, data: { role: 'planner', prev: 'planner', reason: 'user', reviewRound: 0, plan: null, notes: null, selection: { model: 'strong' } } }),
+      location: { kind: 'turn', turn: { turn: 1, steps: [{ data: { get: (k: string) => (k === 'assistant-step' ? { finalNode: { seq: 21 } } : undefined) } }] } },
+    })
+    const reAnchored = pDef.buildViewNode({
+      key: 'k9',
+      id: '9',
+      state: userTurnPlanner,
+      matches: [{ location: { kind: 'turn', turn: { turn: 1, steps: [{ data: { get: (k: string) => (k === 'assistant-step' ? { finalNode: { seq: 21 } } : undefined) } }] } } }],
+    })!
+    assert.equal(reAnchored.anchorSeq, 20.9)
   })
 
   it('stripMarkdownLine flattens markdown formatting to one line while preserving snake_case names', () => {

@@ -580,7 +580,7 @@ window.__ModuleLoader__.load({
      * good directory so an offline page still edits the stored routes.
      */
     function createCatalog(load) {
-      let state = { status: 'idle', groups: [], error: null }
+      let state = { status: 'idle', groups: [], default: null, error: null }
       const listeners = new Set()
       let generation = 0
       const publish = (next) => {
@@ -597,20 +597,34 @@ window.__ModuleLoader__.load({
         },
         refresh: async () => {
           const current = ++generation
-          if (state.status !== 'ready') publish({ status: 'loading', groups: state.groups, error: null })
+          if (state.status !== 'ready') publish({ status: 'loading', groups: state.groups, default: state.default ?? null, error: null })
           try {
             const response = await load()
             if (current !== generation) return
             if (response && response.ok && response.value) {
-              publish({ status: 'ready', groups: Array.isArray(response.value.groups) ? response.value.groups : [], error: null })
+              const def = response.value.default && typeof response.value.default === 'object'
+                ? response.value.default
+                : null
+              publish({
+                status: 'ready',
+                groups: Array.isArray(response.value.groups) ? response.value.groups : [],
+                default: def,
+                error: null,
+              })
             } else {
-              publish({ status: state.groups.length === 0 ? 'error' : 'ready', groups: state.groups, error: 'modelCatalog failed' })
+              publish({
+                status: state.groups.length === 0 ? 'error' : 'ready',
+                groups: state.groups,
+                default: state.default ?? null,
+                error: 'modelCatalog failed',
+              })
             }
           } catch (error) {
             if (current !== generation) return
             publish({
               status: state.groups.length === 0 ? 'error' : 'ready',
               groups: state.groups,
+              default: state.default ?? null,
               error: String(error && error.message ? error.message : error),
             })
           }
@@ -1492,6 +1506,15 @@ window.__ModuleLoader__.load({
      * direct-answer `PHASE_RECORD` freezes it. `groupTree: 'turn'` keeps every
      * card outside the Turn's folded process disclosure.
      */
+    function hasPhaseWork(data) {
+      const card = cardOf(data && data.closedCard)
+      if (card && (card.latestTool !== null || card.asks.length > 0 || card.todos.length > 0 || card.replies.length > 0)) return true
+      const phase = phaseOf(data)
+      if (phase && (phase.toolCalls > 0 || phase.toolFailures > 0 || phase.reasoningBlocks > 0)) return true
+      if (Number.isInteger(data && data.phaseSteps) && data.phaseSteps > 0) return true
+      return false
+    }
+
     function makePhaseTimelineDefinition(phaseRole, kind) {
       return {
         kind,
@@ -1563,17 +1586,37 @@ window.__ModuleLoader__.load({
           }
         },
         buildViewNode(context) {
-          if (context.state === undefined) return null
+          const state = context.state
+          if (state === undefined) return null
+          // Empty toggle-on/user-reset/off phases with zero agent activity should not leave phantom cards.
+          if (state.closed === true
+            && state.closedReason !== 'handoff'
+            && state.closedReason !== 'done'
+            && !hasPhaseWork(state)) {
+            return null
+          }
+          const location = context.matches.length > 0 ? context.matches[0].location : { kind: 'session' }
+          let anchorSeq = state.seq
+          // Older logs recorded user-turn Planner transitions in pre-step before `user/message`;
+          // anchor right before Step 1's first assistant output so it sits below the user bubble.
+          if (kind === 'orchestrator-planner' && (state.reason === 'user' || state.reason === 'activate')) {
+            const step1Seq = location && location.kind === 'turn' && location.turn && Array.isArray(location.turn.steps)
+              ? location.turn.steps[0]?.data?.get?.('assistant-step')?.finalNode?.seq
+              : undefined
+            if (Number.isInteger(step1Seq) && step1Seq > anchorSeq) {
+              anchorSeq = step1Seq - 0.1
+            }
+          }
           return {
             key: context.key,
             kind,
             id: context.id,
             target: 'chat',
-            anchorSeq: context.state.seq,
-            location: context.matches.length > 0 ? context.matches[0].location : { kind: 'session' },
+            anchorSeq,
+            location,
             visibility: 'visible',
             groupTree: 'turn',
-            data: context.state,
+            data: state,
           }
         },
       }
@@ -1747,6 +1790,10 @@ window.__ModuleLoader__.load({
       const hiddenRepliesCount = replies.length - visibleReplies.length
       const phase = closed ? phaseOf(data) : null
       const hasBody = todos.length > 0 || latestTool !== null || asks.length > 0 || replies.length > 0 || phase !== null
+      // Hide idle pre-prompt activation cards until a turn actually starts or produces work.
+      if (!closed && data.reason === 'activate' && !hasBody && !(liveView && liveView.running === true)) {
+        return null
+      }
 
       return h('div', {
         className: 'dsh-orc-card',
@@ -2351,7 +2398,7 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
       const shape = (route) => {
         const provider = route && typeof route.provider === 'string' ? route.provider : ''
         const model = route && typeof route.model === 'string' ? route.model : ''
-        if (provider === '' || model === '') return undefined
+        if (provider === '' || provider === VIRTUAL || model === '') return undefined
         const effort = route && typeof route.reasoningEffort === 'string' ? route.reasoningEffort : ''
         return { provider, model, ...(effort === '' ? {} : { reasoningEffort: effort }) }
       }
@@ -2378,11 +2425,15 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
         : false
       const sel = typeof props.useProjection === 'function' ? props.useProjection('modelSelection') : undefined
       const orc = typeof props.useProjection === 'function' ? props.useProjection('orchestrator') : undefined
-      const checked = Boolean(sel && sel.next && sel.next.provider === VIRTUAL)
-      const [catalog, setCatalog] = useState(() => (catalogStore !== null ? catalogStore.snapshot() : { status: 'idle', groups: [], error: null }))
+      const [catalog, setCatalog] = useState(() => (catalogStore !== null ? catalogStore.snapshot() : { status: 'idle', groups: [], default: null, error: null }))
       useEffect(() => (catalogStore === null
         ? undefined
         : catalogStore.subscribe(() => { setCatalog(catalogStore.snapshot()) })), [])
+      const effectiveSelection = (sel && sel.next) ? sel.next : (catalog && catalog.default ? catalog.default : null)
+      const checked = Boolean(
+        (effectiveSelection && effectiveSelection.provider === VIRTUAL)
+        || (orc && orc.role !== null && orc.role !== undefined),
+      )
       const [busy, setBusy] = useState(false)
       // Subagent sessions never see the switch: the loop is a top-level choice.
       const isSubagent = Boolean(
