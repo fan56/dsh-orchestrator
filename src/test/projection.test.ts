@@ -708,3 +708,52 @@ test('restore carries through handoff and review transitions unchanged', () => {
   const review = roleEvent(state, 'planner', 'review', { selection: PLANNER })
   assert.deepEqual(review.restore, restore)
 })
+
+test('the newest reply stays untruncated until a newer reply demotes it, then the entry count stays capped', () => {
+  let state = fold([roleEv(roleEvent(state0, 'planner', 'activate', { plan: null, notes: null, selection: PLANNER }))])
+  const longA = 'A'.repeat(REPLY_MAX_CHARS + 500)
+  const longB = 'B'.repeat(REPLY_MAX_CHARS + 500)
+  state = fold([ev('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: longA }] } }, 'append')], state)
+  assert.equal(state.activeCard?.replies.at(-1)?.text, longA)
+  state = fold([ev('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: longB }] } }, 'append')], state)
+  const demoted = state.activeCard?.replies.at(-2)
+  assert.equal(demoted?.text.length, REPLY_MAX_CHARS)
+  assert.ok(demoted?.text.endsWith('…'))
+  assert.equal(state.activeCard?.replies.at(-1)?.text, longB)
+  assert.equal(state.activeCard?.replies.length, 2)
+
+  // Fill beyond the cap: the entry count never grows past PHASE_REPLIES_CAP
+  for (let i = 0; i < PHASE_REPLIES_CAP + 3; i += 1) {
+    state = fold([ev('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: `R${i}` }] } }, 'append')], state)
+  }
+  assert.equal(state.activeCard?.replies.length, PHASE_REPLIES_CAP)
+})
+
+test('a steering user/message does not reset the active phase replies', () => {
+  let state = fold([roleEv(roleEvent(state0, 'planner', 'activate', { plan: null, notes: null, selection: PLANNER }))])
+  state = fold([ev('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: 'first reply' }] } }, 'append')], state)
+  const before = state.activeCard?.replies
+  assert.equal(before?.length, 1)
+  state = fold([ev('user/message', { source: { kind: 'steering' }, content: [{ type: 'text', text: 'redirect' }] }, 'append')], state)
+  assert.deepEqual(state.activeCard?.replies, before, 'steering is a mid-turn message, not a new phase')
+})
+
+test('restore survives done and off records unchanged', () => {
+  const restore = { provider: 'p', model: 'before' }
+  let state = fold([roleEv(roleEvent(state0, 'planner', 'activate', { plan: null, notes: null, selection: PLANNER, restore }))])
+  const done = roleEvent(state, 'planner', 'done', { summary: 'final' })
+  assert.deepEqual(done.restore, restore)
+  state = fold([roleEv(done)], state)
+  assert.deepEqual(state.restore, restore, 'done keeps the restore target for the toggle')
+  const off = roleEvent(state, null, 'off', { plan: null, selection: null })
+  assert.deepEqual(off.restore, restore)
+  state = fold([roleEv(off)], state)
+  assert.deepEqual(state.restore, restore, 'off keeps the restore target too')
+})
+
+test('roleEventSchema accepts direct:true on done and rejects direct:false', () => {
+  const done = roleEvent(state0, 'planner', 'done', { summary: 'answer', direct: true })
+  assert.equal(done.direct, true)
+  assert.equal(roleEventSchema.safeParse(done).success, true)
+  assert.equal(roleEventSchema.safeParse({ ...done, direct: false }).success, false)
+})

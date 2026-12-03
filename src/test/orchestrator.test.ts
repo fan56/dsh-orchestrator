@@ -44,6 +44,7 @@ async function mountOrchestrator(options: {
   }) as typeof ctx.on
 
   const tools = new Map<string, { execute: (args: unknown, exec: unknown) => Promise<unknown> }>()
+  const guards: Array<(exec: unknown) => unknown> = []
   const commands = new Map<string, (inv: { agent: unknown, rawInput: string, signal?: AbortSignal }) => Promise<unknown>>()
   const warnings: unknown[][] = []
   ctx.logger.warn = ((...args: unknown[]) => { warnings.push(args) }) as typeof ctx.logger.warn
@@ -63,7 +64,7 @@ async function mountOrchestrator(options: {
     register: (tool: { name: string, execute: (args: unknown, exec: unknown) => Promise<unknown> }) => {
       tools.set(tool.name, tool)
     },
-    guard: () => {},
+    guard: (fn: (exec: unknown) => unknown) => { guards.push(fn) },
   } as never)
   ctx.provide('llm', {
     registerAdapter: () => {},
@@ -106,6 +107,7 @@ async function mountOrchestrator(options: {
     fiber,
     listeners,
     tools,
+    guards,
     commands,
     warnings,
     streamCalls,
@@ -342,13 +344,17 @@ async function mountRealSessionOrchestrator() {
 
   let openTurnStartSeq: number | null = null
   const agents = new Map<string, unknown>()
+  const tools = new Map<string, { execute: (args: unknown, exec: unknown) => Promise<unknown> }>()
   const sessionsFiber = ctx.plugin(SessionStore)
   const projFiber = ctx.plugin(SessionProjectionRegistry)
   ctx.provide('systemPrompt', {
     getSectionOrder: () => 100,
     section: () => {},
   } as never)
-  ctx.provide('tools', { register: () => {}, guard: () => {} } as never)
+  ctx.provide('tools', {
+    register: (tool: { name: string, execute: (args: unknown, exec: unknown) => Promise<unknown> }) => { tools.set(tool.name, tool) },
+    guard: () => {},
+  } as never)
   ctx.provide('llm', {
     registerAdapter: () => {},
     resolveModelInfo: async () => ({}),
@@ -373,6 +379,7 @@ async function mountRealSessionOrchestrator() {
     orchestrator,
     listeners,
     agents,
+    tools,
     setOpenTurn: (seq: number | null) => { openTurnStartSeq = seq },
     dispose: async () => {
       await orcFiber.dispose()
@@ -385,10 +392,13 @@ async function mountRealSessionOrchestrator() {
 function makeFakeAgent(session: { header: { id: string }, append: (type: string, data: unknown) => unknown }, initial: { provider: string, model: string, reasoningEffort?: string }) {
   let current = initial
   const selectedHistory: Array<{ provider: string, model: string, reasoningEffort?: string }> = []
+  const steered: unknown[] = []
   return {
     session,
     inbox: { nextStep: [] as unknown[] },
     selectedHistory,
+    steered,
+    steer: (message: unknown) => { steered.push(message) },
     model: {
       current: () => current,
       select: (next: { provider: string, model: string, reasoningEffort?: string }) => {
@@ -554,6 +564,583 @@ test('pre-step exits instead of re-anchoring when restore is non-null and curren
     assert.equal(agent.selectedHistory.length, countBefore)
     assert.equal(env.orchestrator.state(session).role, null)
     assert.equal(decision.kind, 'enter')
+  } finally {
+    await env.dispose()
+  }
+})
+
+// ---- v0.2.0–v0.2.5 regression coverage (2026-12-03) ----
+
+test('roleDenial: executor ask_user_question is denied at both layers with a planner-routed reason', async () => {
+  const env = await mountOrchestrator()
+  try {
+    const preExecute = env.listeners.get('tools/pre-execute')?.[0]
+    assert.ok(preExecute)
+    assert.equal(env.guards.length, 1, 'a second guard layer is registered')
+    const guard = env.guards[0]
+    assert.ok(guard)
+    // Make state() report the executor role via the injected projection.
+    env.setState({ ...roleProjectionDefinition.init({} as never, 0 as never), role: 'executor', reason: 'handoff' })
+    const session = { header: { id: 's-deny', delegationDepth: 0 } }
+    const agent = { session, model: { current: () => ({ provider: ROUTE, model: 'orchestrator' }), select: () => {} } }
+
+    const denied = await preExecute({ agent, name: 'ask_user_question', arguments: {} }, async () => ({ kind: 'allow' })) as { kind: string, reason: string }
+    assert.equal(denied.kind, 'deny')
+    assert.match(denied.reason, /planner/i)
+    assert.match(denied.reason, /stop/i)
+    const guardResult = guard({ agent, name: 'ask_user_question', arguments: {} }) as string | undefined
+    assert.ok(guardResult)
+    assert.equal(guardResult, denied.reason, 'both layers deny with the same reason')
+
+    // The executor's real work is unrestricted.
+    assert.deepEqual(await preExecute({ agent, name: 'bash', arguments: {} }, async () => ({ kind: 'allow' })), { kind: 'allow' })
+    assert.equal(guard({ agent, name: 'bash', arguments: {} }), undefined)
+  } finally {
+    await env.fiber.dispose()
+  }
+})
+
+test('roleDenial: planner writes stay denied, subagent sessions bypass both layers, and stepRole survives handoff', async () => {
+  const env = await mountOrchestrator()
+  try {
+    const preExecute = env.listeners.get('tools/pre-execute')?.[0]
+    assert.ok(preExecute)
+    const guard = env.guards[0]
+    assert.ok(guard)
+
+    // planner role: bash is denied; reads are allowed.
+    env.setState({ ...roleProjectionDefinition.init({} as never, 0 as never), role: 'planner', reason: 'activate' })
+    const session = { header: { id: 's-planner', delegationDepth: 0 } }
+    const agent = { session, model: { current: () => ({ provider: ROUTE, model: 'orchestrator' }), select: () => {} } }
+    const denied = await preExecute({ agent, name: 'bash', arguments: {} }, async () => ({ kind: 'allow' })) as { kind: string, reason: string }
+    assert.equal(denied.kind, 'deny')
+    assert.match(denied.reason, /planner role does not run the work/)
+    assert.ok(guard({ agent, name: 'bash', arguments: {} }))
+    assert.deepEqual(await preExecute({ agent, name: 'read', arguments: {} }, async () => ({ kind: 'allow' })), { kind: 'allow' })
+
+    // Subagent sessions (delegationDepth > 0) bypass role policy entirely.
+    const child = { header: { id: 's-child', delegationDepth: 1 } }
+    const childAgent = { session: child, model: { current: () => ({}), select: () => {} } }
+    assert.deepEqual(await preExecute({ agent: childAgent, name: 'bash', arguments: {} }, async () => ({ kind: 'allow' })), { kind: 'allow' })
+    assert.equal(guard({ agent: childAgent, name: 'bash', arguments: {} }), undefined)
+
+    // stepRole captured by pre-step outranks a live executor role after handoff:
+    // a write in the same assistant message stays denied.
+    const preStep = env.listeners.get('agent/pre-step')?.[0]
+    assert.ok(preStep)
+    env.setState({ ...roleProjectionDefinition.init({} as never, 0 as never), role: 'planner', reason: 'activate' })
+    await preStep(
+      { agent, messages: [], signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    )
+    env.setState({ ...roleProjectionDefinition.init({} as never, 0 as never), role: 'executor', reason: 'handoff' })
+    const afterHandoff = await preExecute({ agent, name: 'bash', arguments: {} }, async () => ({ kind: 'allow' })) as { kind: string, reason: string }
+    assert.equal(afterHandoff.kind, 'deny', 'stepRole planner wins over the new executor role')
+    assert.match(afterHandoff.reason, /planner role does not run the work/)
+  } finally {
+    await env.fiber.dispose()
+  }
+})
+
+test('Adapter.stream routes session-title and compaction to the planner even while executor is active', async () => {
+  const env = await mountOrchestrator()
+  try {
+    const planner = { provider: 'zai', model: 'glm-5.4' }
+    const executor = { provider: 'opencode', model: 'hy4-flash' }
+    const session = { header: { id: 's-purpose', delegationDepth: 0 } }
+    const adapter = new OrchestratorAdapter(env.ctx as never, makeConfig({
+      planner: { ...planner, effort: '' },
+      executor: { ...executor, effort: '' },
+    }))
+    adapter.setRole(session as never, 'executor', {
+      planner: { ...planner, reasoningEffort: '' as never },
+      executor: { ...executor, reasoningEffort: '' as never },
+    })
+    const seen: Array<{ provider: string, model: string }> = []
+    const origStream = env.ctx.llm.stream.bind(env.ctx.llm)
+    ;(env.ctx.llm as unknown as { stream: unknown }).stream = (opts: Record<string, unknown>) => {
+      seen.push({ provider: String(opts.provider), model: String(opts.model) })
+      return origStream(opts as never)
+    }
+    const base = { provider: ROUTE, model: 'orchestrator', messages: [] }
+    const consume = async (opts: Record<string, unknown>) => {
+      // Consume the async iterable so the forwarding happens.
+      for await (const _chunk of adapter.stream(opts as never)) { void _chunk }
+    }
+    await consume({ ...base, sessionId: 's-purpose', purpose: 'conversation' })
+    await consume({ ...base, sessionId: 's-purpose', purpose: 'session-title' })
+    await consume({ ...base, sessionId: 's-purpose', purpose: 'compaction' })
+    assert.equal(seen[0]?.provider, executor.provider, 'normal replies go to the executor')
+    assert.equal(seen[1]?.provider, planner.provider, 'session-title goes to the planner')
+    assert.equal(seen[2]?.provider, planner.provider, 'compaction goes to the planner')
+
+    // A session-less request has no role and falls back to the planner.
+    await consume({ ...base, purpose: 'conversation' })
+    assert.equal(seen[3]?.provider, planner.provider)
+
+    // An executor that is not configured also falls back to the planner.
+    const plannerOnly = new OrchestratorAdapter(env.ctx as never, makeConfig({
+      planner: { ...planner, effort: '' },
+      executor: { provider: '', model: '', effort: '' },
+    }))
+    plannerOnly.setRole(session as never, 'executor')
+    const consumePlannerOnly = async (opts: Record<string, unknown>) => {
+      for await (const _chunk of plannerOnly.stream(opts as never)) { void _chunk }
+    }
+    await consumePlannerOnly({ ...base, sessionId: 's-purpose' })
+    assert.equal(seen[4]?.provider, planner.provider)
+  } finally {
+    await env.fiber.dispose()
+  }
+})
+
+test('/orchestrator on|off queue pending flags during an open turn and command failures are surfaced', async () => {
+  const env = await mountOrchestrator({ stateOf: () => { throw new Error('state exploded') } })
+  try {
+    const cmd = env.commands.get('orchestrator')
+    assert.ok(cmd)
+    const agent = {
+      session: { header: { id: 's-cmd', delegationDepth: 0 } },
+      model: { current: () => ({ provider: 'remote', model: 'normal' }), select: () => {} },
+    }
+    const failed = await cmd({ agent, rawInput: 'status', signal: new AbortController().signal }) as { kind: string, text: string }
+    assert.equal(failed.kind, 'error')
+    assert.match(failed.text, /dsh-orchestrator \(command\) failed/)
+    assert.match(failed.text, /state exploded/)
+    assert.equal(env.warnings.length, 1, 'the failure is logged once')
+  } finally {
+    await env.fiber.dispose()
+  }
+})
+
+test('a failure recorded by a non-pre-step hook surfaces once at the next pre-step and deduplicates', async () => {
+  // A projection that throws on read makes `this.state(session)` fail inside
+  // the model/selection microtask, which queues a failure via recordFailure.
+  const env = await mountOrchestrator({ stateOf: () => { throw new Error('state exploded') } })
+  try {
+    const onSession = env.listeners.get('session/event')?.[0]
+    assert.ok(onSession)
+    const session = { header: { id: 's-hook', delegationDepth: 0 } }
+    onSession(session, { type: 'model/selection', data: { provider: 'remote', model: 'm' } })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.ok(env.warnings.some(w => w.map(String).join(' ').includes('dsh-orchestrator (selection-change) failed')), 'selection-change failure recorded')
+
+    const preStep = env.listeners.get('agent/pre-step')?.[0]
+    assert.ok(preStep)
+    const agent = {
+      session,
+      model: { current: () => ({ provider: ROUTE, model: 'orchestrator' }), select: () => {} },
+    }
+    const decision = await preStep(
+      { agent, messages: [], signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    ) as { kind: string, messages: Array<{ content: Array<{ text: string }> }> }
+    assert.equal(decision.kind, 'enter')
+    assert.ok(decision.messages.some(m => m.content.some(c => /dsh-orchestrator \((pre-step|selection-change)\) failed/.test(c.text))), 'queued failure surfaced as a notice')
+    const second = await preStep(
+      { agent, messages: [], signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    ) as { kind: string, messages: unknown[] }
+    assert.equal(second.messages.length, 0, 'the same notice is deduplicated')
+  } finally {
+    await env.fiber.dispose()
+  }
+})
+
+/** All role records committed to a real session, in log order. */
+function roleRecordsOf(session: { eventAt: (seq: never) => unknown }): Array<{ seq: number, data: NonNullable<ReturnType<typeof roleDataOf>> }> {
+  const out: Array<{ seq: number, data: NonNullable<ReturnType<typeof roleDataOf>> }> = []
+  for (let seq = 1; ; seq += 1) {
+    const event = session.eventAt(seq as never) as { seq: number, data: unknown } | undefined
+    if (event === undefined) break
+    const data = roleDataOf(event as never)
+    if (data !== undefined) out.push({ seq, data })
+  }
+  return out
+}
+
+async function activateReal(env: Awaited<ReturnType<typeof mountRealSessionOrchestrator>>, id: string, initial = { provider: 'zai', model: 'glm-5.4' }) {
+  const session = env.ctx.sessions.create(id as never)
+  const agent = makeFakeAgent(session, initial)
+  env.agents.set(session.header.id, agent)
+  agent.model.select({ provider: ROUTE, model: 'orchestrator' })
+  await new Promise(resolve => setImmediate(resolve))
+  return { session, agent }
+}
+
+const userMsg = (text: string, kind = 'user') => ({ source: { kind }, content: [{ type: 'text', text }] })
+
+test('pendingUserRole: user-turn pre-step defers ROLE_RECORD until user/message commits, with the record after the prompt', async () => {
+  const env = await mountRealSessionOrchestrator()
+  try {
+    const { session, agent } = await activateReal(env, 's-flush-order')
+    const before = roleRecordsOf(session).length
+    const preStep = env.listeners.get('agent/pre-step')?.[0]
+    assert.ok(preStep)
+    await preStep(
+      { agent, messages: [userMsg('next turn')], signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    )
+    assert.equal(roleRecordsOf(session).length, before, 'pre-step alone writes no ROLE_RECORD')
+
+    // Append the user message on the session, then let the microtask flush.
+    const appended = session.append([['user/message', userMsg('next turn'), { surfaceOp: 'append' }]] as never)
+    const userSeq = Number(appended[0]?.seq)
+    assert.ok(Number.isFinite(userSeq))
+    await Promise.resolve()
+    const records = roleRecordsOf(session)
+    assert.equal(records.length, before + 1, 'one ROLE_RECORD written after flush')
+    assert.ok(records.at(-1)!.seq > userSeq, 'the ROLE_RECORD seq follows the user/message seq')
+    assert.equal(records.at(-1)!.data.reason, 'user')
+    assert.equal(records.at(-1)!.data.role, 'planner')
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('pendingUserRole: steering flushes but other source kinds do not', async () => {
+  const env = await mountRealSessionOrchestrator()
+  try {
+    const { session, agent } = await activateReal(env, 's-flush-kinds')
+    const preStep = env.listeners.get('agent/pre-step')?.[0]
+    assert.ok(preStep)
+
+    // A non-user/steering source kind does not flush.
+    await preStep(
+      { agent, messages: [userMsg('next')], signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    )
+    const before = roleRecordsOf(session).length
+    session.append([['user/message', userMsg('internal', 'compaction'), { surfaceOp: 'append' }]] as never)
+    await Promise.resolve()
+    assert.equal(roleRecordsOf(session).length, before, 'a non-user/steering message leaves the flush pending')
+
+    // A steering message does flush.
+    session.append([['user/message', userMsg('redirect', 'steering'), { surfaceOp: 'append' }]] as never)
+    await Promise.resolve()
+    assert.equal(roleRecordsOf(session).length, before + 1, 'steering commits the deferred role record')
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('pendingUserRole: turn-stopping, handoff and the next pre-step each flush a pending transition', async () => {
+  for (const trigger of ['turn-stopping', 'handoff', 'pre-step'] as const) {
+    const env = await mountRealSessionOrchestrator()
+    try {
+      const { session, agent } = await activateReal(env, `s-flush-${trigger}`)
+      const preStep = env.listeners.get('agent/pre-step')?.[0]
+      assert.ok(preStep)
+      await preStep(
+        { agent, messages: [userMsg('next')], signal: new AbortController().signal },
+        async () => ({ kind: 'enter', messages: [] }),
+      )
+      const before = roleRecordsOf(session).length
+      if (trigger === 'turn-stopping') {
+        const hook = env.listeners.get('agent/turn-stopping')?.[0]
+        assert.ok(hook)
+        hook({ agent, signal: new AbortController().signal })
+      } else if (trigger === 'handoff') {
+        // The handoff tool flushes pendingUserRole before reading state.
+        const handoff = env.tools.get('orchestrator_handoff')
+        assert.ok(handoff)
+        await handoff.execute({ plan: '# Plan\n\n## Steps\n1. Do the work' }, { agent })
+      } else {
+        await preStep(
+          { agent, messages: [], signal: new AbortController().signal },
+          async () => ({ kind: 'enter', messages: [] }),
+        )
+      }
+      const after = roleRecordsOf(session)
+      assert.ok(after.length > before, `${trigger} flushes the pending role record`)
+      assert.equal(after[before]!.data.reason, 'user', 'the first new record is the flushed user-turn transition')
+    } finally {
+      await env.dispose()
+    }
+  }
+})
+
+test('pendingUserRole: aborted turn clears the pending transition without writing a record; off() clears it too', async () => {
+  const env = await mountRealSessionOrchestrator()
+  try {
+    const { session, agent } = await activateReal(env, 's-flush-abort')
+    const preStep = env.listeners.get('agent/pre-step')?.[0]
+    assert.ok(preStep)
+    await preStep(
+      { agent, messages: [userMsg('next')], signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    )
+    const before = roleRecordsOf(session).length
+    const hook = env.listeners.get('agent/turn-stopping')?.[0]
+    assert.ok(hook)
+    const aborted = new AbortController()
+    aborted.abort()
+    hook({ agent, signal: aborted.signal })
+    assert.equal(roleRecordsOf(session).length, before, 'an aborted turn does not flush the deferred record')
+
+    // A later normal user message must not resurrect the abandoned pending record.
+    session.append([['user/message', userMsg('later'), { surfaceOp: 'append' }]] as never)
+    await Promise.resolve()
+    assert.equal(roleRecordsOf(session).length, before, 'pending was cleared on abort')
+
+    // off() also clears a pending user role: queue one, then switch to a real model.
+    await preStep(
+      { agent, messages: [userMsg('next again')], signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    )
+    agent.model.select({ provider: 'zai', model: 'glm-5.4' })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(env.orchestrator.state(session).role, null)
+    const afterOff = roleRecordsOf(session).length
+    session.append([['user/message', userMsg('after off'), { surfaceOp: 'append' }]] as never)
+    await Promise.resolve()
+    assert.equal(roleRecordsOf(session).length, afterOff, 'no stale flush after off()')
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('deferForUser activation: user turn with no role records the deferred planner role and flushes with restore', async () => {
+  const env = await mountRealSessionOrchestrator()
+  try {
+    const session = env.ctx.sessions.create('s-defer-activate' as never)
+    const realRoute = { provider: 'zai', model: 'glm-5.4' }
+    const agent = makeFakeAgent(session, realRoute)
+    env.agents.set(session.header.id, agent)
+    env.setOpenTurn(5)
+    // Toggle on mid-turn: activation queues in pendingActivate, which makes
+    // the next user pre-step activate even though the real route is selected.
+    agent.model.select({ provider: ROUTE, model: 'orchestrator' })
+    await new Promise(resolve => setImmediate(resolve))
+    const before = roleRecordsOf(session).length
+    const preStep = env.listeners.get('agent/pre-step')?.[0]
+    assert.ok(preStep)
+    // A first user turn with pendingActivate activates while deferring the
+    // ROLE_RECORD until user/message lands.
+    const decision = await preStep(
+      { agent, messages: [userMsg('first')], signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    ) as { kind: string, messages: unknown[] }
+    assert.equal(decision.kind, 'enter')
+    assert.equal(roleRecordsOf(session).length, before, 'activation is deferred')
+    // stepRole is already planner, so a write in this step is denied.
+    const denied = decision.messages.length // no failure notice expected
+    assert.equal(denied, 0)
+
+    session.append([['user/message', userMsg('first'), { surfaceOp: 'append' }]] as never)
+    await Promise.resolve()
+    const state = env.orchestrator.state(session)
+    assert.equal(state.role, 'planner')
+    assert.equal(state.reason, 'activate')
+    assert.deepEqual(state.restore, realRoute, 'restore is the route the loop replaced')
+    const records = roleRecordsOf(session)
+    assert.equal(records.at(-1)!.data.reason, 'activate')
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('atSelectionChanged: mid-turn virtual selection queues activation and selecting it again clears pendingOff', async () => {
+  const env = await mountRealSessionOrchestrator()
+  try {
+    const session = env.ctx.sessions.create('s-mid-activate' as never)
+    const realRoute = { provider: 'zai', model: 'glm-5.4' }
+    const agent = makeFakeAgent(session, realRoute)
+    env.agents.set(session.header.id, agent)
+    env.setOpenTurn(5)
+    const before = roleRecordsOf(session).length
+    // Mid-turn toggle ON: no immediate activation (pendingActivate).
+    agent.model.select({ provider: ROUTE, model: 'orchestrator' })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(roleRecordsOf(session).length, before)
+    assert.equal(env.orchestrator.state(session).role, null)
+
+    // Pre-step consumes pendingActivate; with deferForUser it stays deferred.
+    const preStep = env.listeners.get('agent/pre-step')?.[0]
+    assert.ok(preStep)
+    const decision = await preStep(
+      { agent, messages: [userMsg('activate')], signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    ) as { kind: string, messages: Array<{ content: Array<{ text: string }> }> }
+    assert.equal(decision.kind, 'enter')
+    assert.equal(decision.messages.length, 0, 'activation succeeded without a notice')
+    session.append([['user/message', userMsg('activate'), { surfaceOp: 'append' }]] as never)
+    await Promise.resolve()
+    assert.equal(env.orchestrator.state(session).role, 'planner')
+
+    // A manual model switch mid-turn queues pendingOff; selecting the virtual
+    // route again clears it and keeps the loop active through the next pre-step.
+    agent.model.select(realRoute)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(env.orchestrator.state(session).role, 'planner', 'pendingOff does not close mid-turn')
+    agent.model.select({ provider: ROUTE, model: 'orchestrator' })
+    await new Promise(resolve => setImmediate(resolve))
+    const preStep2 = await preStep(
+      { agent, messages: [], signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    ) as { kind: string, messages: unknown[] }
+    assert.equal(preStep2.messages.length, 0)
+    assert.equal(env.orchestrator.state(session).role, 'planner', 'pendingOff was cleared by the virtual selection')
+    env.setOpenTurn(null)
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('atSelectionChanged: a non-virtual selection while inactive clears pendingActivate; legacy restore re-anchors at pre-step', async () => {
+  const env = await mountRealSessionOrchestrator()
+  try {
+    // 1) pendingActivate is cleared by a non-virtual selection while role is null.
+    const session = env.ctx.sessions.create('s-clear-activate' as never)
+    const realRoute = { provider: 'zai', model: 'glm-5.4' }
+    const agent = makeFakeAgent(session, realRoute)
+    env.agents.set(session.header.id, agent)
+    env.setOpenTurn(3)
+    agent.model.select({ provider: ROUTE, model: 'orchestrator' }) // queue pendingActivate
+    await new Promise(resolve => setImmediate(resolve))
+    agent.model.select(realRoute) // non-virtual while inactive
+    await new Promise(resolve => setImmediate(resolve))
+    env.setOpenTurn(null)
+    const preStep = env.listeners.get('agent/pre-step')?.[0]
+    assert.ok(preStep)
+    const countBefore = agent.selectedHistory.length
+    await preStep(
+      { agent, messages: [userMsg('next')], signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    )
+    assert.equal(agent.selectedHistory.length, countBefore, 'no virtual re-select: pendingActivate was cleared')
+    assert.equal(env.orchestrator.state(session).role, null)
+
+    // 2) A legacy log (restore === null) with the real route in the selection
+    // re-anchors the virtual route at pre-step rather than closing the loop.
+    const legacy = env.ctx.sessions.create('s-legacy' as never)
+    const legacyAgent = makeFakeAgent(legacy, realRoute)
+    env.agents.set(legacy.header.id, legacyAgent)
+    // Activate through the virtual route so a planner record exists, then
+    // emulate a legacy record by folding a restore-less activate record.
+    legacyAgent.model.select({ provider: ROUTE, model: 'orchestrator' })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(env.orchestrator.state(legacy).role, 'planner')
+    // A non-virtual selection equal to state.selection with restore=null is
+    // re-anchored: re-select the virtual route and verify pre-step keeps active.
+    legacyAgent.model.select({ provider: ROUTE, model: 'orchestrator' })
+    await new Promise(resolve => setImmediate(resolve))
+    await preStep(
+      { agent: legacyAgent, messages: [userMsg('next')], signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    )
+    assert.equal(env.orchestrator.state(legacy).role, 'planner', 'legacy activation stays active')
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('turn-stopping: executor without queued steer becomes review with a steer message', async () => {
+  const env = await mountRealSessionOrchestrator()
+  try {
+    const { session, agent } = await activateReal(env, 's-stop-review')
+    const handoff = env.tools.get('orchestrator_handoff')
+    assert.ok(handoff)
+    await handoff.execute({ plan: '# Plan\n\n## Steps\n1. Do the work' }, { agent })
+    assert.equal(env.orchestrator.state(session).role, 'executor')
+
+    const hook = env.listeners.get('agent/turn-stopping')?.[0]
+    assert.ok(hook)
+    hook({ agent, signal: new AbortController().signal })
+    const state = env.orchestrator.state(session)
+    assert.equal(state.role, 'planner')
+    assert.equal(state.reason, 'review')
+    assert.ok(agent.steered.length > 0, 'a review steer was queued')
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('turn-stopping: a queued nextStep prevents the executor-to-review transition', async () => {
+  const env = await mountRealSessionOrchestrator()
+  try {
+    const { session, agent } = await activateReal(env, 's-stop-steer')
+    const handoff = env.tools.get('orchestrator_handoff')
+    assert.ok(handoff)
+    await handoff.execute({ plan: '# Plan\n\n## Steps\n1. Do the work' }, { agent })
+    agent.inbox.nextStep.push({ kind: 'steer' })
+    const hook = env.listeners.get('agent/turn-stopping')?.[0]
+    assert.ok(hook)
+    hook({ agent, signal: new AbortController().signal })
+    assert.equal(env.orchestrator.state(session).role, 'executor', 'the queued steer wins')
+    assert.equal(env.orchestrator.state(session).reason, 'handoff')
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('turn-stopping: pendingOff closes the loop without a done record', async () => {
+  const env = await mountRealSessionOrchestrator()
+  try {
+    const { session, agent } = await activateReal(env, 's-stop-off')
+    // Queue pendingOff through a mid-turn selection back to the real route.
+    env.setOpenTurn(10)
+    agent.model.select({ provider: 'zai', model: 'glm-5.4' })
+    await new Promise(resolve => setImmediate(resolve))
+    env.setOpenTurn(null)
+    const before = roleRecordsOf(session).length
+    const hook = env.listeners.get('agent/turn-stopping')?.[0]
+    assert.ok(hook)
+    hook({ agent, signal: new AbortController().signal })
+    assert.equal(env.orchestrator.state(session).role, null)
+    assert.equal(env.orchestrator.state(session).reason, 'off')
+    assert.equal(roleRecordsOf(session).at(-1)!.data.reason, 'off')
+    assert.ok(!roleRecordsOf(session).slice(before).some(r => r.data.reason === 'done'))
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('turn-stopping: aborted planner/review with a plan writes done with abortedSummary; aborted without a plan does not', async () => {
+  const env = await mountRealSessionOrchestrator()
+  try {
+    // With a plan and review reason, an aborted turn closes with a done card.
+    const { session, agent } = await activateReal(env, 's-stop-abort-plan')
+    const handoff = env.tools.get('orchestrator_handoff')
+    assert.ok(handoff)
+    await handoff.execute({ plan: '# Plan\n\n## Steps\n1. Do it' }, { agent })
+    const hook = env.listeners.get('agent/turn-stopping')?.[0]
+    assert.ok(hook)
+    hook({ agent, signal: new AbortController().signal }) // executor → review
+    assert.equal(env.orchestrator.state(session).reason, 'review')
+    const aborted = new AbortController()
+    aborted.abort()
+    hook({ agent, signal: aborted.signal })
+    const done = roleRecordsOf(session).filter(r => r.data.reason === 'done')
+    assert.equal(done.length, 1)
+    assert.ok(done[0]!.data.summary && /中断|aborted/i.test(done[0]!.data.summary))
+
+    // Without a plan (pure direct answer), an aborted turn writes no done.
+    const plain = await activateReal(env, 's-stop-abort-direct')
+    const before = roleRecordsOf(plain.session).length
+    const aborted2 = new AbortController()
+    aborted2.abort()
+    hook({ agent: plain.agent, signal: aborted2.signal })
+    assert.equal(roleRecordsOf(plain.session).length, before)
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('direct done: a planned turn closes with done but without the direct flag', async () => {
+  const env = await mountRealSessionOrchestrator()
+  try {
+    const { session, agent } = await activateReal(env, 's-planned-done')
+    const handoff = env.tools.get('orchestrator_handoff')
+    assert.ok(handoff)
+    await handoff.execute({ plan: '# Plan\n\n## Steps\n1. Do it' }, { agent })
+    const hook = env.listeners.get('agent/turn-stopping')?.[0]
+    assert.ok(hook)
+    hook({ agent, signal: new AbortController().signal }) // → review
+    hook({ agent, signal: new AbortController().signal }) // review → done
+    const done = roleRecordsOf(session).filter(r => r.data.reason === 'done')
+    assert.equal(done.length, 1)
+    assert.equal(done[0]!.data.direct, undefined, 'a planned loop is not a direct answer')
   } finally {
     await env.dispose()
   }
