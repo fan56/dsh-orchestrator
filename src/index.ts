@@ -440,7 +440,7 @@ export default class Orchestrator extends Service {
   private values(session: Session, model?: string, current?: ModelSelection): ConfigValues {
     const id = model ?? this.comboOfSession.get(session)
       ?? (() => {
-        const recorded = this.lastSelection.get(session) ?? current
+        const recorded = current ?? this.lastSelection.get(session)
         return recorded?.provider === ROUTE && isVirtualModel(recorded.model) ? recorded.model : DEFAULT_COMBO
       })()
     const values = comboValues(this.config, id)
@@ -484,12 +484,15 @@ export default class Orchestrator extends Service {
       text: (context) => {
         if (context.agent === undefined) return ''
         const session = context.agent.session
+        // A restarted active session has no `comboOfSession` yet: read the
+        // combination from the live selection so a named combo keeps its limits.
+        const current = context.agent.model?.current()
         const pending = this.pendingUserRole.get(session)
         if (pending !== undefined) {
           return plannerSection({
             plan: null,
             reviewRound: 0,
-            maxReviewRounds: this.values(session).maxReviewRounds,
+            maxReviewRounds: this.values(session, undefined, current).maxReviewRounds,
             interrupted: pending.prev === 'executor',
             planTruncated: false,
           })
@@ -499,7 +502,7 @@ export default class Orchestrator extends Service {
           return plannerSection({
             plan: state.plan,
             reviewRound: state.reviewRound,
-            maxReviewRounds: this.values(session).maxReviewRounds,
+            maxReviewRounds: this.values(session, undefined, current).maxReviewRounds,
             interrupted: state.reason === 'user' && state.prev === 'executor',
             planTruncated: state.planTruncated === true,
           })
@@ -589,7 +592,7 @@ export default class Orchestrator extends Service {
             return
           }
           if (aborted.plan !== null && aborted.reason === 'review') {
-            if (!this.values(session).enabled) return
+            if (!this.values(session, undefined, agent.model.current()).enabled) return
             this.transition(session, 'planner', 'done', { summary: NOTICES.abortedSummary })
           }
           return
@@ -601,24 +604,28 @@ export default class Orchestrator extends Service {
           this.pendingCombo.delete(session)
           return
         }
-        const pendingCombo = this.pendingCombo.get(session)
-        if (pendingCombo !== undefined) {
-          this.pendingCombo.delete(session)
-          if (!this.hasOpenTurn(session)) this.switchCombo(session, agent, pendingCombo)
-        }
-        const values = this.values(session, undefined, agent.model.current())
-        if (!values.enabled) return
         // A steer already queued by an earlier listener belongs to the current role.
         if (agent.inbox.nextStep.length > 0) return
         // Queued /off or a manual model switch during the turn closes the loop once the turn stops.
-        // `pendingOff` and a real-model selection both win over a queued combo switch.
+        // Both win over a queued combo switch: `off()` clears `pendingCombo`.
         if (this.pendingOff.has(session) || (state.restore !== null && agent.model.current()?.provider !== ROUTE)) {
-          this.pendingCombo.delete(session)
           this.off(session)
           return
         }
         // Pre-v0.2.0 logs without `restore` defer non-virtual selections to the next pre-step.
-        if (agent.model.current()?.provider !== ROUTE) return
+        if (agent.model.current()?.provider !== ROUTE) {
+          this.pendingCombo.delete(session)
+          return
+        }
+        // The turn has ended: apply a mid-turn combo switch that was queued by
+        // `atSelectionChanged`. `turn-stopping` fires before `turn/end` is appended,
+        // so `hasOpenTurn` is still true here and must not gate the switch.
+        const pendingCombo = this.pendingCombo.get(session)
+        this.pendingCombo.delete(session)
+        if (pendingCombo !== undefined) this.switchCombo(session, agent, pendingCombo)
+        // Resolve after `switchCombo`: `comboOfSession` must point at the new combo.
+        const values = this.values(session, undefined, agent.model.current())
+        if (!values.enabled) return
 
         if (state.role === 'executor') {
           const planner = routeOf(values.planner)
@@ -708,7 +715,7 @@ export default class Orchestrator extends Service {
         if (state.role !== 'planner') {
           throw new Error('executor cannot hand off; finish or stop')
         }
-        const values = this.values(agent.session)
+        const values = this.values(agent.session, undefined, agent.model?.current())
         const max = limit(values.maxReviewRounds, 1, 10)
         if (state.reviewRound >= max) {
           throw new Error(`review rounds exhausted (${max}); report the outcome to the user`)
@@ -888,7 +895,6 @@ export default class Orchestrator extends Service {
     // loop after off(), overriding the user's real model.
     const pendingCombo = this.pendingCombo.get(session)
     this.pendingCombo.delete(session)
-    const values = this.values(session, undefined, current)
     // The step runs with the prompt assembled before this hook: record the role
     // it runs as for the in-step policy checks.
     this.stepRole.set(session, state.role)
@@ -898,7 +904,6 @@ export default class Orchestrator extends Service {
       if (state.role !== null) this.off(session)
       return decision
     }
-    if (pendingCombo !== undefined && state.role !== null) this.switchCombo(session, agent, pendingCombo)
     if (state.role === null) {
       if (current?.provider === ROUTE || this.pendingActivate.has(session)) {
         const deferForUser = messages.some(message => message.source.kind === 'user')
@@ -926,12 +931,19 @@ export default class Orchestrator extends Service {
       if (state.restore === null && state.selection !== null && sameSelection(current, state.selection)) {
         this.ensureVirtual(agent)
       } else {
+        // A real model wins over the queued combo switch: `switchCombo` would
+        // re-select the virtual route and resurrect the loop.
         this.off(session)
         return withNotice(decision, NOTICES.modelChanged)
       }
+    } else if (pendingCombo !== undefined) {
+      this.switchCombo(session, agent, pendingCombo)
     } else if (this.hasLegacyVirtualEffort(current)) {
       this.ensureVirtual(agent)
     }
+    // Resolve after `switchCombo`: the role routes below must come from the
+    // combination now in effect, not the one the step started with.
+    const values = this.values(session, undefined, agent.model.current())
     if (messages.some(message => message.source.kind === 'user')) {
       const planner = routeOf(values.planner)
       // Without a planner route the loop cannot continue: leave it inactive
