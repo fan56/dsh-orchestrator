@@ -91,9 +91,33 @@ const PACKAGE_ROOT = (() => {
   return join(dir, '..')
 })()
 
-/** Load a vendored skill's full body from the package's `skills/` tree. */
+/**
+ * Strip a leading YAML frontmatter block (`---` / body / `---`) from a vendored
+ * SKILL.md. `SkillDefinition.content` must be the instruction body after
+ * metadata removal — the same shape the filesystem provider serves — so the
+ * frontmatter (carried for the GitHub/manual install paths) is removed when
+ * the file is registered. Tolerant: input that does not open with a `---`
+ * line, or whose frontmatter block is never closed, is returned unchanged.
+ */
+function stripFrontmatter(raw: string): string {
+  const firstLineEnd = raw.indexOf('\n')
+  if (firstLineEnd < 0 || raw.slice(0, firstLineEnd).replace(/\r$/, '') !== '---') return raw
+  let lineStart = firstLineEnd + 1
+  while (lineStart <= raw.length) {
+    const nextNewline = raw.indexOf('\n', lineStart)
+    const lineEnd = nextNewline < 0 ? raw.length : nextNewline
+    if (raw.slice(lineStart, lineEnd).replace(/\r$/, '') === '---') {
+      return raw.slice(nextNewline < 0 ? raw.length : nextNewline + 1).trim()
+    }
+    if (nextNewline < 0) return raw
+    lineStart = nextNewline + 1
+  }
+  return raw
+}
+
+/** Load a vendored skill's body (frontmatter stripped) from the package's `skills/` tree. */
 function builtinSkillContent(skill: BuiltinSkill): string {
-  return readFileSync(join(PACKAGE_ROOT, skill.contentPath), 'utf8')
+  return stripFrontmatter(readFileSync(join(PACKAGE_ROOT, skill.contentPath), 'utf8'))
 }
 
 /** One skill injection: the canonical `<skill_content>` block as instructions context. */
@@ -801,8 +825,9 @@ export default class Orchestrator extends Service {
     ctx.llm.registerAdapter([ROUTE], this.adapter)
 
     // Register the bundled skills as runtime skills so the loop never depends
-    // on the user's `~/.agents/skills`. Runtime rank (250) sits below the
-    // user roots (500): a same-name skill installed by the user wins.
+    // on the user's `~/.agents/skills`. `register()` accepts no rank: the
+    // registry orders same-name duplicates by provider registration order, so
+    // user-directory copies registered earlier still win.
     // `ctx.inject` is asynchronous: when no skills service exists the callback
     // never fires, so no registration (and no error) happens.
     ctx.inject(['skills'], (skillsCtx) => {

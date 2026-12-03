@@ -1817,7 +1817,8 @@ test('bundled skills: registers all 8 vendored skills as model-invocable runtime
     for (const skill of registered) {
       assert.equal(skill.invocation.modelInvocable, true, skill.name)
       assert.equal(skill.provider, 'dsh-orchestrator', skill.name)
-      assert.match(skill.content, /<!-- vendored from mattpocock\/skills@/, skill.name)
+      assert.doesNotMatch(skill.content, /^---\r?\n/, `${skill.name}: content must be the body, frontmatter stripped`)
+      assert.match(skill.content, /vendored from mattpocock\/skills@/, `${skill.name}: source comment survives stripping`)
       assert.equal(skill.resourceBase?.kind, 'directory', skill.name)
     }
     assert.match(registered.find(s => s.name === 'proof-it-works')!.content, /\$DSH_PROOF_HOME/)

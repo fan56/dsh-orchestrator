@@ -87,7 +87,7 @@ The first combination is fixed as `orchestrator` (the top-level `planner` / `exe
 
 ## Bundled skills
 
-The plugin vendors eight skills from [mattpocock/skills](https://github.com/mattpocock/skills) (commit `58af1d77`; each vendored `SKILL.md` carries a source-commit comment) and registers them at startup as runtime skills, so the loop never depends on skills installed in your `~/.agents/skills`. Each copy carries `modelInvocable: true` — overriding upstream's `disable-model-invocation` — so both roles can load them through the `skill` tool. Runtime skills rank below user-installed skills (rank 250 vs. 500): a same-name skill in your `~/.agents/skills` wins.
+The plugin vendors eight skills from [mattpocock/skills](https://github.com/mattpocock/skills) (commit `58af1d77`; each vendored `SKILL.md` carries a source-commit comment) and registers them at startup as runtime skills, so the loop never depends on skills installed in your `~/.agents/skills`. Each copy carries `modelInvocable: true` — overriding upstream's `disable-model-invocation` — so both roles can load them through the `skill` tool. Same-name resolution follows the host's registry (registration order across providers): a skill installed in your `~/.agents/skills` is resolved before the package copy in the default layering.
 
 | Skill | Used for |
 |---|---|
