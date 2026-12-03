@@ -42,7 +42,7 @@
     "locale/*.json",
     "cordis.patch.yml",
     "README.md",
-    "README.zh.md",
+    "README.zh-CN.md",
     "icon.svg"
   ],
   "scripts": {

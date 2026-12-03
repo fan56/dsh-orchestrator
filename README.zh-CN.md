@@ -72,13 +72,9 @@ dsh plugin --profile <web|desktop> add @aiwayds/dsh-orchestrator
 
 ### 切换组合
 
-三个入口都能即时切换到具名组合（模型徽章显示 `Orchestrator · <名>`）：
+配置页的**组合**区域用于管理组合配置（新建/删除 tab、编辑各具名 tab 的路由并保存）。要切换**当前会话**使用的组合，请用会话模型菜单中 **Enable Orchestrator** 旁的组合选择器，或运行 `/orchestrator on [名]`（如 `/orchestrator on glm`；不带参数则选默认组合）。切换即时生效，模型徽章显示 `Orchestrator · <名>`；`/orchestrator status` 显示当前的 `combo`。
 
-- 配置页的**组合**区域：在具名 tab 下编辑并保存；tab 负责新建/删除组合。
-- 会话模型菜单中，**Enable Orchestrator** 旁的组合选择器。
-- 运行 `/orchestrator on <名>`（如 `/orchestrator on glm`）；`/orchestrator status` 显示 `combo: orchestrator-glm`。
-
-第一个组合固定为 `orchestrator`（顶层 `planner` / `executor` 路由）；其余组合以虚拟模型 `orchestrator-<名>` 暴露。启用开关与循环阈值为全局共用。
+第一个组合固定为 `orchestrator`（顶层 `planner` / `executor` 路由），不可删除。其余组合以虚拟模型 `orchestrator-<名>` 暴露：`<名>` 由小写字母、数字和连字符组成（不超过 32 字符），大小写敏感。启用开关与循环阈值为全局共用。
 
 ## Commands（命令）
 
@@ -86,7 +82,7 @@ dsh plugin --profile <web|desktop> add @aiwayds/dsh-orchestrator
 |---|---|
 | `/orchestrator on [名]` | 在下一个可接受的步骤激活（回合进行中则排队）；选择具名组合 |
 | `/orchestrator off` | 停用；不改动当前模型 |
-| `/orchestrator status` | 当前角色、原因、执行步数、连续失败次数 |
+| `/orchestrator status` | 当前角色、原因、执行步数、连续失败次数、当前 combo |
 | `/orchestrator config` | 打开配置向导 |
 
 ## Notes（注意事项）

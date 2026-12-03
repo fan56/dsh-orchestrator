@@ -72,13 +72,9 @@ With `workspaceScoped` on, the config for the current workspace overrides the gl
 
 ### Switching combinations
 
-Three entry points switch to a named combination instantly (the model badge shows `Orchestrator · <name>`):
+The configuration page's **Combinations** section manages combination settings (create/delete tabs, edit each named tab's routes and save). To switch the **current session** to a combination, use the selector next to **Enable Orchestrator** in the model menu, or run `/orchestrator on [name]` (e.g. `/orchestrator on glm`; no argument selects the default). Switching is instant; the model badge shows `Orchestrator · <name>`. `/orchestrator status` shows the current `combo`.
 
-- On the configuration page, open the **Combinations** section, edit a named tab, and save; the page tabs create/delete combinations.
-- In the session's model menu, pick the combination from the selector next to **Enable Orchestrator**.
-- Run `/orchestrator on <name>` (e.g. `/orchestrator on glm`); `/orchestrator status` shows `combo: orchestrator-glm`.
-
-The first combination is fixed as `orchestrator` (the top-level `planner` / `executor` routes). Additional combinations are exposed as virtual models `orchestrator-<name>`; the enable switch and loop limits are shared globally.
+The first combination is fixed as `orchestrator` (the top-level `planner` / `executor` routes) and cannot be deleted. Additional combinations are exposed as virtual models with the id `orchestrator-<name>`: `<name>` is lowercase letters, digits and hyphens (up to 32 chars) and case-sensitive. The enable switch and loop limits are shared globally.
 
 ## Commands
 
@@ -86,7 +82,7 @@ The first combination is fixed as `orchestrator` (the top-level `planner` / `exe
 |---|---|
 | `/orchestrator on [name]` | activate at the next accepted step (queued when a turn is open); pick a named combination |
 | `/orchestrator off` | deactivate; the model is left alone |
-| `/orchestrator status` | role, reason, executor steps, consecutive failures |
+| `/orchestrator status` | role, reason, executor steps, consecutive failures, current combo |
 | `/orchestrator config` | open the configuration wizard |
 
 ## Notes
