@@ -1033,7 +1033,7 @@ window.__ModuleLoader__.load({
           setNotice({ kind: 'error', text: t('errComboExists') })
           return
         }
-        edit(current => (Object.hasOwn(combosOf(current.values), name) ? current : {
+        edit(current => (Object.hasOwn(combosOf(values), name) ? current : {
           ...current,
           combos: {
             ...current.combos,
@@ -2678,7 +2678,7 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
     function comboOptionsOf(values, catalog) {
       const normalized = normalize(values)
       const options = []
-      if (routeReady(normalized.planner) && routeReady(normalized.executor)) {
+      if (routeReady(normalized.planner) && routeReady(normalized.executor) && !sameRoute(normalized.planner, normalized.executor)) {
         options.push({ name: 'orchestrator', model: 'orchestrator' })
       }
       for (const [name, combo] of Object.entries(normalized.combos)) {
@@ -2806,20 +2806,23 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
           onClick: () => { void onChange(!checked) },
         })
       const changeCombo = async (model) => {
+        const previousChoice = comboChoice
         setComboChoice(model)
-        if (busy || locked) return
-        if (!remoteSession || typeof remoteSession.selectModel !== 'function') {
-          reportFailure(t('toggle.failed', { message: 'selectModel unavailable' }))
-          return
+        // Roll the select back on every failure path so the control never
+        // claims a combination the host did not accept.
+        const fail = (message) => {
+          setComboChoice(previousChoice)
+          reportFailure(t('toggle.failed', { message }))
         }
-        if (typeof sessionId !== 'string' || sessionId === '') {
-          reportFailure(t('toggle.failed', { message: 'sessionId unavailable' }))
-          return
-        }
+        if (busy || locked) return fail('busy')
+        if (!remoteSession || typeof remoteSession.selectModel !== 'function') return fail('selectModel unavailable')
+        if (typeof sessionId !== 'string' || sessionId === '') return fail('sessionId unavailable')
         setBusy(true)
-        try { await applySelection({ sessionId, provider: VIRTUAL, model }) }
-        catch (error) {
-          reportFailure(t('toggle.failed', { message: String(error && error.message ? error.message : error) }))
+        try {
+          const applied = await applySelection({ sessionId, provider: VIRTUAL, model })
+          if (!applied) setComboChoice(previousChoice)
+        } catch (error) {
+          fail(String(error && error.message ? error.message : error))
         } finally { setBusy(false) }
       }
       return h('div', { className: 'dsh-orc-toggleRow', role: 'group', 'data-checked': checked ? '1' : '0' },

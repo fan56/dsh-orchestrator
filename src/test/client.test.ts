@@ -780,8 +780,6 @@ describe('model-menu toggle', () => {
       { name: 'glm', model: 'orchestrator-glm' },
     ])
     ;(comboSelect?.onChange as (event: { target: { value: string } }) => void)({ target: { value: 'orchestrator-glm' } })
-    const button = propsOf(off.reRender(), 'dsh-orc-toggleSwitch')[0]
-    ;(button?.onClick as () => void)()
     await new Promise(resolve => setImmediate(resolve))
     assert.deepEqual(off.selectModelCalls, [{ sessionId: 'combo-s1', provider: __test.VIRTUAL, model: 'orchestrator-glm' }])
 
@@ -793,6 +791,24 @@ describe('model-menu toggle', () => {
     ;(activeSelect?.onChange as (event: { target: { value: string } }) => void)({ target: { value: 'orchestrator-glm' } })
     await new Promise(resolve => setImmediate(resolve))
     assert.deepEqual(on.selectModelCalls, [{ sessionId: 'combo-s2', provider: __test.VIRTUAL, model: 'orchestrator-glm' }])
+
+    // A rejected RPC rolls the select back to the combo actually in effect.
+    const failures: string[] = []
+    const rejected = await renderToggle(
+      { modelSelection: { next: { provider: __test.VIRTUAL, model: 'orchestrator' } }, orchestrator: { role: 'planner' } },
+      {
+        session: { id: 'combo-s3', running: false },
+        configForms: { get: () => config },
+        catalogGroups: groups,
+        selectModelResult: { ok: false, error: { code: 'rpc rejected', message: 'rpc rejected' } },
+        reportFailure: (msg: string) => failures.push(msg),
+      },
+    )
+    ;(propsOf(rejected.element, 'dsh-orc-toggleCombo')[0]?.onChange as (event: { target: { value: string } }) => void)({ target: { value: 'orchestrator-glm' } })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(propsOf(rejected.reRender(), 'dsh-orc-toggleCombo')[0]?.value, 'orchestrator')
+    assert.equal(failures.length, 1)
+    assert.ok(failures[0]?.includes('toggle.failed'))
   })
 })
 

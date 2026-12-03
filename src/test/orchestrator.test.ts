@@ -902,6 +902,91 @@ test('switching combos while active keeps the record count and restore, includin
   }
 })
 
+test('a mid-turn combo switch followed by a real model switch does not resurrect the loop', async () => {
+  const env = await mountRealSessionOrchestrator({ combos: { glm: GLM_COMBO } })
+  try {
+    const session = env.ctx.sessions.create('s-combo-off-race' as never)
+    const planner = { provider: 'zai', model: 'glm-5.4' }
+    const agent = makeFakeAgent(session, planner)
+    env.agents.set(session.header.id, agent)
+    const cmd = env.commands.get('orchestrator')
+    assert.ok(cmd)
+    await cmd({ agent, rawInput: 'on glm', signal: new AbortController().signal })
+    await new Promise(resolve => setImmediate(resolve))
+    env.setOpenTurn(5)
+    // Queue a combo switch, then switch to a real model mid-turn: `/off` and
+    // model switches must win over the queued combo at the next pre-step.
+    agent.model.select({ provider: ROUTE, model: 'orchestrator' })
+    await new Promise(resolve => setImmediate(resolve))
+    agent.model.select(planner)
+    await new Promise(resolve => setImmediate(resolve))
+    env.setOpenTurn(null)
+    const preStep = env.listeners.get('agent/pre-step')?.[0]
+    assert.ok(preStep)
+    await preStep({ agent, messages: [], signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    assert.equal(env.orchestrator.state(session).role, null)
+    assert.equal(env.orchestrator.state(session).reason, 'off')
+    assert.deepEqual(agent.model.current(), planner)
+    assert.notEqual(agent.selectedHistory.at(-1)?.provider, ROUTE)
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('switching back to the active combo mid-turn cancels the queued switch', async () => {
+  const env = await mountRealSessionOrchestrator({ combos: { glm: GLM_COMBO } })
+  try {
+    const session = env.ctx.sessions.create('s-combo-back' as never)
+    const agent = makeFakeAgent(session, { provider: 'zai', model: 'glm-5.4' })
+    env.agents.set(session.header.id, agent)
+    const cmd = env.commands.get('orchestrator')
+    assert.ok(cmd)
+    await cmd({ agent, rawInput: 'on glm', signal: new AbortController().signal })
+    await new Promise(resolve => setImmediate(resolve))
+    env.setOpenTurn(5)
+    agent.model.select({ provider: ROUTE, model: 'orchestrator' })
+    await new Promise(resolve => setImmediate(resolve))
+    agent.model.select({ provider: ROUTE, model: 'orchestrator-glm' })
+    await new Promise(resolve => setImmediate(resolve))
+    env.setOpenTurn(null)
+    const preStep = env.listeners.get('agent/pre-step')?.[0]
+    assert.ok(preStep)
+    const next = async () => preStep({ agent, messages: [], signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    await next()
+    const status = await cmd({ agent, rawInput: 'status', signal: new AbortController().signal }) as { kind: string, text: string }
+    assert.match(status.text, /combo: orchestrator-glm/)
+    await next()
+    const again = await cmd({ agent, rawInput: 'status', signal: new AbortController().signal }) as { kind: string, text: string }
+    assert.match(again.text, /combo: orchestrator-glm/)
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('a restarted session keeps its virtual combo instead of falling back silently', async () => {
+  const env = await mountRealSessionOrchestrator({ combos: { glm: GLM_COMBO } })
+  try {
+    const session = env.ctx.sessions.create('s-restart' as never)
+    // A fresh plugin instance has no in-memory combo record; the session log
+    // still carries the named virtual selection.
+    const agent = makeFakeAgent(session, { provider: ROUTE, model: 'orchestrator-glm' })
+    env.agents.set(session.header.id, agent)
+    const preStep = env.listeners.get('agent/pre-step')?.[0]
+    assert.ok(preStep)
+    await preStep({ agent, messages: [], signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    assert.deepEqual(agent.selectedHistory, [], 'no virtual rewrite to the default combo')
+    const cmd = env.commands.get('orchestrator')
+    assert.ok(cmd)
+    const status = await cmd({ agent, rawInput: 'status', signal: new AbortController().signal }) as { kind: string, text: string }
+    assert.match(status.text, /combo: orchestrator-glm/)
+    const config = makeConfig({ combos: { glm: GLM_COMBO } })
+    const adapter = new OrchestratorAdapter(env.ctx as never, config)
+    await assert.rejects(() => adapter.resolveModel(ROUTE, 'orchestrator-Bad_Name'), /not configured/)
+  } finally {
+    await env.dispose()
+  }
+})
+
 test('off clears the combo so a later on re-activates cleanly', async () => {
   const env = await mountRealSessionOrchestrator({ combos: { glm: GLM_COMBO } })
   try {

@@ -234,6 +234,10 @@ export class OrchestratorAdapter extends LlmAdapter {
 
   /** A named combo must be live and complete; a missing one is an error, never the global combo. */
   private namedComboValues(model: string): ConfigValues {
+    if (!model.startsWith(COMBO_PREFIX) || model.slice(COMBO_PREFIX.length) === DEFAULT_COMBO
+      || !COMBO_NAME.test(model.slice(COMBO_PREFIX.length))) {
+      throw new Error(`dsh-orchestrator: combination ${model} is not configured (available: ${availableCombos(this.config).join(', ')})`)
+    }
     const values = comboValues(this.config, model)
     if (values === undefined || !usableRoutes(values)) {
       throw new Error(`dsh-orchestrator: combination ${model} is not configured (available: ${availableCombos(this.config).join(', ')})`)
@@ -395,13 +399,20 @@ export default class Orchestrator extends Service {
       && selection.reasoningEffort !== AUTO_EFFORT
   }
 
-  /** Keep the virtual route selected: it is the loop's badge and the adapter's entry. */
-  private ensureVirtual(agent: Agent, model: string = this.comboOfSession.get(agent.session) ?? DEFAULT_COMBO): void {
+  /**
+   * Keep the virtual route selected: it is the loop's badge and the adapter's entry.
+   * Without a recorded combo, preserve the current virtual selection: the session
+   * log is authoritative across a restart, and rewriting `orchestrator-<name>` to
+   * the default here would bypass the adapter's explicit failure for a missing combo.
+   */
+  private ensureVirtual(agent: Agent, model?: string): void {
     const current = agent.model.current()
+    const target = model ?? this.comboOfSession.get(agent.session)
+      ?? (current?.provider === ROUTE && isVirtualModel(current.model) ? current.model : DEFAULT_COMBO)
     if (current?.provider !== ROUTE
       || this.hasLegacyVirtualEffort(current)
-      || (current.provider === ROUTE && current.model !== model)) {
-      agent.model.select({ provider: ROUTE, model })
+      || (current.provider === ROUTE && current.model !== target)) {
+      agent.model.select({ provider: ROUTE, model: target })
     }
   }
 
@@ -426,11 +437,11 @@ export default class Orchestrator extends Service {
    * global; the workspace layer only applies to the default combination.
    * Falls back to the current virtual selection, then the default.
    */
-  private values(session: Session, model?: string): ConfigValues {
+  private values(session: Session, model?: string, current?: ModelSelection): ConfigValues {
     const id = model ?? this.comboOfSession.get(session)
       ?? (() => {
-        const current = this.lastSelection.get(session)
-        return current?.provider === ROUTE && isVirtualModel(current.model) ? current.model : DEFAULT_COMBO
+        const recorded = this.lastSelection.get(session) ?? current
+        return recorded?.provider === ROUTE && isVirtualModel(recorded.model) ? recorded.model : DEFAULT_COMBO
       })()
     const values = comboValues(this.config, id)
     if (values === undefined) return { ...baseValues(this.config), planner: { provider: '', model: '', effort: '' }, executor: { provider: '', model: '', effort: '' } }
@@ -567,6 +578,7 @@ export default class Orchestrator extends Service {
         // completion card can never appear for that loop.
         if (signal.aborted) {
           this.pendingUserRole.delete(session)
+          this.pendingCombo.delete(session)
           const aborted = this.state(session)
           if (aborted.role === null) {
             this.pendingOff.delete(session)
@@ -586,14 +598,22 @@ export default class Orchestrator extends Service {
         const state = this.state(session)
         if (state.role === null) {
           this.pendingOff.delete(session)
+          this.pendingCombo.delete(session)
           return
         }
-        const values = this.values(session)
+        const pendingCombo = this.pendingCombo.get(session)
+        if (pendingCombo !== undefined) {
+          this.pendingCombo.delete(session)
+          if (!this.hasOpenTurn(session)) this.switchCombo(session, agent, pendingCombo)
+        }
+        const values = this.values(session, undefined, agent.model.current())
         if (!values.enabled) return
         // A steer already queued by an earlier listener belongs to the current role.
         if (agent.inbox.nextStep.length > 0) return
         // Queued /off or a manual model switch during the turn closes the loop once the turn stops.
+        // `pendingOff` and a real-model selection both win over a queued combo switch.
         if (this.pendingOff.has(session) || (state.restore !== null && agent.model.current()?.provider !== ROUTE)) {
+          this.pendingCombo.delete(session)
           this.off(session)
           return
         }
@@ -861,14 +881,14 @@ export default class Orchestrator extends Service {
   private atStepStart(agent: Agent, messages: readonly UserMessage[], decision: PreStepDecision): PreStepDecision {
     const session = agent.session
     this.flushPendingUserRole(session)
-    const pendingCombo = this.pendingCombo.get(session)
-    if (pendingCombo !== undefined) {
-      this.pendingCombo.delete(session)
-      if (this.state(session).role !== null) this.switchCombo(session, agent, pendingCombo)
-    }
     const state = this.state(session)
-    const values = this.values(session)
     const current = agent.model.current()
+    // `/off` wins over a queued combo switch: otherwise switchCombo re-selects
+    // the virtual model here and the resulting selection event re-activates the
+    // loop after off(), overriding the user's real model.
+    const pendingCombo = this.pendingCombo.get(session)
+    this.pendingCombo.delete(session)
+    const values = this.values(session, undefined, current)
     // The step runs with the prompt assembled before this hook: record the role
     // it runs as for the in-step policy checks.
     this.stepRole.set(session, state.role)
@@ -878,6 +898,7 @@ export default class Orchestrator extends Service {
       if (state.role !== null) this.off(session)
       return decision
     }
+    if (pendingCombo !== undefined && state.role !== null) this.switchCombo(session, agent, pendingCombo)
     if (state.role === null) {
       if (current?.provider === ROUTE || this.pendingActivate.has(session)) {
         const deferForUser = messages.some(message => message.source.kind === 'user')
@@ -1093,6 +1114,10 @@ export default class Orchestrator extends Service {
    */
   private switchCombo(session: Session, agent: Agent, model: string): void {
     const values = this.values(session, model)
+    if (!values.enabled) {
+      this.recordFailure(session, 'combo-switch', new Error(`combination ${model} is disabled`))
+      return
+    }
     const planner = routeOf(values.planner)
     const executor = routeOf(values.executor)
     if (planner === undefined || planner.provider === ROUTE || executor === undefined) {
@@ -1151,6 +1176,9 @@ export default class Orchestrator extends Service {
         this.switchCombo(session, agent, selection.model)
         return
       }
+      // Switching back to the active combo cancels a queued switch to another
+      // one, so the stale target cannot be replayed at the next step.
+      if (state.role !== null) this.pendingCombo.delete(session)
       if (this.state(session).role !== null) return
       if (this.hasOpenTurn(session)) {
         this.pendingActivate.add(session)
@@ -1160,6 +1188,7 @@ export default class Orchestrator extends Service {
       return
     }
     this.pendingActivate.delete(session)
+    this.pendingCombo.delete(session)
     if (state.role === null) return
     // Mid-turn: queue deactivation so the next step or turn-stopping closes the loop.
     if (this.hasOpenTurn(session)) {
@@ -1180,8 +1209,10 @@ export default class Orchestrator extends Service {
       if (verb === 'status' || verb === '') {
         const state = this.state(session)
         if (state.role === null) return { kind: 'success', text: 'Orchestrator is off.' }
-        const combo = this.comboOfSession.get(session) ?? DEFAULT_COMBO
-        const round = state.plan === null ? '' : `, review round ${state.reviewRound}/${this.values(session).maxReviewRounds}`
+        const current = agent.model.current()
+        const combo = this.comboOfSession.get(session)
+          ?? (current?.provider === ROUTE && isVirtualModel(current.model) ? current.model : DEFAULT_COMBO)
+        const round = state.plan === null ? '' : `, review round ${state.reviewRound}/${this.values(session, undefined, current).maxReviewRounds}`
         return { kind: 'success', text: `Orchestrator: ${state.role} (${state.reason}${round}), ${state.executorSteps} executor steps, ${state.consecutiveFailures} consecutive failures, combo: ${combo}.` }
       }
       if (verb === 'on') {
@@ -1227,6 +1258,7 @@ export default class Orchestrator extends Service {
       }
       if (verb === 'off') {
         this.pendingActivate.delete(session)
+        this.pendingCombo.delete(session)
         if (this.hasOpenTurn(session)) {
           this.pendingOff.add(session)
           return { kind: 'success', text: 'Deactivating the orchestrator from the next step.' }
