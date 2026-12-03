@@ -64,6 +64,8 @@ window.__ModuleLoader__.load({
     }
     const ROLES = ['planner', 'executor']
     const ROUTE_FIELDS = ['provider', 'model', 'effort']
+    /** The one shape every named combo must satisfy (default route keeps its own name). */
+    const COMBO_NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/
 
     const dictionaries = {
       zh: {
@@ -514,12 +516,11 @@ window.__ModuleLoader__.load({
       })
       if (needsRoutes) checkRoutes(values, '')
       for (const [name, combo] of Object.entries(combosOf(values))) {
-        if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(name) || name === 'orchestrator') {
+        if (!COMBO_NAME_RE.test(name) || name === 'orchestrator') {
           errors.push(`combos.${name}: ${t('errComboName')}`)
           continue
         }
-        const touched = ROLES.some(role => Object.values(combo[role]).some(value => value !== ''))
-        if (touched) checkRoutes(combo, `combos.${name}: `)
+        checkRoutes(combo, `combos.${name}: `)
       }
       for (const [key, limit] of Object.entries(LIMITS)) {
         const value = values[key]
@@ -551,7 +552,7 @@ window.__ModuleLoader__.load({
         }
       }
       for (const name of Object.keys(before)) {
-        if (!(name in after)) ops.push({ op: 'unset', path: ['combos', name] })
+        if (!Object.hasOwn(after, name)) ops.push({ op: 'unset', path: ['combos', name] })
       }
       for (const key of Object.keys(LIMITS)) put([key], next[key], accepted[key])
       return ops
@@ -967,6 +968,12 @@ window.__ModuleLoader__.load({
       const accepted = scopedPath === null ? globalDraft : applied(globalDraft, previousOverride)
       const editing = draft !== null
       const values = editing ? draft.values : accepted
+      // Named combos are global-only; the role editors and the footer follow
+      // the selected tab, falling back to an empty route for a combo removed
+      // by an edit elsewhere.
+      const activeRoutes = comboTab === 'orchestrator'
+        ? values
+        : (values.combos[comboTab] || { planner: routeOf(null, 'planner'), executor: routeOf(null, 'executor') })
       const usable = snapshot !== undefined && snapshot.status === 'ready'
       const writable = usable && snapshot.writable === true
       const disabled = !writable || saving
@@ -982,6 +989,8 @@ window.__ModuleLoader__.load({
       const selectScope = (next) => {
         setDraft(null)
         setNotice(null)
+        // Combos are global-only: a workspace edit has no named combo to show.
+        setComboTab('orchestrator')
         setScope(next)
         writeScopeChoice(next)
       }
@@ -1014,15 +1023,17 @@ window.__ModuleLoader__.load({
 
       const addCombo = () => {
         const name = newComboName.trim()
-        if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(name) || name === 'orchestrator') {
+        if (!COMBO_NAME_RE.test(name) || name === 'orchestrator') {
           setNotice({ kind: 'error', text: t('errComboName') })
           return
         }
-        if (name in combosOf(raw)) {
+        // Check the draft on screen, not the snapshot the page opened with;
+        // hasOwn keeps inherited keys such as `constructor` from colliding.
+        if (Object.hasOwn(combosOf(values), name)) {
           setNotice({ kind: 'error', text: t('errComboExists') })
           return
         }
-        edit(current => ({
+        edit(current => (Object.hasOwn(combosOf(current.values), name) ? current : {
           ...current,
           combos: {
             ...current.combos,
@@ -1139,15 +1150,14 @@ window.__ModuleLoader__.load({
                 'data-combo': 'orchestrator',
                 onClick: () => { setComboTab('orchestrator') },
               }, t('comboDefault')),
-              Object.keys(values.combos).map(name => h('button', {
-                key: name,
-                type: 'button',
-                style: comboTab === name ? Object.assign({}, S.button, S.scopeActive) : S.button,
-                disabled,
-                'data-combo': name,
-                onClick: () => { setComboTab(name) },
-              },
-                `orchestrator-${name}`,
+              Object.keys(values.combos).map(name => h('div', { key: name },
+                h('button', {
+                  type: 'button',
+                  style: comboTab === name ? Object.assign({}, S.button, S.scopeActive) : S.button,
+                  disabled,
+                  'data-combo': name,
+                  onClick: () => { setComboTab(name) },
+                }, `orchestrator-${name}`),
                 h('button', {
                   type: 'button',
                   style: S.button,
@@ -1180,7 +1190,7 @@ window.__ModuleLoader__.load({
         h(RoleSection, {
           role: 'planner',
           t,
-          values,
+          values: activeRoutes,
           groups: catalog.groups,
           catalogStatus: catalog.status,
           disabled,
@@ -1189,7 +1199,7 @@ window.__ModuleLoader__.load({
         h(RoleSection, {
           role: 'executor',
           t,
-          values,
+          values: activeRoutes,
           groups: catalog.groups,
           catalogStatus: catalog.status,
           disabled,
@@ -1264,7 +1274,7 @@ window.__ModuleLoader__.load({
           h('p', { style: notice && notice.kind === 'error' ? S.error : notice && notice.kind === 'saved' ? S.saved : S.status, role: 'status' },
             notice
               ? notice.text
-              : `${t('currentTitle')}: ${snapshot.value && snapshot.value.enabled === true ? '' : `${t('currentOff')} · `}${routeText(accepted.planner, t)} → ${routeText(accepted.executor, t)} · ${t('comboCurrent')}: ${comboTab === 'orchestrator' ? 'orchestrator' : `orchestrator-${comboTab}`}${scopedPath === null ? '' : ` · ${scopedPath}`}`),
+              : `${t('currentTitle')}: ${snapshot.value && snapshot.value.enabled === true ? '' : `${t('currentOff')} · `}${routeText(activeRoutes.planner, t)} → ${routeText(activeRoutes.executor, t)} · ${t('comboCurrent')}: ${comboTab === 'orchestrator' ? 'orchestrator' : `orchestrator-${comboTab}`}${scopedPath === null ? '' : ` · ${scopedPath}`}`),
           h('div', { style: S.actions },
             editing
               ? h('button', {
@@ -2672,8 +2682,9 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
         options.push({ name: 'orchestrator', model: 'orchestrator' })
       }
       for (const [name, combo] of Object.entries(normalized.combos)) {
-        if (name === 'orchestrator' || !/^[a-z0-9][a-z0-9-]{0,31}$/.test(name)) continue
-        if (routeReady(combo.planner) && routeReady(combo.executor)) {
+        if (name === 'orchestrator' || !COMBO_NAME_RE.test(name)) continue
+        // The host refuses to activate when both roles collapse to one route.
+        if (routeReady(combo.planner) && routeReady(combo.executor) && !sameRoute(combo.planner, combo.executor)) {
           options.push({ name, model: `orchestrator-${name}` })
         }
       }
@@ -2716,6 +2727,9 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
         ? effectiveSelection.model
         : 'orchestrator'
       const [comboChoice, setComboChoice] = useState(selectedModel)
+      // External /orchestrator on <combo> and session switches move the select
+      // too; a local choice survives re-renders until that value actually changes.
+      useEffect(() => { setComboChoice(selectedModel) }, [selectedModel])
       const [busy, setBusy] = useState(false)
       // Subagent sessions never see the switch: the loop is a top-level choice.
       const isSubagent = Boolean(
@@ -2793,7 +2807,7 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
         })
       const changeCombo = async (model) => {
         setComboChoice(model)
-        if (!checked || busy || locked) return
+        if (busy || locked) return
         if (!remoteSession || typeof remoteSession.selectModel !== 'function') {
           reportFailure(t('toggle.failed', { message: 'selectModel unavailable' }))
           return
@@ -2817,7 +2831,7 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
           'data-field': 'combo',
           'aria-label': t('comboCurrent'),
           disabled,
-          value: checked ? comboChoice : 'orchestrator',
+          value: comboChoice,
           onChange: event => { void changeCombo(event.target.value) },
         }, comboOptions.map(option => h('option', { key: option.model, value: option.model }, option.name === 'orchestrator' ? t('comboDefault') : option.name))))
     }
@@ -2982,7 +2996,7 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
         NS, ROW_KEY, VIRTUAL, ROLE_RECORD, PHASE_RECORD, LIMITS, DOCK_CSS, TOGGLE_CSS, dictionaries, normalize, combosOf, routeText, sameRoute, routeReady, validate, diffOps, planSteps, stepChips, stripMarkdownLine, cardOf, mutePhaseReplies, isTranscriptMutation, modelLabel, REASON_KEYS, clockOf, plannerTimelineDefinition, executorTimelineDefinition, finalTimelineDefinition, offTimelineDefinition, OffBoundaryCard, statusKeyOf, OrchestratorPhaseCard, FinalReplyCard, CardMarkdown,
         activityOf, sessionActivityOf, sessionTodosOf, selectionPartsOf, dockTaskBadgeOf, phaseOf, toolPairs, mutedSummaries, MUTED_LIMIT, MUTED_CHARS,
         effortIds, modelOf, createCatalog, scopedOf, overridesOf, applied, workspaceOps, leafAt, LEAF_PATHS, GLOBAL_SCOPE,
-        OrchestratorToggle, toggleTargetOf, comboOptionsOf,
+        OrchestratorToggle, toggleTargetOf, comboOptionsOf, COMBO_NAME_RE, FormBody, RoleSection,
       },
     }
   },

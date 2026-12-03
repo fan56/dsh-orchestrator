@@ -19,6 +19,9 @@ interface Mod {
     normalize: (value: unknown) => Draft
     combosOf?: (value: unknown) => Record<string, { planner: Route, executor: Route }>
     comboOptionsOf?: (values: unknown, catalog: unknown) => { name: string, model: string }[]
+    COMBO_NAME_RE?: RegExp
+    FormBody?: (props: { t: Translate, state: unknown, mutate?: (ops: unknown[], revision?: unknown) => Promise<boolean> }) => unknown
+    RoleSection?: (props: Record<string, unknown>) => unknown
     scopedOf: (value: unknown) => boolean
     overridesOf: (value: unknown) => Record<string, Record<string, unknown>>
     applied: (base: Draft, override: Record<string, unknown>) => Draft
@@ -113,16 +116,21 @@ const t: Translate = (key) => key
 
 let currentFakeState: unknown[] = []
 let fakeStateCursor = 0
+let currentFakeEffects: { deps: unknown[] | undefined, cleanup?: () => void }[] = []
+let fakeEffectCursor = 0
 
-/** Reset fake React state slots before rendering a stateful component across re-renders. */
+/** Reset fake React state/effect slots before rendering a stateful component across re-renders. */
 function resetFakeState() {
   currentFakeState = []
   fakeStateCursor = 0
+  currentFakeEffects = []
+  fakeEffectCursor = 0
 }
 
 /** Re-render one component starting at hook slot 0, preserving updated state across clicks. */
 function renderWithState<T>(render: () => T): T {
   fakeStateCursor = 0
+  fakeEffectCursor = 0
   return render()
 }
 
@@ -136,7 +144,21 @@ function loadClient(opts: { MarkdownText?: unknown } = {}): { mod: Mod, id: stri
     createElement: (type: unknown, props: Record<string, unknown> | null, ...children: unknown[]) => ({
       type, props: props ?? {}, children,
     }),
-    useEffect: () => {},
+    useEffect: (fn: () => (() => void) | void, deps?: unknown[]) => {
+      const idx = fakeEffectCursor
+      fakeEffectCursor += 1
+      const prev = currentFakeEffects[idx]
+      const changed = prev === undefined
+        || deps === undefined
+        || prev.deps === undefined
+        || deps.length !== prev.deps.length
+        || deps.some((dep, i) => !Object.is(dep, prev.deps![i]))
+      if (changed) {
+        prev?.cleanup?.()
+        const cleanup = fn()
+        currentFakeEffects[idx] = { deps, cleanup: typeof cleanup === 'function' ? cleanup : undefined }
+      }
+    },
     useMemo: (fn: () => unknown) => fn(),
     useState: (initial: unknown) => {
       const idx = fakeStateCursor
@@ -771,6 +793,154 @@ describe('model-menu toggle', () => {
     ;(activeSelect?.onChange as (event: { target: { value: string } }) => void)({ target: { value: 'orchestrator-glm' } })
     await new Promise(resolve => setImmediate(resolve))
     assert.deepEqual(on.selectModelCalls, [{ sessionId: 'combo-s2', provider: __test.VIRTUAL, model: 'orchestrator-glm' }])
+  })
+})
+
+describe('named combination editing in the config page and model-menu select', () => {
+  const formState = (value: Record<string, unknown>) => ({
+    status: 'ready',
+    writable: true,
+    revision: 1,
+    value: {
+      enabled: true,
+      workspaceScoped: false,
+      planner: route('p', 'strong'),
+      executor: route('p', 'cheap', 'low'),
+      ...value,
+    },
+  })
+  /** Render the settings page body and keep the same fake hook slots across re-renders. */
+  const renderPage = (value: Record<string, unknown>) => {
+    resetFakeState()
+    // FormBody is exported for tests: the row-page Component only wraps it in
+    // h(FormBody, …), which a fake createElement never expands into RoleSections.
+    const render = () => renderWithState(() => __test.FormBody?.({ t, state: formState(value), mutate: async () => true }))
+    const byType = (node: unknown, type: unknown): unknown[] => {
+      if (node === null || node === undefined || typeof node !== 'object') return []
+      if (Array.isArray(node)) return node.flatMap(child => byType(child, type))
+      const el = node as FakeElement
+      return [
+        ...(el.type === type ? [el] : []),
+        ...(Array.isArray(el.children) ? el.children.flatMap(child => byType(child, type)) : []),
+      ]
+    }
+    const byProp = (node: unknown, key: string): Record<string, unknown>[] => {
+      if (node === null || node === undefined || typeof node !== 'object') return []
+      if (Array.isArray(node)) return node.flatMap(child => byProp(child, key))
+      const el = node as FakeElement
+      return [
+        ...(key in (el.props ?? {}) ? [el.props as Record<string, unknown>] : []),
+        ...(Array.isArray(el.children) ? el.children.flatMap(child => byProp(child, key)) : []),
+      ]
+    }
+    return { render, byType, byProp }
+  }
+  const comboValue = { glm: { planner: route('g', 'g-strong', 'max'), executor: route('g', 'g-cheap', 'low') } }
+
+  it('editing a named tab passes that combo to both role sections and writes combos.<name> on route edits', () => {
+    const { render, byType, byProp } = renderPage({ combos: comboValue })
+    const initial = render()
+    const roleSections = byType(initial, __test.RoleSection) as { props: Record<string, unknown> }[]
+    assert.equal(roleSections.length, 2)
+    assert.deepEqual((roleSections[0].props.values as Record<string, unknown>).planner, route('p', 'strong'))
+    // Click the named combo tab, then re-render with the same hook slots.
+    const tab = byProp(initial, 'data-combo').find(p => p['data-combo'] === 'glm')
+    assert.ok(tab)
+    ;(tab['onClick'] as () => void)()
+    const switched = render()
+    const switchedRoles = byType(switched, __test.RoleSection) as { props: Record<string, unknown> }[]
+    assert.deepEqual((switchedRoles[0].props.values as Record<string, unknown>).planner, comboValue.glm.planner)
+    assert.deepEqual((switchedRoles[1].props.values as Record<string, unknown>).executor, comboValue.glm.executor)
+    // Editing a route on the named tab goes to combos.glm, not the top level.
+    const plannerSection = switchedRoles[0]
+    ;(plannerSection.props.onRoute as (role: string, field: string, value: string) => void)('planner', 'model', 'g-new')
+    const edited = render()
+    const editedRoles = byType(edited, __test.RoleSection) as { props: Record<string, unknown> }[]
+    assert.equal(((editedRoles[0].props.values as Record<string, unknown>).planner as Route).model, 'g-new')
+  })
+
+  it('switching to a workspace scope resets the combo tab to the default', () => {
+    const { render, byType, byProp } = renderPage({
+      workspaceScoped: true,
+      combos: comboValue,
+      workspaces: { '/w': { executor: { model: 'w-cheap' } } },
+    })
+    const initial = render()
+    const tab = byProp(initial, 'data-combo').find(p => p['data-combo'] === 'glm')
+    assert.ok(tab)
+    ;(tab['onClick'] as () => void)()
+    const comboRoles = byType(render(), __test.RoleSection) as { props: Record<string, unknown> }[]
+    assert.deepEqual((comboRoles[0].props.values as Record<string, unknown>).planner, comboValue.glm.planner)
+    const scopeBtn = byProp(initial, 'data-scope-path').find(p => p['data-scope-path'] === '/w')
+    assert.ok(scopeBtn)
+    ;(scopeBtn['onClick'] as () => void)()
+    const scoped = render()
+    const roles = byType(scoped, __test.RoleSection) as { props: Record<string, unknown> }[]
+    // Back on the default tab: planner route is the global one, not the combo's.
+    assert.deepEqual((roles[0].props.values as Record<string, unknown>).planner, route('p', 'strong'))
+    assert.equal(byProp(scoped, 'data-combo').length, 0)
+  })
+
+  it('selecting a combo while OFF enables it, and an external selection change follows the select value', async () => {
+    const config = {
+      getSnapshot: () => ({
+        status: 'ready', writable: true, revision: 1,
+        value: {
+          planner: { provider: 'p', model: 'strong', effort: '' },
+          executor: { provider: 'p', model: 'cheap', effort: '' },
+          combos: comboValue,
+        },
+      }),
+    }
+    const groups = [{ id: 'p', name: 'p', models: [{ id: 'strong', name: 'strong' }, { id: 'cheap', name: 'cheap' }, { id: 'g-strong', name: 'g-strong' }, { id: 'g-cheap', name: 'g-cheap' }] }]
+    resetFakeState()
+    const { ctx, registrations, selectModelCalls } = fakeContext({ configForms: { get: () => config }, catalogGroups: groups })
+    mod.apply(ctx)
+    await new Promise(resolve => setImmediate(resolve))
+    const entry = registrations.find(item => item.options.name === 'conversation.input.model.options')
+    const projections = { modelSelection: { next: { provider: 'p', model: 'strong' } }, orchestrator: null }
+    const props = {
+      t, sessionId: 's-ext',
+      useProjection: (name: string) => (name === 'modelSelection' ? projections.modelSelection : projections.orchestrator),
+    }
+    const render = () => renderWithState(() => (entry?.Component as (p: unknown) => unknown)(props))
+    const first = render()
+    const comboSelect = propsOf(first, 'dsh-orc-toggleCombo')[0]
+    assert.ok(comboSelect)
+    assert.equal(comboSelect.value, 'orchestrator')
+    ;(comboSelect.onChange as (e: { target: { value: string } }) => void)({ target: { value: 'orchestrator-glm' } })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(selectModelCalls, [{ sessionId: 's-ext', provider: __test.VIRTUAL, model: 'orchestrator-glm' }])
+    // External selection changes to the named combo: the select follows on re-render
+    // (fake useEffect applies the deps change to comboChoice).
+    projections.modelSelection = { next: { provider: __test.VIRTUAL, model: 'orchestrator-glm' } }
+    const next = render()
+    const nextSelect = propsOf(next, 'dsh-orc-toggleCombo')[0]
+    assert.equal(nextSelect.value, 'orchestrator-glm')
+  })
+
+  it('addCombo constructor is not a prototype collision and comboOptionsOf excludes same-route combos', () => {
+    const { render, byProp } = renderPage({ combos: {} })
+    const initial = render()
+    const input = byProp(initial, 'data-field').find(p => p['data-field'] === 'comboNew')
+    assert.ok(input)
+    ;(input['onChange'] as (e: { target: { value: string } }) => void)({ target: { value: 'constructor' } })
+    const added = render()
+    const addBtn = byProp(added, 'data-action').find(p => p['data-action'] === 'comboNew')
+    assert.ok(addBtn)
+    ;(addBtn['onClick'] as () => void)()
+    const after = render()
+    assert.ok(byProp(after, 'data-combo').some(p => p['data-combo'] === 'constructor'), 'constructor should be addable as a real combo')
+    const options = __test.comboOptionsOf?.({
+      planner: route('p', 'strong'),
+      executor: route('p', 'cheap'),
+      combos: {
+        same: { planner: route('p', 'm'), executor: route('p', 'm') },
+        ok: { planner: route('p', 'a'), executor: route('p', 'b') },
+      },
+    }, null)
+    // `same` is excluded (planner === executor); the ready default stays first.
+    assert.deepEqual(options?.map(o => o.model), ['orchestrator', 'orchestrator-ok'])
   })
 })
 
