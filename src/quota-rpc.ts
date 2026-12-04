@@ -192,8 +192,13 @@ export class QuotaService {
           : (isChinaRoute(route, baseURL) ? 'https://www.minimax.cn' : 'https://www.minimax.io') + '/v1/token_plan/remains'
 
       const controller = new AbortController()
+      // NOT unref'd: this timer is the only thing that settles the awaited
+      // fetch/json promise below. An unref'd timer lets the event loop drain
+      // while the promise is still pending — node:test then fails the whole
+      // file with "Promise resolution is still pending but the event loop has
+      // already resolved" (CI run #18, Linux). The cost of keeping it
+      // referenced is at most one timeout tick of process lifetime.
       const timer = setTimeout(() => controller.abort(), this.options.timeoutMs ?? FETCH_TIMEOUT_MS)
-      timer.unref?.()
       let body: unknown
       try {
         const response = await this.fetchImpl(url, {
