@@ -359,9 +359,15 @@ async function mountRealSessionOrchestrator(
   const commands = new Map<string, (inv: { agent: unknown, rawInput: string, signal?: AbortSignal }) => Promise<unknown>>()
   const sessionsFiber = ctx.plugin(SessionStore)
   const projFiber = ctx.plugin(SessionProjectionRegistry)
+  // Capture the registered prompt sections so a test can render the exact text
+  // a step would run with — the host assembles them once, before `pre-step`.
+  const sections = new Map<string, { name: string, text: (context: { agent: unknown }) => string }>()
   ctx.provide('systemPrompt', {
     getSectionOrder: () => 100,
-    section: () => {},
+    section: (section: { name: string, text: (context: { agent: unknown }) => string }) => {
+      sections.set(section.name, section)
+      return () => {}
+    },
   } as never)
   ctx.provide('tools', {
     register: (tool: { name: string, execute: (args: unknown, exec: unknown) => Promise<unknown> }) => { tools.set(tool.name, tool) },
@@ -398,6 +404,8 @@ async function mountRealSessionOrchestrator(
     agents,
     tools,
     commands,
+    /** Render `orchestrator:role` exactly as `systemPrompt.assemble()` would. */
+    roleSectionText: (agent: unknown) => sections.get('orchestrator:role')?.text({ agent }) ?? '',
     setOpenTurn: (seq: number | null) => { openTurnStartSeq = seq },
     dispose: async () => {
       await orcFiber.dispose()
@@ -1761,7 +1769,8 @@ test('goal round enters as a planner turn after the guard stood down', async () 
   try {
     env.ctx.provide('goals', { get: () => ({ phase: 'active', activation: 'armed' }) } as never)
     const { session, agent } = await activateReal(env, 's-goal-round-planner')
-    await planAndReview(env, agent)
+    const previousPlan = '# PREVIOUS PLAN\n\n## Steps\n1. Ship it'
+    await planAndReview(env, agent, previousPlan)
 
     // 1. The planner ends the review round with a bare reply. The guard must
     //    stand down (the driver owns continuation) WITHOUT writing `done`:
@@ -1779,6 +1788,15 @@ test('goal round enters as a planner turn after the guard stood down', async () 
     assert.notEqual(afterStop.activeCard, null, 'the phase card stays open for the incoming goal round')
     assert.equal(afterStop.role, 'planner')
     assert.equal(roleRecordsOf(session).filter(r => r.data.reason === 'done').length, 0, 'no done was written')
+
+    // 1b. What the goal round's step 1 actually runs with. The host assembles
+    //     the system prompt BEFORE `agent/pre-step` and never recomputes it, so
+    //     rendering here (before `preStep` runs) is the real step-1 text: the
+    //     previous round's REVIEW prompt, still carrying its plan.
+    const stepOne = env.roleSectionText(agent)
+    assert.match(stepOne, /## Current plan/, 'step 1 reopens the previous plan')
+    assert.ok(stepOne.includes(previousPlan), 'step 1 renders the previous plan text')
+    assert.doesNotMatch(stepOne, /## Requirement audit \(first pass\)/, 'step 1 is not the first pass')
 
     // 2. The driver then follows up with a goal-round message. It must be
     //    admitted as a planner turn (a fresh user turn), not silently dropped:
@@ -1811,6 +1829,14 @@ test('goal round enters as a planner turn after the guard stood down', async () 
     assert.equal(added[0].data.role, 'planner')
     assert.equal(added[0].data.reason, 'user')
     assert.notEqual(env.orchestrator.state(session).activeCard, null, 'the planner card is open for the goal round')
+
+    // 3. From step 2 the same goal round plans afresh: the committed user turn
+    //    drops the plan (plan null, reviewRound 0), so the assembled prompt
+    //    flips to the first-pass audit with no trace of the previous plan.
+    const stepTwo = env.roleSectionText(agent)
+    assert.match(stepTwo, /## Requirement audit \(first pass\)/, 'step 2 is a first pass')
+    assert.ok(!stepTwo.includes(previousPlan), 'step 2 no longer carries the previous plan')
+    assert.doesNotMatch(stepTwo, /## Current plan/)
   } finally {
     await env.dispose()
   }

@@ -1274,10 +1274,13 @@ export default class Orchestrator extends Service {
     const values = this.values(session, undefined, agent.model.current())
     // A `goal` message is an automatic continuation the host's
     // `goal-round-driver` queued with `agent.followup()`, not a user reply — but
-    // for this loop it starts a round the same way a user turn does: the
-    // planner re-reviews and hands back. Recording it as anything else leaves
-    // the step running under whatever role the previous round ended in, which
-    // is a read-only planner once the guard has stood down.
+    // for this loop it starts a round the same way a user turn does. Recording
+    // it as anything else leaves the step running under whatever role the
+    // previous round ended in, which is a read-only planner once the guard has
+    // stood down. The system prompt is assembled before this `pre-step` runs
+    // and is not recomputed afterwards, so the goal round's own step 1 still
+    // renders the previous round's review prompt with its plan; from step 2 the
+    // fresh user turn (plan null, reviewRound 0) flips it to a first pass.
     if (messages.some(message => message.source.kind === 'user' || message.source.kind === 'goal')) {
       const planner = routeOf(values.planner)
       // Without a planner route the loop cannot continue: leave it inactive

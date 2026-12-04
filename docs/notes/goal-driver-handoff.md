@@ -149,10 +149,12 @@ if (goal.roundsStarted >= goal.maxGoalRounds) {
 **修法（0.6.0 最终版）。** 两处各一行，缺一不可：
 
 - (a) `driverOwnsContinuation` 时 guard 块**直接 `return`**，不写 `done`。`reason` 停在 `review`，`activeCard` 保持打开。(a) 单独不够：goal round 进来仍是 zombie。
-- (b) `atStepStart` 的判断加 `|| message.source.kind === 'goal'`，并把 `session/event` 里触发 `flushPendingUserRole` 的条件也加上 `'goal'`。goal round 走 `pendingUserRole { role: 'planner', reason: 'user' }` → planner 复审 → handoff 继续。
+- (b) `atStepStart` 的判断加 `|| message.source.kind === 'goal'`，并把 `session/event` 里触发 `flushPendingUserRole` 的条件也加上 `'goal'`。goal round 走 `pendingUserRole { role: 'planner', reason: 'user' }` → 落 `user/message` 时 `plan: null`、`reviewRound: 0`、`sessionTodos` 清空 → 第 2 步起 first-pass 重新规划 → handoff 继续。
+
+**时序：第 1 步仍是复审，第 2 步起才 first-pass。** `systemPrompt.assemble()`（`dsh-agent-loop` `agent.ts:300`）在 `agent/pre-step`（`agent.ts:302`）**之前**把 `section.text(context)` 一次性求值（`dsh-system-prompt` `index.ts:669`），之后 `refreshContext` 从不重算 sections。所以 `atStepStart` 里刚设好的 `pendingUserRole` 影响不到本步的系统提示：goal round 的第 1 步带着上一轮非空的 `plan` 与旧 `reviewRound`，按**复审**提示运行；`user/message` 落地、`flushPendingUserRole` 提交 `plan: null` 之后，第 2 步才翻成 first-pass。结果是对的（第 2 步自纠），措辞已按此对齐（`src/prompts.ts:84`、`src/index.ts:1275`）。
 
 **代价（已知且接受）。** goal round 等价于用户插话：`resetActivity` 触发、`reviewRound` 归零。语义上可接受——goal round 本来就是新一轮。
 
-**为什么会漏。** proof 的 A1 只断言到 `turn-stopping`，没有把 goal round 送进 `pre-step`。`source.kind = 'goal'` 完全可以用现有测试桩模拟，这不是「driver 不可测」的问题，是断言范围的问题。现在 `orchestrator.test.ts` 里 `goal round enters as a planner turn after the guard stood down` 这条用例专门覆盖这条链路。
+**为什么会漏。** proof 的 A1 只断言到 `turn-stopping`，没有把 goal round 送进 `pre-step`。`source.kind = 'goal'` 完全可以用现有测试桩模拟，这不是「driver 不可测」的问题，是断言范围的问题。现在 `orchestrator.test.ts` 里 `goal round enters as a planner turn after the guard stood down` 这条用例专门覆盖这条链路，并按真实时序分别断言第 1 步（复审提示）与第 2 步（first-pass）。
 
-**顺带一个 prompt 修正。** `src/prompts.ts` 原来在 armed 时写「a plain reply now would be dropped」。0.6.0 之前 guard 确实会丢弃它（steer 回 executor）；修好之后 plain reply 是「结束本轮，下一轮 goal round 从 planner 自己的复审开始」。措辞已同步改掉，否则 planner 每轮都会被这句误导。
+**顺带一个 prompt 修正。** `src/prompts.ts` 原来在 armed 时写「a plain reply now would be dropped」。0.6.0 之前 guard 确实会丢弃它（steer 回 executor）；修好之后 plain reply 是「结束本轮，下一轮 goal round 的第 1 步仍以复审提示跑上一份计划，第 2 步起重新规划」。措辞已同步改掉，否则 planner 每轮都会被这句误导。
