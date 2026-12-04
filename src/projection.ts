@@ -94,6 +94,7 @@ const roleUnitStateObject = z.object({
   turnSteps: z.number().int().nonnegative(),
   bashCallIds: z.array(z.string()),
   lastStepText: z.string(),
+  lastStepAsked: z.boolean(),
   switches: z.number().int().nonnegative(),
   activity: activitySchema,
   phase: activitySchema,
@@ -434,6 +435,7 @@ export function nextReviewRound(state: RoleUnitState): number {
 export const orchestratorViewSchema = roleUnitStateObject.omit({
   bashCallIds: true,
   lastStepText: true,
+  lastStepAsked: true,
 }) as unknown as ZodType<OrchestratorView>
 
 /**
@@ -492,7 +494,7 @@ function sameView(left: OrchestratorView, right: OrchestratorView): boolean {
 export function orchestratorView(state: RoleUnitState): OrchestratorView {
   const cached = viewCache.get(state)
   if (cached !== undefined) return cached
-  const { bashCallIds: _hostOnly, lastStepText: _stepText, ...view } = state
+  const { bashCallIds: _hostOnly, lastStepText: _stepText, lastStepAsked: _asked, ...view } = state
   const reused = lastView !== undefined && sameView(lastView, view) ? lastView : view
   viewCache.set(state, reused)
   lastView = reused
@@ -510,7 +512,10 @@ export const roleProjectionDefinition = {
   // row failed the WHOLE session projection on the next cold read. v8 rows may
   // already carry such state and cannot be repaired in place, so they are
   // discarded and the log is replayed.
-  stateVersion: 9,
+  // 9 → 10: `lastStepAsked` joined the state (0.5.2 stop guards). A v9 row
+  // lacks the field, fails the new schema, and is discarded; the replay
+  // recomputes it from the step's `ask_user_question` calls.
+  stateVersion: 10,
   stateSchema: roleUnitStateSchema,
   /**
    * Publish the fold to the client. Without `wire` the unit is host-only: the
@@ -536,6 +541,7 @@ export const roleProjectionDefinition = {
     turnSteps: 0,
     bashCallIds: [],
     lastStepText: '',
+    lastStepAsked: false,
     switches: 0,
     history: [],
     activity: emptyActivity(),
@@ -599,6 +605,7 @@ export const roleProjectionDefinition = {
         turnSteps: resetActivity ? 0 : state.turnSteps,
         bashCallIds: [],
         lastStepText: '',
+        lastStepAsked: false,
         switches,
         history,
         activity: resetActivity ? emptyActivity() : state.activity,
@@ -640,7 +647,7 @@ export const roleProjectionDefinition = {
         if (state.role === null) return state
         const sessionSteps = state.sessionSteps + 1
         if (state.role !== 'executor') {
-          return { ...state, sessionSteps, lastStepText: '' }
+          return { ...state, sessionSteps, lastStepText: '', lastStepAsked: false }
         }
         const sessionTodos = activateFirstPendingTodo(state.sessionTodos)
         const activeCard = state.activeCard !== null
@@ -657,6 +664,7 @@ export const roleProjectionDefinition = {
           sessionTodos,
           bashCallIds: [],
           lastStepText: '',
+          lastStepAsked: false,
           activeCard,
         }
       }
@@ -667,6 +675,9 @@ export const roleProjectionDefinition = {
         const append = isAppendOp(event)
         let activeCard = state.activeCard
         let sessionTodos = state.sessionTodos
+        if (append && event.data.name === 'ask_user_question' && state.role === 'planner') {
+          state = { ...state, lastStepAsked: true }
+        }
         if (append) {
           const parsedTodoList = event.data.name === 'todo_write'
             ? (() => {

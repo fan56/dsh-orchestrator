@@ -94,7 +94,12 @@ export const PLANNER_ALLOWED: ReadonlyMap<string, PlannerToolCheck | undefined> 
   ['session_event_trace', undefined],
   ['list_agents', undefined],
   ['list_subagent_models', undefined],
+  // Goal lifecycle: the planner owns the session goal (the loop's completion
+  // signal). `create` and `update` are the planner's alone; the executor never
+  // touches the goal, it reports and the planner decides.
   ['get_goal', undefined],
+  ['create_goal', undefined],
+  ['update_goal', undefined],
   ['wait_agent', undefined],
   ['job_list', undefined],
   ['job_output', undefined],
@@ -136,8 +141,8 @@ export const PLANNER_DENIED_GROUPS: readonly PlannerDenialGroup[] = [
     tools: ['subagent', 'subagent_fork', 'use_agent', 'ask_agent', 'send_message', 'interrupt_agent', 'team_task_create', 'team_task_update'],
   },
   {
-    why: 'schedules later execution or changes settings and goals',
-    tools: ['plugin_manager', 'create_goal', 'update_goal', 'cron_create', 'cron_delete', 'cron_report', 'schedule_create', 'schedule_edit', 'job_kill'],
+    why: 'schedules later execution or changes settings',
+    tools: ['plugin_manager', 'cron_create', 'cron_delete', 'cron_report', 'schedule_create', 'schedule_edit', 'job_kill'],
   },
   {
     why: 'dispatches arbitrary MCP tools (one generic dispatcher cannot be classified as read-only)',
@@ -174,8 +179,13 @@ export function plannerDenialReason(name: string, args?: unknown): string | unde
  * Tools only the planner may use to reach the user. The executor works for the
  * planner: every question, clarification or report goes into its final message
  * (a no-tool-call stop), never into a direct user-facing channel.
+ *
+ * `create_goal` / `update_goal` join it for the same reason: the session goal
+ * is the loop's completion contract, agreed with the user by the planner. An
+ * executor that could mark the goal complete would sign off its own work
+ * without a review.
  */
-export const EXECUTOR_DENIED: readonly string[] = ['ask_user_question']
+export const EXECUTOR_DENIED: readonly string[] = ['ask_user_question', 'create_goal', 'update_goal']
 
 /**
  * Why `name` is denied for the executor, or undefined. Pure like

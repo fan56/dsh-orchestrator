@@ -40,8 +40,9 @@ import type { ConfigValues, RouteValues } from './workspace.js'
 import { PHASE_RECORD, PLAN_MAX_CHARS, ROLE_RECORD, SUMMARY_MAX_CHARS } from './types.js'
 import type { Role, RoleEvent, RoleSelection, RoleUnitState } from './types.js'
 import { BUILTIN_SKILLS } from './builtin-skills.js'
-import type { BuiltinSkill } from './builtin-skills.js'
 import { NOTICES, executorSection, plannerSection } from './prompts.js'
+import { allTodosCompleted, hasInlineQuestions, looksDelivered } from './guards.js'
+import type {} from '@deepseek-ai/dsh-goal'
 import { executorDenialReason, plannerDenialReason } from './policy.js'
 import { gitInspectTool } from './git-inspect.js'
 import type { AskUserQuestionAnswerItem, AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
@@ -89,6 +90,14 @@ export const HANDOFF = 'orchestrator_handoff'
 const BUILTIN_PLANNER_SKILLS = ['grill-me', 'grill-with-docs', 'grilling', 'domain-modeling', 'wayfinder'] as const
 /** The proof gate skill, injected for the executor when the plan demands proof. */
 const PROOF_SKILL = 'proof-it-works' as const
+/**
+ * The bundled skills the loop may inject at all. Every other bundled skill
+ * (`research`, `prototype`) is reachable by name through the package but must
+ * not be pulled in by dependency chasing: both tell the reader to dispatch a
+ * background agent, which the planner cannot do, so injecting them into the
+ * planner would only add dead instructions.
+ */
+const PLANNER_INJECTABLE: ReadonlySet<string> = new Set([...BUILTIN_PLANNER_SKILLS, PROOF_SKILL])
 
 /** Package root (works from src/ at dev time and lib/ when installed). */
 const PACKAGE_ROOT = (() => {
@@ -124,9 +133,33 @@ function stripFrontmatter(raw: string): string {
   return raw
 }
 
-/** Load a vendored skill's body (frontmatter stripped) from the package's `skills/` tree. */
-function builtinSkillContent(skill: BuiltinSkill): string {
-  return stripFrontmatter(readFileSync(join(PACKAGE_ROOT, skill.contentPath), 'utf8'))
+/** The body of one bundled skill, or undefined when the package lacks it. */
+interface BuiltinBody {
+  readonly name: string
+  readonly content: string
+  readonly resourceBase: { kind: 'directory', path: string }
+}
+
+/**
+ * Read a bundled skill straight from the package's `skills/` tree.
+ *
+ * This is the ONLY source for the loop's own skills: they are not registered
+ * with the skills service, so a user's same-named copy under `~/.agents/skills`
+ * can never shadow (or be shadowed by) the text the loop was built against.
+ * A missing file is not fatal — the injection is simply skipped.
+ */
+function readBuiltin(name: string): BuiltinBody | undefined {
+  const skill = BUILTIN_SKILLS.find(entry => entry.name === name)
+  if (skill === undefined) return undefined
+  try {
+    return {
+      name: skill.name,
+      content: stripFrontmatter(readFileSync(join(PACKAGE_ROOT, skill.contentPath), 'utf8')),
+      resourceBase: { kind: 'directory', path: join(PACKAGE_ROOT, dirname(skill.contentPath)) },
+    }
+  } catch {
+    return undefined
+  }
 }
 
 /** One skill injection: the canonical `<skill_content>` block as instructions context. */
@@ -243,6 +276,13 @@ export function describeOrchestratorError(phase: string, error: unknown): string
 
 /** Upper bound on proxy-injected skills (direct + transitive) per step. */
 const MAX_SKILL_INJECTIONS = 12
+
+/** Can this user skill body be injected at all? (Built-ins skip this check.) */
+function isInvocable(skill: unknown): boolean {
+  if (typeof skill !== 'object' || skill === null) return false
+  const invocation = (skill as { invocation?: { userInvocable?: boolean, modelInvocable?: boolean } }).invocation
+  return invocation?.userInvocable === true || invocation?.modelInvocable === true
+}
 
 /** Auxiliary requests keep the planner route: larger window, strongest model. */
 const PLANNER_PURPOSES: ReadonlySet<string> = new Set(['session-title', 'compaction'])
@@ -437,6 +477,19 @@ export default class Orchestrator extends Service {
   private readonly comboOfSession = new WeakMap<Session, string>()
   /** Combo switch requested mid-turn while ON: applied at the next accepted pre-step (no off/activate churn). */
   private readonly pendingCombo = new WeakMap<Session, string>()
+  /**
+   * Sessions whose loop already auto-resumed once after a review-round reply
+   * that was neither a handoff nor a delivery. One resume per turn: if the
+   * resumed round still ends silently, that is the user's call, not a ping-pong.
+   * Cleared by a user message (`flushPendingUserRole`) and by `off()`.
+   */
+  private readonly autoResumedOnce = new WeakSet<Session>()
+  /**
+   * Sessions already sent back for writing questions into the reply body.
+   * One interception per turn, for the same reason: the second violation is
+   * reported instead of looping.
+   */
+  private readonly resumedForQuestions = new WeakSet<Session>()
   /** Latest async/hook error queued to surface at the next step boundary. */
   private readonly pendingErrors = new WeakMap<Session, string>()
   /** Last error surfaced into a session, preventing identical per-step notice spam. */
@@ -587,6 +640,7 @@ export default class Orchestrator extends Service {
             maxReviewRounds: this.values(session, undefined, current).maxReviewRounds,
             interrupted: state.reason === 'user' && state.prev === 'executor',
             planTruncated: state.planTruncated === true,
+            goalActive: this.goalPhaseOf(context.agent) === 'active',
           })
         }
         if (state.role === 'executor' && state.plan !== null) {
@@ -718,12 +772,66 @@ export default class Orchestrator extends Service {
           return
         }
 
-        // Planner finished the turn: emit the completion card carrying the
-        // final summary and the turn's total activity counts. Without a plan
-        // the planner answered directly, so the card is flagged `direct` and
-        // its summary is the reply itself — the client shows it as the final
-        // card instead of folding a one-shot answer into the Planner card.
+        // Planner finished the turn. Two guards run before the completion card,
+        // because a reply with no tool call is the loop's ONLY "end of round"
+        // signal — and the two ways a planner ends a round by accident are:
+        //   1. it wrote its questions into the body instead of asking them;
+        //   2. it concluded "review passed" mid-plan and just stopped.
         if (state.role === 'planner' && state.reason !== 'done' && state.activeCard !== null) {
+          // Guard 1: questions in prose, none through the tool. Send the same
+          // planner round back once so the ask actually reaches the user.
+          const askingReasons: ReadonlySet<RoleEvent['reason']> = new Set(['review', 'progress', 'tool-failures', 'activate', 'user'])
+          if (hasInlineQuestions(state.lastStepText)
+            && !state.lastStepAsked
+            && askingReasons.has(state.reason)
+            && !this.resumedForQuestions.has(session)) {
+            this.resumedForQuestions.add(session)
+            this.transition(session, 'planner', state.reason, {
+              plan: state.plan,
+              notes: state.notes,
+              selection: state.selection,
+            })
+            agent.steer(notice(NOTICES.interceptQuestions))
+            return
+          }
+
+          // Guard 2: a review-phase return (or a progress / failure return) that
+          // ends with neither a handoff nor a delivery, while the plan still has
+          // unfinished todos and no goal has been marked complete. Undo the
+          // stop once: route back to the executor and let the plan continue.
+          const resumableReasons: ReadonlySet<RoleEvent['reason']> = new Set(['review', 'progress', 'tool-failures'])
+          // An ACTIVE goal outranks the reply's wording: the loop keeps going
+          // until the planner marks it complete. A complete / paused / blocked
+          // goal — or none at all — leaves the plan-only rules in charge, so a
+          // goal a human paused never traps the loop.
+          const goalActive = this.goalPhaseOf(agent) === 'active'
+          const unfinished = goalActive
+            || (!looksDelivered(state.lastStepText) && !allTodosCompleted(state.sessionTodos))
+          const maxRounds = limit(values.maxReviewRounds, 1, 10)
+          if (resumableReasons.has(state.reason)
+            && unfinished
+            && state.reviewRound < maxRounds
+            && !this.autoResumedOnce.has(session)) {
+            const executor = routeOf(values.executor)
+            if (executor !== undefined) {
+              this.autoResumedOnce.add(session)
+              this.transition(session, 'executor', 'handoff', {
+                plan: state.plan,
+                notes: state.notes,
+                selection: executor,
+                ...(state.planTruncated === true ? { planTruncated: true } : {}),
+              })
+              this.adapter.setRole(session, 'executor', this.routesOf(values))
+              agent.steer(notice(NOTICES.resume))
+              return
+            }
+          }
+
+          // Emit the completion card carrying the final summary and the turn's
+          // total activity counts. Without a plan the planner answered directly,
+          // so the card is flagged `direct` and its summary is the reply itself
+          // — the client shows it as the final card instead of folding a
+          // one-shot answer into the Planner card.
           const summary = formatSummary(state.lastStepText)
           this.transition(session, 'planner', 'done', {
             ...(state.plan === null ? { direct: true as const } : {}),
@@ -848,39 +956,11 @@ export default class Orchestrator extends Service {
 
     ctx.llm.registerAdapter([ROUTE], this.adapter)
 
-    // Register the bundled skills as runtime skills so the loop never depends
-    // on the user's `~/.agents/skills`. `register()` accepts no rank: the
-    // registry orders same-name duplicates by provider registration order, so
-    // user-directory copies registered earlier still win.
-    // `ctx.inject` is asynchronous: when no skills service exists the callback
-    // never fires, so no registration (and no error) happens.
-    ctx.inject(['skills'], (skillsCtx) => {
-      const skills = skillsCtx.get('skills')
-      if (skills === undefined) {
-        skillsCtx.logger.info('dsh-orchestrator: no skills service; bundled skills not registered')
-        return
-      }
-      for (const builtin of BUILTIN_SKILLS) {
-        try {
-          skills.register({
-            name: builtin.name,
-            description: builtin.description,
-            source: name,
-            content: builtinSkillContent(builtin),
-            resourceBase: { kind: 'directory', path: join(PACKAGE_ROOT, dirname(builtin.contentPath)) },
-            // Upstream marks these `disable-model-invocation`; the loop needs
-            // both roles to load them through the `skill` tool.
-            invocation: { modelInvocable: true, userInvocable: true },
-            provider: name,
-          })
-        } catch (error: unknown) {
-          ctx.logger.warn('dsh-orchestrator: registering skill %s failed: %o', builtin.name, error)
-        }
-      }
-      // Positive proof for the boot log: fires only when the loop above ran
-      // to completion, so its absence means registration never happened.
-      skillsCtx.logger.info('dsh-orchestrator: registered %d bundled skills', BUILTIN_SKILLS.length)
-    })
+    // The bundled skills are NOT registered with the skills service: they are
+    // the loop's own material, injected straight from the package at the steps
+    // that need them (`injectSkills`). Registering them made every one of them
+    // visible and callable in the user's `/skill` list, which is not what they
+    // are for — and it let a same-named user copy shadow the loop's text.
 
     ctx.inject(['commands'], (commandCtx) => {
       commandCtx.commands.register({
@@ -1021,6 +1101,27 @@ export default class Orchestrator extends Service {
     return { kind: 'success', text: `Orchestrator config saved:\n${result.summary.map(l => `  ${l}`).join('\n')}\nTakes effect at the next role switch (a new turn, a handoff or a review); /orchestrator on, or pick "Orchestrator" in the model picker.` }
   }
 
+  /**
+   * Goal phase of this session, or `undefined` when there is no goal (or the
+   * goal service / agent is unavailable). Only `'active'` blocks the loop from
+   * closing: a `paused` or `blocked` goal is a human decision, and treating it
+   * as unfinished would trap the loop forever.
+   *
+   * `ctx.goals.get()` requires the registry's exact live agent, so this is
+   * called from a hook that already holds one, and any failure degrades to
+   * "no goal" rather than breaking the turn stop.
+   */
+  private goalPhaseOf(agent: Agent): 'active' | 'paused' | 'blocked' | 'complete' | undefined {
+    try {
+      const goals = this.ctx.get('goals')
+      if (goals === undefined) return undefined
+      return goals.get(agent)?.phase
+    } catch (error: unknown) {
+      this.ctx.logger.warn('dsh-orchestrator: reading the session goal failed: %o', error)
+      return undefined
+    }
+  }
+
   /** Current role state of a session (projection fold). */
   state(session: Session): RoleUnitState {
     if (this.handle === undefined) {
@@ -1044,6 +1145,9 @@ export default class Orchestrator extends Service {
   private flushPendingUserRole(session: Session): void {
     const pending = this.pendingUserRole.get(session)
     if (pending === undefined) return
+    // A new user turn is a fresh intent: the per-turn stop guards re-arm.
+    this.autoResumedOnce.delete(session)
+    this.resumedForQuestions.delete(session)
     this.pendingUserRole.delete(session)
     const state = this.state(session)
     if (state.role === 'planner' && state.activeCard !== null) {
@@ -1183,8 +1287,10 @@ export default class Orchestrator extends Service {
     const hasUser = messages.some(m => m.source.kind === 'user')
     const hasUserOrSteering = hasUser || messages.some(m => (m.source.kind as string) === 'steering')
     if (!hasUserOrSteering) return decision
+    // The skills service is optional: the loop's OWN skills come from the
+    // package, so a profile without a skills service still gets them. Only the
+    // user-skill paths below need it, and they degrade to "no user skills".
     const skills = this.ctx.get('skills')
-    if (skills === undefined) return decision
 
     try {
       const wd = this.ctx.get('workingDirectory')
@@ -1218,8 +1324,10 @@ export default class Orchestrator extends Service {
         }
         // Review pass: the planner re-checks the proof gate with the same skill.
         if (proofRequired) enqueue(PROOF_SKILL)
-        // Mention-based injection of user-only skills (planner only).
-        const listed = await skills.list(lookup)
+        // Mention-based injection of user-only skills (planner only). Built-in
+        // names are always resolved from the package, so a user copy of
+        // `grilling` cannot replace the loop's own text.
+        const listed = skills === undefined ? [] : await skills.list(lookup)
         if (signal.aborted) return decision
         const userOnlyNames = listed
           .filter(s => !s.invocation.modelInvocable && s.invocation.userInvocable)
@@ -1243,15 +1351,24 @@ export default class Orchestrator extends Service {
         const skillName = queue.shift()!
         if (visited.has(skillName) || alreadyInjected.has(skillName)) continue
         visited.add(skillName)
-        const skill = await skills.get(skillName, lookup)
+        // Built-in names never touch the skills service: the package is the
+        // only source, whatever the profile happens to have installed.
+        const builtin = readBuiltin(skillName)
+        const skill = builtin !== undefined
+          ? { name: builtin.name, content: builtin.content, provider: name, resourceBase: builtin.resourceBase }
+          : (skills === undefined ? undefined : await skills.get(skillName, lookup))
         if (signal.aborted) return decision
-        if (skill === undefined || (!skill.invocation.userInvocable && !skill.invocation.modelInvocable)) continue
+        if (skill === undefined) continue
+        if (builtin === undefined && !isInvocable(skill)) continue
         injections.push(skillInvocationMessage(skill))
         alreadyInjected.add(skill.name)
         // Dependency chasing stays a planner feature; the executor gets exactly
         // the proof skill and nothing transitive.
         if (role === 'planner') {
           for (const dep of extractSkillDependencies(skill)) {
+            // A bundled dep outside the planner set (research / prototype) is
+            // not injected: the planner cannot dispatch the agents they assume.
+            if (BUILTIN_SKILLS.some(entry => entry.name === dep) && !PLANNER_INJECTABLE.has(dep)) continue
             if (!visited.has(dep) && !alreadyInjected.has(dep) && !visible.has(dep)) {
               enqueue(dep)
             }
@@ -1338,6 +1455,8 @@ export default class Orchestrator extends Service {
 
   /** Leave the loop; the virtual route stays selected and the adapter keeps serving it. */
   private off(session: Session): void {
+    this.autoResumedOnce.delete(session)
+    this.resumedForQuestions.delete(session)
     this.pendingOff.delete(session)
     this.pendingActivate.delete(session)
     this.pendingCombo.delete(session)

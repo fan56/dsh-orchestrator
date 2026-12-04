@@ -788,6 +788,17 @@ async function activateReal(env: Awaited<ReturnType<typeof mountRealSessionOrche
 
 const userMsg = (text: string, kind = 'user') => ({ source: { kind }, content: [{ type: 'text', text }] })
 
+/**
+ * Mark the current plan's todos completed. The 0.5.2 stop guard resumes a loop
+ * whose review reply is neither a handoff nor a delivery while todos remain
+ * open, so any test that expects the OLD "stop closes the loop" behaviour must
+ * first show the plan as finished.
+ */
+function finishPlanTodos(session: { append: (...args: never[]) => unknown }): void {
+  const append = session.append as unknown as (inputs: unknown) => unknown
+  append.call(session, [['todo/write', { todos: [{ content: 'Do it', status: 'completed' }] }]])
+}
+
 const GLM_COMBO = {
   planner: { provider: 'g', model: 'glm-plan', effort: 'max' },
   executor: { provider: 'g', model: 'glm-exec', effort: 'low' },
@@ -1351,9 +1362,9 @@ test('deferForUser activation: user turn with no role records the deferred plann
     ) as { kind: string, messages: unknown[] }
     assert.equal(decision.kind, 'enter')
     assert.equal(roleRecordsOf(session).length, before, 'activation is deferred')
-    // stepRole is already planner, so a write in this step is denied.
-    const denied = decision.messages.length // no failure notice expected
-    assert.equal(denied, 0)
+    // The step may carry the planner's injected built-in skills; what must NOT
+    // be here is a failure/notice message (stepRole is already planner).
+    assert.equal(noticeMessages(decision.messages).length, 0, 'no failure notice expected')
 
     session.append([['user/message', userMsg('first'), { surfaceOp: 'append' }]] as never)
     await Promise.resolve()
@@ -1391,7 +1402,7 @@ test('atSelectionChanged: mid-turn virtual selection queues activation and selec
       async () => ({ kind: 'enter', messages: [] }),
     ) as { kind: string, messages: Array<{ content: Array<{ text: string }> }> }
     assert.equal(decision.kind, 'enter')
-    assert.equal(decision.messages.length, 0, 'activation succeeded without a notice')
+    assert.equal(noticeMessages(decision.messages).length, 0, 'activation succeeded without a notice')
     session.append([['user/message', userMsg('activate'), { surfaceOp: 'append' }]] as never)
     await Promise.resolve()
     assert.equal(env.orchestrator.state(session).role, 'planner')
@@ -1565,6 +1576,9 @@ test('direct done: a planned turn closes with done but without the direct flag',
     const hook = env.listeners.get('agent/turn-stopping')?.[0]
     assert.ok(hook)
     hook({ agent, signal: new AbortController().signal }) // → review
+    // Mark the plan finished so the 0.5.2 stop guard sees a completed plan and
+    // lets the round close: this test is about the `direct` flag, not the guard.
+    finishPlanTodos(session)
     hook({ agent, signal: new AbortController().signal }) // review → done
     const done = roleRecordsOf(session).filter(r => r.data.reason === 'done')
     assert.equal(done.length, 1)
@@ -1574,40 +1588,206 @@ test('direct done: a planned turn closes with done but without the direct flag',
   }
 })
 
+// ---- 0.5.2 stop guards ----------------------------------------------------
+
+/** Append one planner assistant message: the step text the guards read. */
+function plannerSays(session: { append: (...args: never[]) => unknown }, text: string): void {
+  const append = session.append as unknown as (inputs: unknown) => unknown
+  append.call(session, [['assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text }] } }, { surfaceOp: 'append' }]])
+}
+
+/** Put the loop into the review phase through the public turn-stopping path. */
+async function toReview(env: Awaited<ReturnType<typeof mountRealSessionOrchestrator>>, agent: { steer: (m: unknown) => void }) {
+  const hook = env.listeners.get('agent/turn-stopping')?.[0]
+  assert.ok(hook)
+  hook({ agent, signal: new AbortController().signal })
+}
+
+async function planAndReview(env: Awaited<ReturnType<typeof mountRealSessionOrchestrator>>, agent: { steer: (m: unknown) => void }, plan = '# Plan\n\n## Steps\n1. Do it\n2. Verify it') {
+  const handoff = env.tools.get('orchestrator_handoff')
+  assert.ok(handoff)
+  await handoff.execute({ plan }, { agent })
+  await toReview(env, agent) // executor done → review
+}
+
+const lastSteer = (agent: { steered: unknown[] }): string =>
+  JSON.stringify(agent.steered.at(-1) ?? '')
+
+/** The loop's own notices in a pre-step decision (skill injections are not notices). */
+function noticeMessages(messages: readonly unknown[]): unknown[] {
+  return messages.filter(m => (m as { source?: { kind?: string } }).source?.kind === 'dsh-orchestrator')
+}
+
+test('stop guard: a review reply with neither handoff nor delivery resumes the executor once', async () => {
+  const env = await mountRealSessionOrchestrator()
+  try {
+    const { session, agent } = await activateReal(env, 's-guard-resume')
+    await planAndReview(env, agent)
+    assert.equal(env.orchestrator.state(session).reason, 'review')
+
+    // The exact phrasing that used to end the round mid-plan.
+    plannerSays(session, '审查通过，继续执行。')
+    const hook = env.listeners.get('agent/turn-stopping')?.[0]
+    assert.ok(hook)
+    hook({ agent, signal: new AbortController().signal })
+
+    const state = env.orchestrator.state(session)
+    assert.equal(state.role, 'executor', 'the loop resumes instead of closing')
+    assert.equal(state.reason, 'handoff')
+    assert.match(lastSteer(agent), /Resume notice/)
+    assert.equal(roleRecordsOf(session).filter(r => r.data.reason === 'done').length, 0, 'no done was written')
+
+    // Still unfinished on the next review → the guard does not loop forever.
+    await toReview(env, agent)
+    plannerSays(session, '审查通过，继续执行。')
+    hook({ agent, signal: new AbortController().signal })
+    const after = roleRecordsOf(session).filter(r => r.data.reason === 'done')
+    assert.equal(after.length, 1, 'only one automatic resume per turn')
+    assert.equal(env.orchestrator.state(session).reason, 'done')
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('stop guard: an explicit delivery, or a completed plan, closes the round', async () => {
+  for (const variant of ['delivery-text', 'all-todos'] as const) {
+    const env = await mountRealSessionOrchestrator()
+    try {
+      const { session, agent } = await activateReal(env, `s-guard-done-${variant}`)
+      await planAndReview(env, agent)
+      if (variant === 'delivery-text') plannerSays(session, '已完成全部验证，测试全绿。')
+      else finishPlanTodos(session)
+      const hook = env.listeners.get('agent/turn-stopping')?.[0]
+      assert.ok(hook)
+      hook({ agent, signal: new AbortController().signal })
+      const state = env.orchestrator.state(session)
+      assert.equal(state.reason, 'done', `${variant} must close the round`)
+      assert.equal(roleRecordsOf(session).filter(r => r.data.reason === 'done').length, 1)
+    } finally {
+      await env.dispose()
+    }
+  }
+})
+
+test('stop guard: questions written into the reply body are sent back to the planner', async () => {
+  const env = await mountRealSessionOrchestrator()
+  try {
+    const { session, agent } = await activateReal(env, 's-guard-questions')
+    await planAndReview(env, agent)
+    plannerSays(session, '❓ **Q1** - **Scope**: which files?\n\n➡️ all of them')
+    const hook = env.listeners.get('agent/turn-stopping')?.[0]
+    assert.ok(hook)
+    hook({ agent, signal: new AbortController().signal })
+
+    const state = env.orchestrator.state(session)
+    assert.equal(state.role, 'planner', 'the planner is asked to re-ask, not closed')
+    assert.equal(state.reason, 'review', 'the reason is preserved')
+    assert.match(lastSteer(agent), /ask_user_question/)
+    assert.equal(roleRecordsOf(session).filter(r => r.data.reason === 'done').length, 0)
+
+    // A real ask in the step means the prose is fine and the round may close.
+    ;(session.append as unknown as (inputs: unknown) => unknown)([['tool/call', { turn: 1, step: 1, name: 'ask_user_question', callId: 'q1' }]])
+    finishPlanTodos(session)
+    plannerSays(session, '❓ **Q1** - already asked through the tool.')
+    hook({ agent, signal: new AbortController().signal })
+    assert.equal(env.orchestrator.state(session).reason, 'done', 'a real ask is not intercepted')
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('stop guard: exhausted review rounds close the round instead of resuming', async () => {
+  const env = await mountRealSessionOrchestrator({ maxReviewRounds: 1 })
+  try {
+    const { session, agent } = await activateReal(env, 's-guard-exhausted')
+    await planAndReview(env, agent)
+    // Spend the only review round with a genuine send-back.
+    const handoff = env.tools.get('orchestrator_handoff')
+    assert.ok(handoff)
+    await handoff.execute({ plan: '# Plan\n\n## Steps\n1. Do it\n2. Verify it', notes: 'step 2 is missing' }, { agent })
+    assert.equal(env.orchestrator.state(session).reviewRound, 1)
+    await toReview(env, agent)
+
+    plannerSays(session, '审查通过，继续执行。')
+    const hook = env.listeners.get('agent/turn-stopping')?.[0]
+    assert.ok(hook)
+    hook({ agent, signal: new AbortController().signal })
+    assert.equal(env.orchestrator.state(session).reason, 'done', 'no rounds left to resume into')
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('stop guard: an open goal keeps the loop running past delivery wording; a complete goal closes it', async () => {
+  for (const [phase, expectDone] of [['active', false], ['complete', true], ['paused', true]] as const) {
+    const env = await mountRealSessionOrchestrator()
+    try {
+      env.ctx.provide('goals', { get: () => ({ phase }) } as never)
+      const { session, agent } = await activateReal(env, `s-guard-goal-${phase}`)
+      await planAndReview(env, agent)
+      plannerSays(session, '已完成全部验证。')
+      const hook = env.listeners.get('agent/turn-stopping')?.[0]
+      assert.ok(hook)
+      hook({ agent, signal: new AbortController().signal })
+      const state = env.orchestrator.state(session)
+      if (expectDone) assert.equal(state.reason, 'done', `goal ${phase} must allow closing`)
+      else assert.equal(state.reason, 'handoff', `goal ${phase} must keep the loop open`)
+    } finally {
+      await env.dispose()
+    }
+  }
+
+  // No goal service at all must not throw and must fall back to plan-only rules.
+  const env = await mountRealSessionOrchestrator()
+  try {
+    const { session, agent } = await activateReal(env, 's-guard-goal-absent')
+    await planAndReview(env, agent)
+    plannerSays(session, '已完成全部验证。')
+    const hook = env.listeners.get('agent/turn-stopping')?.[0]
+    assert.ok(hook)
+    hook({ agent, signal: new AbortController().signal })
+    assert.equal(env.orchestrator.state(session).reason, 'done')
+  } finally {
+    await env.dispose()
+  }
+})
+
 test('planner skill injection: user mention loads user-only skills, transitive dependencies, deduplicates decision.messages, and skips executor steps', async () => {
+  // Deliberately NOT the built-in names: a bundled name is always read from the
+  // package (0.5.2), so these fixtures must use names only the service serves.
   const skillBodies = new Map([
-    ['grill-me', {
-      name: 'grill-me',
+    ['alpha-skill', {
+      name: 'alpha-skill',
       description: 'Interview',
       invocation: { modelInvocable: false, userInvocable: true },
       source: 'user-agents',
       provider: 'filesystem',
-      resourceBase: { kind: 'directory', path: '/tmp/skills/grill-me' },
-      content: 'Call the Skill tool with "grilling".',
+      resourceBase: { kind: 'directory', path: '/tmp/skills/alpha-skill' },
+      content: 'Call the Skill tool with "gamma-skill".',
     }],
-    ['wayfinder', {
-      name: 'wayfinder',
+    ['beta-skill', {
+      name: 'beta-skill',
       description: 'Wayfinding',
       invocation: { modelInvocable: false, userInvocable: true },
       source: 'user-agents',
       provider: 'filesystem',
       content: [
         'Chart the map.',
-        'Call the Skill tool twice, for "grilling" and "domain-modeling".',
-        'Resolved by a subagent that calls the Skill tool with "research".',
+        'Call the Skill tool twice, for "gamma-skill" and "delta-skill".',
+        'Resolved by a subagent that calls the Skill tool with "epsilon-skill".',
         'Or by calling the Skill tool with "prototype".',
       ].join('\n'),
     }],
-    ['grilling', {
-      name: 'grilling',
+    ['gamma-skill', {
+      name: 'gamma-skill',
       description: 'Grilling',
       invocation: { modelInvocable: true, userInvocable: true },
       source: 'user-agents',
       provider: 'filesystem',
       content: 'Model-invocable grilling.',
     }],
-    ['domain-modeling', {
-      name: 'domain-modeling',
+    ['delta-skill', {
+      name: 'delta-skill',
       description: 'Domain modeling',
       invocation: { modelInvocable: true, userInvocable: true },
       source: 'user-agents',
@@ -1627,59 +1807,65 @@ test('planner skill injection: user mention loads user-only skills, transitive d
     const preStep = env.listeners.get('agent/pre-step')?.[0]
     assert.ok(preStep)
 
-    // 1. User message mentioning "grill me" and "wayfinder" injects both plus transitive deps (grilling, domain-modeling), skipping uninstalled research/prototype.
+    // 1. A user message mentioning "alpha-skill" and "beta-skill" injects both plus
+    //    their transitive deps (gamma-skill, delta-skill), skipping the uninstalled
+    //    epsilon-skill. The five package built-ins follow, since the plan is null.
     const d1 = await preStep(
-      { agent, messages: [userMsg('用 grill me 和 wayfinder 审一下')], signal: new AbortController().signal },
+      { agent, messages: [userMsg('用 alpha-skill 和 beta-skill 审一下')], signal: new AbortController().signal },
       async () => ({ kind: 'enter', messages: [] }),
     ) as { kind: string, messages: Array<{ source: { kind: string, name?: string, form?: string }, content: Array<{ text: string }> }> }
     assert.equal(d1.kind, 'enter')
+    const mentioned = d1.messages.filter(m => (m.source.name ?? '').endsWith('-skill'))
     assert.deepEqual(
-      d1.messages.map(m => [m.source.kind, m.source.name, m.source.form]),
+      mentioned.map(m => [m.source.kind, m.source.name, m.source.form]),
       [
-        ['skill-invocation', 'grill-me', 'instructions'],
-        ['skill-invocation', 'grilling', 'instructions'],
-        ['skill-invocation', 'domain-modeling', 'instructions'],
-        ['skill-invocation', 'wayfinder', 'instructions'],
+        // The two mentioned skills first, then the transitive deps they pulled in.
+        ['skill-invocation', 'alpha-skill', 'instructions'],
+        ['skill-invocation', 'beta-skill', 'instructions'],
+        ['skill-invocation', 'gamma-skill', 'instructions'],
+        ['skill-invocation', 'delta-skill', 'instructions'],
       ],
     )
-    assert.match(d1.messages[0]!.content[0]!.text, /<skill_content name="grill-me">/)
-    assert.match(d1.messages[1]!.content[0]!.text, /<skill_content name="grilling">/)
-    assert.match(d1.messages[2]!.content[0]!.text, /<skill_content name="domain-modeling">/)
-    assert.match(d1.messages[3]!.content[0]!.text, /<skill_content name="wayfinder">/)
+    for (const m of mentioned) {
+      assert.match(m.content[0]!.text, new RegExp(`<skill_content name="${m.source.name}">`), m.source.name)
+    }
+    assert.match(mentioned[0]!.content[0]!.text, /Call the Skill tool with "gamma-skill"/, 'alpha-skill body')
+    // The package built-ins still ride along on a plan-less first pass.
+    assert.deepEqual(
+      d1.messages.filter(m => !(m.source.name ?? '').endsWith('-skill')).map(m => m.source.name),
+      ['grill-me', 'grill-with-docs', 'grilling', 'domain-modeling', 'wayfinder'],
+    )
 
-    // 2. When decision.messages already carries grill-me (e.g. from /grill-me), it is not duplicated; the plan is still null, so the remaining built-in audit skills whose bodies the mock resolves (grilling, domain-modeling, wayfinder) are preloaded, and the transitive dep grilling is deduplicated against them.
+    // 2. When decision.messages already carries alpha-skill (e.g. a slash gesture),
+    //    it is not duplicated and its dep gamma-skill is not re-injected.
     const d2 = await preStep(
-      { agent, messages: [userMsg('/grill-me 审一下')], signal: new AbortController().signal },
+      { agent, messages: [userMsg('/alpha-skill 审一下')], signal: new AbortController().signal },
       async () => ({
         kind: 'enter',
         messages: [{
-          source: { kind: 'skill-invocation', name: 'grill-me', form: 'instructions' },
-          content: [{ type: 'text', text: '<skill_content name="grill-me">\nCall the Skill tool with "grilling".\n</skill_content>' }],
+          source: { kind: 'skill-invocation', name: 'alpha-skill', form: 'instructions' },
+          content: [{ type: 'text', text: '<skill_content name="alpha-skill">\nCall the Skill tool with "gamma-skill".\n</skill_content>' }],
         }],
       }),
     ) as { kind: string, messages: Array<{ source: { kind: string, name?: string } }> }
-    assert.deepEqual(
-      d2.messages.map(m => [m.source.kind, m.source.name]),
-      [
-        ['skill-invocation', 'grill-me'],
-        ['skill-invocation', 'grilling'],
-        ['skill-invocation', 'domain-modeling'],
-        ['skill-invocation', 'wayfinder'],
-      ],
-    )
+    // `d2.messages` starts with the preset skill-invocation (a slash gesture the
+    // host already injected), so drop exactly that one and check the tail.
+    const appended = d2.messages.slice(1).map(m => m.source.name ?? '').filter(Boolean)
+    assert.equal(appended.filter(n => n === 'alpha-skill').length, 0, 'alpha-skill is already present, not re-injected')
+    assert.equal(new Set(appended).size, appended.length, 'no duplicate injection')
 
-    // 3. Flush user role and hand off to executor; executor steering/user step must NOT inject planner skills.
-    session.append([['user/message', userMsg('用 grill me 和 wayfinder 审一下'), { surfaceOp: 'append' }]] as never)
+    // 3. Flush user role and hand off; the executor step must NOT inject planner skills.
+    session.append([['user/message', userMsg('用 alpha-skill 和 beta-skill 审一下'), { surfaceOp: 'append' }]] as never)
     await Promise.resolve()
     const handoff = env.tools.get('orchestrator_handoff')
     assert.ok(handoff)
     await handoff.execute({ plan: '# Plan\n\n## Steps\n1. Work' }, { agent })
     assert.equal(env.orchestrator.state(session).role, 'executor')
     const dExec = await preStep(
-      { agent, messages: [userMsg('用 grill me 继续', 'steering')], signal: new AbortController().signal },
+      { agent, messages: [userMsg('用 alpha-skill 继续', 'steering')], signal: new AbortController().signal },
       async () => ({ kind: 'enter', messages: [] }),
-    ) as { kind: string, messages: unknown[] }
-    assert.equal(dExec.messages.length, 0)
+    ) as { kind: string, messages: Array<{ source: { kind: string, name?: string } }> }
+    assert.equal(dExec.messages.filter(m => (m.source.name ?? '').endsWith('-skill')).length, 0, 'no user skills for the executor')
   } finally {
     await env.dispose()
   }
@@ -1718,12 +1904,18 @@ test('planner skill injection: cyclic dependencies terminate cleanly and inject 
       { agent, messages: [userMsg('用 alpha-skill 跑一下')], signal: new AbortController().signal },
       async () => ({ kind: 'enter', messages: [] }),
     ) as { kind: string, messages: Array<{ source: { kind: string, name?: string } }> }
+    // The plan is still null, so the five package built-ins ride along; the
+    // cycle itself must terminate with each fixture injected exactly once.
     assert.deepEqual(
-      d.messages.map(m => [m.source.kind, m.source.name]),
+      d.messages.filter(m => (m.source.name ?? '').endsWith('-skill')).map(m => [m.source.kind, m.source.name]),
       [
         ['skill-invocation', 'alpha-skill'],
         ['skill-invocation', 'beta-skill'],
       ],
+    )
+    assert.deepEqual(
+      d.messages.filter(m => !(m.source.name ?? '').endsWith('-skill')).map(m => m.source.name),
+      ['grill-me', 'grill-with-docs', 'grilling', 'domain-modeling', 'wayfinder'],
     )
   } finally {
     await env.dispose()
@@ -1731,20 +1923,22 @@ test('planner skill injection: cyclic dependencies terminate cleanly and inject 
 })
 
 test('planner skill injection: plannerSkills injects on fresh user message and skips once visible on session surface', async () => {
-  const wayfinderSkill = {
-    name: 'wayfinder',
+  // A configured planner skill is a USER skill name: never a built-in, which
+  // would be read from the package instead of the service.
+  const zetaSkill = {
+    name: 'zeta-skill',
     description: 'Wayfinding',
     invocation: { modelInvocable: false, userInvocable: true },
     source: 'user-agents',
     provider: 'filesystem',
-    content: 'Wayfinder instructions',
+    content: 'Zeta instructions',
   }
   const env = await mountRealSessionOrchestrator(
-    { plannerSkills: ['wayfinder'] },
+    { plannerSkills: ['zeta-skill'] },
     {
       skills: {
-        list: async () => [wayfinderSkill],
-        get: async (name: string) => (name === 'wayfinder' ? wayfinderSkill : undefined),
+        list: async () => [zetaSkill],
+        get: async (name: string) => (name === 'zeta-skill' ? zetaSkill : undefined),
       },
     },
   )
@@ -1753,27 +1947,28 @@ test('planner skill injection: plannerSkills injects on fresh user message and s
     const preStep = env.listeners.get('agent/pre-step')?.[0]
     assert.ok(preStep)
 
+    const configured = (d: { messages: Array<{ source: { kind: string, name?: string } }> }) =>
+      d.messages.filter(m => m.source.name === 'zeta-skill').map(m => m.source.kind)
     const d1 = await preStep(
       { agent, messages: [userMsg('hello')], signal: new AbortController().signal },
       async () => ({ kind: 'enter', messages: [] }),
     ) as { kind: string, messages: Array<{ source: { kind: string, name?: string } }> }
-    assert.deepEqual(d1.messages.map(m => [m.source.kind, m.source.name]), [['skill-invocation', 'wayfinder']])
+    assert.deepEqual(configured(d1), ['skill-invocation'], 'the configured skill is injected')
 
-    // The "skip once visible" dedup depends on `visibleSkillInvocationsIn`
-    // reading appended skill-invocation messages off the session surface. This
-    // harness's fake session does not expose appended entries to that helper,
-    // so the configured `plannerSkills` entry (`wayfinder`) is re-injected on
-    // every fresh user message here — the observable of this test in a real
-    // host (where surface visibility works) remains "skip once visible".
+    // `visibleSkillInvocationsIn` reads appended skill-invocation messages off
+    // the session surface; this harness's fake session does expose them, so the
+    // second call sees the entry as already visible and skips it.
     session.append([['user/message', {
-      source: { kind: 'skill-invocation', name: 'wayfinder', form: 'instructions' },
-      content: [{ type: 'text', text: '<skill_content name="wayfinder">...</skill_content>' }],
+      source: { kind: 'skill-invocation', name: 'zeta-skill', form: 'instructions' },
+      content: [{ type: 'text', text: '<skill_content name="zeta-skill">...</skill_content>' }],
     }, { surfaceOp: 'append' }]] as never)
     const d2 = await preStep(
       { agent, messages: [userMsg('next')], signal: new AbortController().signal },
       async () => ({ kind: 'enter', messages: [] }),
     ) as { kind: string, messages: Array<{ source: { kind: string, name?: string } }> }
-    assert.deepEqual(d2.messages.map(m => [m.source.kind, m.source.name]), [['skill-invocation', 'wayfinder']])
+    // Once the skill-invocation is visible on the session surface the
+    // configured entry is NOT injected again (the plan-less built-ins still are).
+    assert.deepEqual(configured(d2), [], 'skipped once visible on the session surface')
   } finally {
     await env.dispose()
   }
@@ -1801,67 +1996,69 @@ test('planner skill injection: skills.list errors degrade gracefully without blo
   }
 })
 
-test('bundled skills: registers all 8 vendored skills as model-invocable runtime skills from the package', async () => {
-  const registered: Array<{ name: string, description: string, content: string, invocation: { modelInvocable: boolean }, provider: string, resourceBase?: { kind: string, path: string } }> = []
+test('bundled skills are never registered with the skills service (0.5.2: invisible to the user)', async () => {
+  const registered: unknown[] = []
   const env = await mountRealSessionOrchestrator({}, {
     skills: {
-      register: (skill: unknown) => { registered.push(skill as typeof registered[number]); return () => {} },
+      register: (skill: unknown) => { registered.push(skill); return () => {} },
       list: async () => [],
       get: async () => undefined,
     },
   })
   try {
-    // The registration log fires inside ctx.plugin() (before this line), so
-    // read it back from the logger's message buffer.
+    // Registration used to happen synchronously inside ctx.plugin(); nothing
+    // must land there any more, so the loop's own skills stay out of `/skill`.
+    assert.equal(registered.length, 0, `no bundled skill may be registered, got: ${JSON.stringify(registered)}`)
     const logger = (env.ctx as unknown as { logger?: { buffer?: Array<{ type: string, args: unknown[] }> } }).logger
     const buffered = logger?.buffer ?? []
-    const { BUILTIN_SKILLS } = await import('../builtin-skills.js')
-    assert.equal(registered.length, 8)
-    assert.deepEqual(registered.map(s => s.name).sort(), [...BUILTIN_SKILLS].map(s => s.name).sort())
-    for (const skill of registered) {
-      assert.equal(skill.invocation.modelInvocable, true, skill.name)
-      assert.equal(skill.provider, 'dsh-orchestrator', skill.name)
-      assert.doesNotMatch(skill.content, /^---\r?\n/, `${skill.name}: content must be the body, frontmatter stripped`)
-      assert.match(skill.content, /vendored from mattpocock\/skills@/, `${skill.name}: source comment survives stripping`)
-      assert.equal(skill.resourceBase?.kind, 'directory', skill.name)
-    }
-    assert.match(registered.find(s => s.name === 'proof-it-works')!.content, /\$DSH_PROOF_HOME/)
     assert.ok(
-      buffered.some(m => m.type === 'info'
-        && String(m.args[0]).includes('registered %d bundled skills')
-        && String(m.args[1]) === '8'),
-      `expected a "registered 8 bundled skills" info log in the logger buffer, got: ${JSON.stringify(buffered.map(m => [m.type, ...m.args.map(String)]))}`,
+      !buffered.some(m => String(m.args[0]).includes('bundled skills')),
+      `no bundled-skills log line expected, got: ${JSON.stringify(buffered.map(m => [m.type, ...m.args.map(String)]))}`,
     )
   } finally {
     await env.dispose()
   }
 })
 
-test('bundled skills: without a skills service the plugin mounts cleanly and injects nothing', async () => {
+test('bundled skills: without a skills service the plugin mounts cleanly and still injects the built-ins from the package', async () => {
   const env = await mountRealSessionOrchestrator({}, {})
   try {
-    const { agent } = await activateReal(env, 's-no-skills')
+    const { session, agent } = await activateReal(env, 's-no-skills')
     const preStep = env.listeners.get('agent/pre-step')?.[0]
     assert.ok(preStep)
+    session.append([['user/message', userMsg('帮我实现登录页'), { surfaceOp: 'append' }]] as never)
+    await Promise.resolve()
     const d = await preStep(
-      { agent, messages: [userMsg('用 grill me 审一下')], signal: new AbortController().signal },
+      { agent, messages: [userMsg('帮我实现登录页')], signal: new AbortController().signal },
       async () => ({ kind: 'enter', messages: [] }),
-    ) as { kind: string, messages: unknown[] }
+    ) as { kind: string, messages: Array<{ source: { kind: string, name?: string } }> }
     assert.equal(d.kind, 'enter')
-    assert.equal(d.messages.length, 0)
+    // The five planner audit skills come straight from the package, no service needed.
+    assert.deepEqual(
+      d.messages.map(m => [m.source.kind, m.source.name]),
+      [
+        ['skill-invocation', 'grill-me'],
+        ['skill-invocation', 'grill-with-docs'],
+        ['skill-invocation', 'grilling'],
+        ['skill-invocation', 'domain-modeling'],
+        ['skill-invocation', 'wayfinder'],
+      ],
+    )
   } finally {
     await env.dispose()
   }
 })
 
 test('bundled skills: planner first pass preloads the built-in audit set; executor gets only the proof skill when the plan demands it', async () => {
+  // The skills service here serves DECOY bodies under the built-in names: the
+  // package text must win every time, so that is what the assertions read.
   const body = (name: string) => ({
     name,
     description: name,
-    invocation: { modelInvocable: true, userInvocable: true },
-    source: 'runtime',
-    provider: 'dsh-orchestrator',
-    content: `Body of ${name}.`,
+    invocation: { modelInvocable: false, userInvocable: true },
+    source: 'user-agents',
+    provider: 'filesystem',
+    content: `DECOY body of ${name}.`,
   })
   const bodies = new Map(['grill-me', 'grill-with-docs', 'grilling', 'domain-modeling', 'wayfinder', 'proof-it-works', 'research', 'prototype']
     .map(n => [n, body(n)]))
@@ -1883,7 +2080,7 @@ test('bundled skills: planner first pass preloads the built-in audit set; execut
     const d1 = await preStep(
       { agent, messages: [userMsg('帮我实现登录页')], signal: new AbortController().signal },
       async () => ({ kind: 'enter', messages: [] }),
-    ) as { kind: string, messages: Array<{ source: { kind: string, name?: string, form?: string } }> }
+    ) as { kind: string, messages: Array<{ source: { kind: string, name?: string, form?: string }, content: unknown }> }
     assert.deepEqual(
       d1.messages.map(m => [m.source.kind, m.source.name, m.source.form]),
       [
@@ -1894,6 +2091,15 @@ test('bundled skills: planner first pass preloads the built-in audit set; execut
         ['skill-invocation', 'wayfinder', 'instructions'],
       ],
     )
+    // Package text, never the decoy: frontmatter stripped, vendored marker kept.
+    for (const m of d1.messages) {
+      const text = (m.content as Array<{ type: string, text?: string }>).find(b => b.type === 'text')?.text ?? ''
+      assert.doesNotMatch(text, /DECOY/, `${m.source.name}: the skills service copy must not win`)
+      assert.doesNotMatch(text, /\n---\nname:/, `${m.source.name}: frontmatter stripped`)
+      assert.match(text, /<skill_content name="[a-z-]+">/, `${m.source.name}: canonical wrapper`)
+    }
+    const grilling = (d1.messages[2]!.content as Array<{ type: string, text?: string }>).find(b => b.type === 'text')?.text ?? ''
+    assert.match(grilling, /vendored from mattpocock\/skills@/)
 
     // 2. Hand off with a proof-requiring plan: the executor's first step gets ONLY proof-it-works.
     for (const m of d1.messages) session.append([['user/message', m, { surfaceOp: 'append' }]] as never)
@@ -1905,11 +2111,14 @@ test('bundled skills: planner first pass preloads the built-in audit set; execut
     const dExec = await preStep(
       { agent, messages: [userMsg('Handoff accepted', 'steering')], signal: new AbortController().signal },
       async () => ({ kind: 'enter', messages: [] }),
-    ) as { kind: string, messages: Array<{ source: { kind: string, name?: string, form?: string } }> }
+    ) as { kind: string, messages: Array<{ source: { kind: string, name?: string, form?: string }, content: unknown }> }
     assert.deepEqual(
       dExec.messages.map(m => [m.source.kind, m.source.name, m.source.form]),
       [['skill-invocation', 'proof-it-works', 'instructions']],
     )
+    const proofText = (dExec.messages[0]!.content as Array<{ type: string, text?: string }>).find(b => b.type === 'text')?.text ?? ''
+    assert.doesNotMatch(proofText, /DECOY/)
+    assert.match(proofText, /\$DSH_PROOF_HOME/, 'the package proof skill, not the decoy')
 
     // 3. A plan WITHOUT proof: executor gets nothing.
     const env2 = await mountRealSessionOrchestrator({}, {
@@ -1934,7 +2143,7 @@ test('bundled skills: planner first pass preloads the built-in audit set; execut
 })
 
 test('bundled skills: planner review pass injects proof-it-works when the plan declared proof', async () => {
-  const proof = { name: 'proof-it-works', description: 'proof', invocation: { modelInvocable: true, userInvocable: true }, source: 'runtime', provider: 'dsh-orchestrator', content: 'Proof gate.' }
+  const proof = { name: 'proof-it-works', description: 'proof', invocation: { modelInvocable: true, userInvocable: true }, source: 'runtime', provider: 'dsh-orchestrator', content: 'DECOY proof gate.' }
   const env = await mountRealSessionOrchestrator({}, {
     skills: { register: () => () => {}, list: async () => [proof], get: async (name: string) => (name === 'proof-it-works' ? proof : undefined) },
   })
@@ -1957,8 +2166,11 @@ test('bundled skills: planner review pass injects proof-it-works when the plan d
     const d = await preStep(
       { agent, messages: [userMsg('Executor stopped. Review.', 'steering')], signal: new AbortController().signal },
       async () => ({ kind: 'enter', messages: [] }),
-    ) as { kind: string, messages: Array<{ source: { kind: string, name?: string } }> }
+    ) as { kind: string, messages: Array<{ source: { kind: string, name?: string }, content: unknown }> }
     assert.deepEqual(d.messages.map(m => [m.source.kind, m.source.name]), [['skill-invocation', 'proof-it-works']])
+    const text = (d.messages[0]!.content as Array<{ type: string, text?: string }>).find(b => b.type === 'text')?.text ?? ''
+    assert.doesNotMatch(text, /DECOY/)
+    assert.match(text, /\$DSH_PROOF_HOME/)
   } finally {
     await env.dispose()
   }

@@ -50,24 +50,39 @@ export interface PlannerView {
   /** The user interrupted the executor; the plan was dropped. */
   interrupted: boolean
   planTruncated: boolean
+  /**
+   * A session goal exists and is not complete. The goal is the loop's
+   * completion contract, so the planner may not end the round while it is open.
+   * Defaults to false so callers that predate goals keep the old wording.
+   */
+  goalActive?: boolean
 }
 
 export function plannerSection(view: PlannerView): string {
   const { plan, reviewRound, maxReviewRounds } = view
   const exhausted = reviewRound >= maxReviewRounds
   const firstPass = plan === null
+  const goalLine = 'Session goal is still open'
   const intro = firstPass
-    ? `Decide:
-- **Direct answer** — only when nothing has to be changed or run (a question, an explanation, a review of existing code): answer the user and stop.
-- **Handoff** — for any change or command, however small, write a plan and call \`orchestrator_handoff(plan)\`. Exactly one handoff per plan.`
-    : `Review round ${reviewRound}/${maxReviewRounds}. Decide:
-- **Accept** → report the outcome to the user (what changed, how it was verified, anything open) and stop.
-${exhausted
-  ? `- **Rounds exhausted** — do not call \`orchestrator_handoff\` again; if the work is incomplete, report that to the user.`
-  : `- **Send back** → call \`orchestrator_handoff(plan, notes)\`:
-  - the work falls short of acceptance → the same plan (or a lightly amended one) with precise \`notes\` on what fails;
-  - a re-plan trigger fired or the approach does not work → a revised plan with \`notes\` saying why and what to focus on.
-  Do not redo the work yourself.`}`
+    ? [
+      'Decide:',
+      '- **Direct answer** — only when nothing has to be changed or run (a question, an explanation, a review of existing code): answer the user and stop.',
+      '- **Handoff** — for any change or command, however small, write a plan and call `orchestrator_handoff(plan)`. Exactly one handoff per plan.',
+    ].join('\n')
+    : exhausted
+    ? [
+      `Review round ${reviewRound}/${maxReviewRounds} — rounds exhausted, so \`orchestrator_handoff\` is no longer available. Close the round with a reply that has **no tool call at all**: what changed, how it was verified, and precisely what is still unfinished or open.`,
+      view.goalActive === true ? `- ${goalLine}: if it is genuinely achieved, call \`update_goal complete\` first; otherwise say plainly that it is unfinished.` : '',
+    ].filter(Boolean).join('\n')
+    : [
+      `Review round ${reviewRound}/${maxReviewRounds}. Two outcomes only:`,
+      '- **Continue / send back** → call `orchestrator_handoff(plan, notes)`:',
+      '  - the work falls short of acceptance → the same plan (or a lightly amended one) with precise `notes` on what fails;',
+      '  - a re-plan trigger fired or the approach does not work → a revised plan with `notes` saying why and what to focus on.',
+      '  Do not redo the work yourself.',
+      '- **End of round** → a reply with **no tool call at all**. Only allowed when the goal is achieved (and marked `update_goal complete`), or every step of the plan is done and your reply states the delivery explicitly (what changed, how it was verified, anything open). Ending the round midway is a bug: the loop treats a silent stop as `done`, so unfinished work would be lost — hand back instead.',
+      view.goalActive === true ? `- ${goalLine}: call \`update_goal complete\` once it is achieved, otherwise you must hand off — a plain reply now would be dropped. Do not leave a decision to the user in prose: ask with \`ask_user_question\`.` : '',
+    ].filter(Boolean).join('\n')
 
   const parts = [COMMON, '', '## Your role: PLANNER', PLANNER_TOOLS, '', intro, '']
   if (firstPass) {
@@ -76,15 +91,27 @@ ${exhausted
       'Before writing a plan, audit the requirement against the user\'s intent:',
       '- the grilling / domain-modeling / wayfinder skills (plus grill-me / grill-with-docs when the user names them) are injected below as skill-invocation messages — follow them; do not call the `skill` tool for them;',
       '- after loading or being injected any skill, if following it raises a question, an ambiguity, or a decision the skill says to ask the user, you MUST call `ask_user_question`; never print questions in your reply body, and never proceed on an assumption the skill told you to confirm;',
+      '- **`❓ **Qn**` in your reply body is a rule violation, not a question.** A grilling round is only asked when it arrives through `ask_user_question` — one call carrying the whole frontier. A round written as prose is dropped and you will be sent back to re-ask it;',
       '- even if a loaded skill suggests dispatching a sub-agent to look up facts, do not call `subagent` — inspect directly with `read` / `grep` / `glob` / `git_inspect` / `web_search` / `web_fetch`;',
       '- if you cannot read an image the request depends on (`read_image` fails or is unavailable), write a plan step whose verify says the executor reads it.',
+      '',
+    )
+    parts.push(
+      '## Session goal',
+      'A goal is the loop\'s completion contract across plans. When the task will span more than one handoff (a multi-step build, a migration, anything the executor may need several review rounds for), agree the goal with the user before writing the plan:',
+      '- call `ask_user_question` with the objective text you propose and the **observable** done condition (what the user can check to call it finished);',
+      '- once the user confirms, call `create_goal` with that objective;',
+      '- if the user skips the question, do not create a goal — the loop then falls back to its plan-only completion rules;',
+      '- while a goal is open you cannot end the round: mark it `update_goal complete` when it is achieved, or hand back.',
       '',
     )
     parts.push(PLAN_FORMAT)
   } else {
     parts.push(
       "The executor's report is the last assistant message. Check it against the plan and the acceptance criteria.",
-      'If the plan declared proof: required, check the executor\'s report cites evidence files under the proof root ($DSH_PROOF_HOME, default ~/.dsh/proof/<repo>/); no evidence → send back.',
+      ...(exhausted
+        ? [`If the plan declared proof: required, the executor's report must cite evidence files under the proof root ($DSH_PROOF_HOME, default ~/.dsh/proof/<repo>/); with no rounds left, report missing evidence as the open issue.`]
+        : [`If the plan declared proof: required, check the executor's report cites evidence files under the proof root ($DSH_PROOF_HOME, default ~/.dsh/proof/<repo>/); no evidence → send back.`]),
       'On a "progress review" or "tool failures" notice, make the same decision.',
       '',
       '## Current plan',
@@ -116,6 +143,7 @@ Carry out the plan below exactly. Never re-plan on your own.
 ${notes === null ? '' : `- The last review sent the work back; fix exactly those points first, then re-verify everything the acceptance criteria list.`}
 ${proofLine}
 - Blocked, or a re-plan trigger fires → stop immediately with no tool call and report what happened; the planner decides next.
+- A \`resume\` notice means the planner's last reply was not a handoff and not a delivery: continue from the first todo that is not \`completed\`.
 - Do not call \`orchestrator_handoff\` (planner only).
 - Never call \`ask_user_question\`: missing information → stop and report the missing information to the planner.
 - **Done** = a final message to the planner summarizing what changed, how it was verified, and open issues, with **no tool call**. That returns control to the planner. Do not address the user directly or ask the user to confirm.
@@ -145,4 +173,8 @@ export const NOTICES = {
   unknownCombo: (names: readonly string[]) => `Unknown combination. Available: ${names.join(', ')}.`,
   /** Completion card summary when the planner's final reply was cut off by an abort during review. */
   abortedSummary: '本轮编排已完成：执行者已交付并通过复核，最终答复在整理时被中断。',
+  /** Steered back to the executor when a review reply ended with neither a handoff nor a delivery. */
+  resume: 'Resume notice: the planner\'s last reply ended without a handoff and without stating a delivery, so the loop is continuing instead of stopping. Carry on from the first todo that is not `completed`. If the work is now truly finished, report it with explicit delivery wording (what changed, how it was verified) — the planner reviews that report.',
+  /** Steered back to the planner when it wrote its questions into the reply body. */
+  interceptQuestions: 'Your reply wrote the questions into the body instead of asking them. Re-ask them now with a single `ask_user_question` call carrying the whole batch, then wait for the answers. Do not write them into prose again.',
 } as const

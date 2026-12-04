@@ -96,7 +96,7 @@ The first combination is fixed as `orchestrator` (the top-level `planner` / `exe
 
 ## Bundled skills
 
-The plugin vendors eight skills from [mattpocock/skills](https://github.com/mattpocock/skills) (commit `58af1d77`; each vendored `SKILL.md` carries a source-commit comment) and registers them at startup as runtime skills, so the loop never depends on skills installed in your `~/.agents/skills`. Each copy carries `modelInvocable: true` — overriding upstream's `disable-model-invocation` — so both roles can load them through the `skill` tool. Same-name resolution follows the host's registry (registration order across providers): a skill installed in your `~/.agents/skills` is resolved before the package copy in the default layering.
+The plugin vendors eight skills from [mattpocock/skills](https://github.com/mattpocock/skills) (commit `58af1d77`; each vendored `SKILL.md` carries a source-commit comment). They are **not registered** with the skills service: they are the loop's own material, read straight from the package and injected at the steps that need them. They therefore never appear in your `/skill` list or in any client skill picker, and a same-named skill in your `~/.agents/skills` is never consulted for them. Loading a copy of `grilling` by hand still gives you your own file — the loop's text stays the loop's.
 
 | Skill | Used for |
 |---|---|
@@ -110,13 +110,21 @@ Injection rules:
 
 - The **planner's first pass** (before any plan exists) is preloaded with the audit set: `grill-me`, `grill-with-docs`, `grilling`, `domain-modeling`, `wayfinder`.
 - When a plan declares `## Proof: required`, the **executor** is injected with `proof-it-works` on every step, and the **planner** gets it again on each review round to check the report cites evidence files.
-- `research` and `prototype` resolve `wayfinder`'s ticket-type references when they are injected transitively.
-- Skills configured via `plannerSkills` or mentioned by name still inject as before.
+- `research` and `prototype` are **never** injected: both tell the reader to dispatch a background agent, and the planner cannot. `wayfinder`'s references to them stay in the text as documentation only.
+- User skills configured via `plannerSkills` or mentioned by name still inject through the skills service as before. A name that collides with a bundled one resolves to the **package** copy.
+
+## What changed in 0.5.2
+
+- **A silent stop no longer ends the loop.** In a review round, a reply with no tool call is the loop's only "end of round" signal, so a planner that concluded "review passed, continue" used to close the round with the plan unfinished. The loop now resumes the executor **once** when the reply states neither a delivery nor a completed plan, with the planner prompted to hand back rather than stop silently.
+- **Questions must go through `ask_user_question`.** Questions written into the reply body (`❓ **Q1** …`) are detected and the planner is sent back once to re-ask them through the tool. The bundled skills say so explicitly instead of only describing a prose format.
+- **Session goal.** The planner can `get_goal` / `create_goal` / `update_goal`; the executor cannot. When the task spans several handoffs the planner agrees the objective and its observable done condition with the user through `ask_user_question`, then creates the goal. While a goal is active the round cannot be closed — it must be marked complete first.
+- **The bundled skills are invisible.** They are no longer registered as runtime skills, so they do not appear in `/skill` or in any picker. See the section above.
 
 ## Notes
 
 - The planner plans and reviews; it does not run shell commands or write files. It can write long-term memory.
 - The executor reports back instead of asking the user; questions go through the planner.
+- Goal rounds: the host's `goal-round-driver` auto-continues an active goal when the agent is idle. It is independent of this loop's resume guard; this release does not coordinate the two.
 - TUI has no settings page — use `/orchestrator config`.
 - Each profile needs its own install and config.
 - Two roles only: the planner is also the reviewer; no parallel executors.

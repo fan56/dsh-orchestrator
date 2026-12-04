@@ -90,7 +90,7 @@ test('an unknown tool defaults to denied with the allowlist rule', async () => {
 
 test('the executor may not ask the user directly; the planner still can', async () => {
   const { executorDenialReason, plannerDenialReason } = await import('../policy.js')
-  for (const name of ['ask_user_question']) {
+  for (const name of ['ask_user_question', 'create_goal', 'update_goal']) {
     const reason = executorDenialReason(name)
     assert.ok(reason !== undefined, `${name} must be denied for the executor`)
     // The denial must route the question back to the planner, not the user.
@@ -101,5 +101,14 @@ test('the executor may not ask the user directly; the planner still can', async 
   // the full toolset), and the planner's ask path is unaffected.
   assert.equal(executorDenialReason('bash'), undefined)
   assert.equal(executorDenialReason('read'), undefined)
+  assert.equal(executorDenialReason('get_goal'), undefined)
   assert.equal(plannerDenialReason('ask_user_question'), undefined)
+})
+
+test('the planner owns the session goal: create / read / update allowed, never denied', async () => {
+  const { PLANNER_ALLOWED_TOOLS, plannerDenialReason } = await import('../policy.js')
+  for (const name of ['get_goal', 'create_goal', 'update_goal']) {
+    assert.ok(PLANNER_ALLOWED_TOOLS.has(name), `${name} must be on the planner allowlist`)
+    assert.equal(plannerDenialReason(name), undefined, `${name} must have no denial reason`)
+  }
 })
