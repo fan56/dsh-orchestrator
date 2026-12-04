@@ -356,7 +356,7 @@ describe('client bundle contract', () => {
     const en = Object.keys(__test.dictionaries.en ?? {}).sort()
     const zh = Object.keys(__test.dictionaries.zh ?? {}).sort()
     assert.deepEqual(zh, en)
-    for (const key of ['intro', 'plannerTitle', 'executorTitle', 'provider', 'model', 'effort', 'save', 'saved', 'refused', 'errRoutes', 'errSelf', 'errSame', 'errRange', 'stepCapShort', 'failShort', 'roundsShort']) {
+    for (const key of ['intro', 'plannerTitle', 'executorTitle', 'provider', 'model', 'effort', 'autosaveInvalid', 'retry', 'refused', 'errRoutes', 'errSelf', 'errSame', 'errRange', 'stepCapShort', 'failShort', 'roundsShort']) {
       assert.ok(key in (__test.dictionaries.en ?? {}), `missing en key ${key}`)
       assert.ok(key in (__test.dictionaries.zh ?? {}), `missing zh key ${key}`)
     }
@@ -1791,7 +1791,7 @@ describe('the dock displays whole-session state and phase cards live in the tran
     // Three-window opencode text needs ~130px; the old 110px cap clipped it.
     assert.match(__test.DOCK_CSS, /\.dsh-orc-quota \.dsh-orc-quotaText\{[^}]*max-width:230px/)
 
-    // Settings primary Save button uses theme-aware foreground instead of hardcoded #fff on light-in-dark brand fill
+    // Settings has no Save/Discard buttons: every change autosaves.
     const { ctx, registrations } = fakeContext()
     mod.apply(ctx)
     const rowPage = registrations.find(entry => entry.options.name === 'plugins.row.config')
@@ -1800,16 +1800,15 @@ describe('the dock displays whole-session state and phase cards live in the tran
       t, view: 'page',
       form: { state: { status: 'ready', value: { enabled: false }, revision: 1, writable: true }, mutate: async () => true },
     }))
-    const saveBtnStyle = (function findPrimary(node: unknown): Record<string, unknown> | undefined {
+    const actions = (function collect(node: unknown): Record<string, unknown>[] {
       const expanded = expandNode(node)
-      if (!expanded || typeof expanded !== 'object') return undefined
+      if (!expanded || typeof expanded !== 'object') return []
       const el = expanded as FakeElement
-      if (el.type === 'button' && (el.props?.style as Record<string, unknown> | undefined)?.background === 'var(--dsw-alias-brand-primary)') {
-        return el.props.style as Record<string, unknown>
-      }
-      return Array.isArray(el.children) ? el.children.map(findPrimary).find(Boolean) : undefined
+      const own = typeof el.props?.['data-action'] === 'string' ? [el.props as Record<string, unknown>] : []
+      return [...own, ...(Array.isArray(el.children) ? el.children.flatMap(collect) : [])]
     })(pageEl)
-    assert.equal(saveBtnStyle?.color, 'var(--dsw-alias-label-primary-foreground)')
+    assert.equal(actions.some(p => p['data-action'] === 'save' || p['data-action'] === 'discard'), false,
+      'the settings form must not render Save/Discard buttons')
   })
 
   it('renders the quota chip beside the think level when the provider reports windows', async () => {
@@ -2711,5 +2710,84 @@ describe('orchestrator dock helpers', () => {
     for (const reason of ['activate', 'off', 'handoff', 'review', 'progress', 'tool-failures', 'user', 'model-changed', 'done', 'direct']) {
       assert.ok(__test.REASON_KEYS[reason], reason)
     }
+  })
+})
+
+describe('settings autosave', () => {
+  type Call = { ops: Array<{ op: string, path: string[], value?: unknown }>, revision: unknown }
+  const base = { enabled: true, workspaceScoped: false, planner: route('p', 'strong'), executor: route('p', 'cheap', 'low') }
+  /** Render FormBody with a recording mutate; same hook slots across renders. */
+  const mount = (value: Record<string, unknown>, answer: (call: Call, n: number) => Promise<boolean> = async () => true) => {
+    resetFakeState()
+    const calls: Call[] = []
+    const state = { status: 'ready', writable: true, revision: 7, value: { ...base, ...value } }
+    const render = () => renderWithState(() => __test.FormBody?.({
+      t, state,
+      mutate: async (ops, revision) => { const call = { ops: ops as Call['ops'], revision }; calls.push(call); return answer(call, calls.length) },
+    }))
+    const byProp = (node: unknown, key: string): Record<string, unknown>[] => {
+      if (node === null || node === undefined || typeof node !== 'object') return []
+      if (Array.isArray(node)) return node.flatMap(child => byProp(child, key))
+      const el = node as FakeElement
+      return [
+        ...(key in (el.props ?? {}) ? [el.props as Record<string, unknown>] : []),
+        ...(Array.isArray(el.children) ? el.children.flatMap(child => byProp(child, key)) : []),
+      ]
+    }
+    return { render, byProp, calls }
+  }
+
+  it('changing the enabled checkbox writes exactly once with the current revision', async () => {
+    const { render, byProp, calls } = mount({})
+    const page = render()
+    const checkbox = byProp(page, 'data-field').find(p => p['data-field'] === 'enabled')
+    assert.ok(checkbox)
+    ;(checkbox['onChange'] as (e: { target: { checked: boolean } }) => void)({ target: { checked: false } })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(calls.length, 1, 'one change must produce exactly one write')
+    assert.deepEqual(calls[0].ops, [{ op: 'set', path: ['enabled'], value: false }])
+    assert.equal(calls[0].revision, 7)
+  })
+
+  it('an out-of-range number is NOT written and is flagged beside the field', async () => {
+    const { render, byProp, calls } = mount({})
+    const page = render()
+    const input = byProp(page, 'data-field').find(p => p['data-field'] === 'executorStepCap')
+    ;(input!['onChange'] as (e: { target: { value: string } }) => void)({ target: { value: '9999' } })
+    await new Promise(resolve => setTimeout(resolve, 500))
+    assert.equal(calls.length, 0, 'an invalid value must never reach mutate')
+    const flagged = byProp(render(), 'data-error').find(p => p['data-error'] === 'executorStepCap')
+    assert.ok(flagged, 'the invalid field must show an inline error')
+  })
+
+  it('a valid number is written after the 400ms debounce (not before)', async () => {
+    const { render, byProp, calls } = mount({})
+    const page = render()
+    const input = byProp(page, 'data-field').find(p => p['data-field'] === 'maxReviewRounds')
+    ;(input!['onChange'] as (e: { target: { value: string } }) => void)({ target: { value: '8' } })
+    await new Promise(resolve => setTimeout(resolve, 150))
+    assert.equal(calls.length, 0, 'must not write before the debounce elapses')
+    await new Promise(resolve => setTimeout(resolve, 350))
+    assert.equal(calls.length, 1)
+    assert.deepEqual(calls[0].ops, [{ op: 'set', path: ['maxReviewRounds'], value: 8 }])
+  })
+
+  it('a refused write shows a persistent error with Retry, and Retry re-sends the latest revision', async () => {
+    let answer = false
+    const { render, byProp, calls } = mount({}, async () => answer)
+    const page = render()
+    const checkbox = byProp(page, 'data-field').find(p => p['data-field'] === 'enabled')
+    ;(checkbox!['onChange'] as (e: { target: { checked: boolean } }) => void)({ target: { checked: false } })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(calls.length, 1)
+    const afterRefusal = render()
+    const retry = byProp(afterRefusal, 'data-action').find(p => p['data-action'] === 'retry')
+    assert.ok(retry, 'a refused write must offer Retry')
+    assert.equal(calls.length, 1, 'nothing re-sent until Retry is clicked')
+    answer = true
+    ;(retry!['onClick'] as () => void)()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(calls.length, 2, 'Retry re-sends the write')
+    assert.deepEqual(calls[1].ops, calls[0].ops, 'Retry carries the same change')
   })
 })

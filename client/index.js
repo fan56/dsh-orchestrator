@@ -71,7 +71,7 @@ window.__ModuleLoader__.load({
       zh: {
         panelLabel: 'Orchestrator',
         panelTitle: 'Orchestrator',
-        panelDesc: '改动保存后立即生效，无需重启。',
+        panelDesc: '改动自动保存，立即生效，无需重启。',
         summaryUnconfigured: '未配置 planner / executor',
         intro: '规划用强模型、执行用便宜模型；角色随步骤自动切换，模型徽章始终显示 Orchestrator。',
         plannerTitle: 'Planner（规划 + 复核）',
@@ -96,7 +96,7 @@ window.__ModuleLoader__.load({
         pickModel: '选择模型…',
         unavailableOption: '（当前值，目录中不可见）',
         catalogLoading: '正在读取模型目录…',
-        catalogError: '模型目录读取失败；已有路由仍可保存。',
+        catalogError: '模型目录读取失败；已有路由仍可配置。',
         manualModel: '模型 id（该 provider 没有可列出的模型）',
         limitsTitle: '循环阈值',
         quotaTitle: '显示模型额度',
@@ -115,31 +115,26 @@ window.__ModuleLoader__.load({
         roundsLabel: 'plan 最多 send-back 轮数',
         roundsShort: '复核轮数',
         roundsHint: '1–10，默认 2',
-        save: '保存',
-        discard: '放弃修改',
-        saving: '保存中…',
-        saved: '已保存；下一次角色切换生效。',
-        noChanges: '没有改动。',
-        refused: 'Host 拒绝了这次写入（配置可能已在别处修改），请再保存一次。',
+        autosaveInvalid: '有字段无效，未写入。',
+        retry: '重试',
+        refused: 'Host 拒绝了这次写入（配置可能已在别处修改），请重试。',
         failed: '写入失败：{error}',
         unavailable: '该 Host 没有暴露这个插件的可写配置。',
         loading: '正在读取配置…',
         readOnly: '当前 profile 不可写；只能查看。',
         currentTitle: '当前生效',
         currentOff: '未启用',
-        dirty: '有未保存的修改',
         errRoutes: '启用前需要 planner 和 executor 各自的 provider 与模型。',
         errSelf: 'provider 不能是插件自己的虚拟路由 dsh-orchestrator。',
         errSame: 'planner 与 executor 是同一个模型 + 同一个 effort，Orchestrator 不会激活。',
         errRange: '需要 {min}–{max} 之间的整数。',
         scopeTitle: '配置作用域',
         scopeGlobal: '全局（所有工作区）',
-        scopeHint: '默认按工作区独立保存：同一插件在不同目录可以有各自的 planner / executor；关闭后共用全局配置。',
+        scopeHint: '默认按工作区独立配置：同一插件在不同目录可以有各自的 planner / executor；关闭后共用全局配置。',
         workspaceScopedTitle: '按工作区独立保存',
-        workspaceScopedOn: '开：保存写入当前工作区，其他工作区不受影响。',
+        workspaceScopedOn: '开：改动写入当前工作区，其他工作区不受影响。',
         workspaceScopedOff: '关：所有工作区共用下面的全局配置，已保存的工作区配置保留但不生效。',
         noWorkspaces: '还没有已注册的工作区：先在左侧添加工作区，或先在全局作用域配置。',
-        savedWorkspace: '已保存到工作区：{path}',
         workspaceOnlyHint: '这一层只写与全局不同的值；改回与全局一致会自动继承全局。',
         workspaceFallback: '（工作区）',
         dockTitle: 'Orchestrator',
@@ -250,7 +245,7 @@ window.__ModuleLoader__.load({
       en: {
         panelLabel: 'Orchestrator',
         panelTitle: 'Orchestrator',
-        panelDesc: 'Changes apply on save; no restart needed.',
+        panelDesc: 'Changes save automatically and apply at once; no restart needed.',
         summaryUnconfigured: 'planner / executor not configured',
         intro: 'Plan with the strong model, execute with the cheap one. Roles switch per step while the badge stays Orchestrator.',
         plannerTitle: 'Planner (plan + review)',
@@ -275,7 +270,7 @@ window.__ModuleLoader__.load({
         pickModel: 'Choose a model…',
         unavailableOption: '(current value, not in catalog)',
         catalogLoading: 'Reading the model catalog…',
-        catalogError: 'The model catalog failed to load; existing routes can still be saved.',
+        catalogError: 'The model catalog failed to load; existing routes can still be configured.',
         manualModel: 'Model id (this provider lists no models)',
         limitsTitle: 'Loop limits',
         quotaTitle: 'Show model quota',
@@ -294,31 +289,26 @@ window.__ModuleLoader__.load({
         roundsLabel: 'Maximum plan send-backs',
         roundsShort: 'review rounds',
         roundsHint: '1–10, default 2',
-        save: 'Save',
-        discard: 'Discard changes',
-        saving: 'Saving…',
-        saved: 'Saved; it applies at the next role switch.',
-        noChanges: 'No changes.',
-        refused: 'The Host refused the write (the configuration may have changed elsewhere). Save again.',
+        autosaveInvalid: 'Some fields are invalid; not saved.',
+        retry: 'Retry',
+        refused: 'The Host refused the write (the configuration may have changed elsewhere). Retry.',
         failed: 'Write failed: {error}',
         unavailable: 'This Host does not expose a writable configuration for this plugin.',
         loading: 'Reading the configuration…',
         readOnly: 'This profile is not writable; the page is read-only.',
         currentTitle: 'In effect',
         currentOff: 'disabled',
-        dirty: 'Unsaved changes',
         errRoutes: 'Enable requires a provider and model for both planner and executor.',
         errSelf: 'A provider cannot be the plugin\'s own virtual route, dsh-orchestrator.',
         errSame: 'The planner and executor are the same model with the same effort; Orchestrator will not activate.',
         errRange: 'Needs an integer between {min} and {max}.',
         scopeTitle: 'Configuration scope',
         scopeGlobal: 'Global (all workspaces)',
-        scopeHint: 'Saved per workspace by default: the same plugin can use different planner / executor routes in different folders. Off shares the global configuration.',
-        workspaceScopedTitle: 'Save separately per workspace',
-        workspaceScopedOn: 'On: saves go to the current workspace and leave other workspaces alone.',
+        scopeHint: 'Per workspace by default: the same plugin can use different planner / executor routes in different folders. Off shares the global configuration.',
+        workspaceScopedTitle: 'Separate configuration per workspace',
+        workspaceScopedOn: 'On: changes go to the current workspace and leave other workspaces alone.',
         workspaceScopedOff: 'Off: every workspace uses the global configuration below; saved workspace values stay on disk but are ignored.',
         noWorkspaces: 'No workspace is registered yet: add one in the sidebar first, or configure the global scope.',
-        savedWorkspace: 'Saved to workspace: {path}',
         workspaceOnlyHint: 'This layer stores only values that differ from the global one; matching the global value inherits it again.',
         workspaceFallback: '(workspace)',
         dockTitle: 'Orchestrator',
@@ -548,6 +538,17 @@ window.__ModuleLoader__.load({
         }
       }
       return errors
+    }
+
+    /** Map validate()'s error strings to the field that produced them. */
+    function errorsToFields(errors, t) {
+      const out = {}
+      for (const error of errors) {
+        for (const key of Object.keys(LIMITS)) {
+          if (error.startsWith(`${t(LIMITS[key].label)}:`)) out[key] = error.split(': ').slice(1).join(': ')
+        }
+      }
+      return out
     }
 
     /** Only the leaves that differ from the accepted values, as settings path ops. */
@@ -1091,31 +1092,29 @@ window.__ModuleLoader__.load({
      *   workspace scope is selected. `workspaceScoped` (default on) decides
      *   whether the Host applies them.
      */
+    /** Debounce delay for number inputs and the new-combo name. */
+    const AUTOSAVE_DEBOUNCE_MS = 400
+
     function FormBody({ t, state, mutate }) {
       const snapshot = state
       const [catalog, setCatalog] = useState(() => (catalogStore !== null ? catalogStore.snapshot() : { status: 'idle', groups: [], error: null }))
       const [draft, setDraft] = useState(null)
-      const [saving, setSaving] = useState(false)
+      const [fieldErrors, setFieldErrors] = useState({})
       const [notice, setNotice] = useState(null)
       const [scope, setScope] = useState(() => readScopeChoice() || GLOBAL_SCOPE)
       const [comboTab, setComboTab] = useState('orchestrator')
       const [newComboName, setNewComboName] = useState('')
       const [workspaceRows, setWorkspaceRows] = useState(() => (workspaceStore !== null ? workspaceStore.snapshot() : []))
+      // The last successfully written values + revision, and the pending write.
+      const baseRef = useRef(null)
+      const pendingRef = useRef(null)
+      const timerRef = useRef(null)
       useEffect(() => (catalogStore === null
         ? undefined
         : catalogStore.subscribe(() => { setCatalog(catalogStore.snapshot()) })), [])
       useEffect(() => (workspaceStore === null
         ? undefined
         : workspaceStore.subscribe(() => { setWorkspaceRows(workspaceStore.snapshot()) })), [])
-
-      // A new Host revision (our own save, or an edit elsewhere) refences the
-      // draft, so a retry after a refusal always carries the current revision.
-      useEffect(() => {
-        const revision = snapshot ? snapshot.revision : undefined
-        setDraft(current => (current !== null && revision !== undefined && current.revision !== revision
-          ? { ...current, revision }
-          : current))
-      }, [snapshot ? snapshot.revision : undefined])
 
       const raw = snapshot && snapshot.value && typeof snapshot.value === 'object' ? snapshot.value : {}
       const scoped = scopedOf(raw)
@@ -1140,9 +1139,12 @@ window.__ModuleLoader__.load({
       const scopedPath = scoped && scope !== GLOBAL_SCOPE && seen.has(scope) ? scope : null
       const effectiveScope = scopedPath === null ? GLOBAL_SCOPE : scopedPath
       const previousOverride = scopedPath === null ? undefined : (overrides[scopedPath] || {})
-      const accepted = scopedPath === null ? globalDraft : applied(globalDraft, previousOverride)
-      const editing = draft !== null
-      const values = editing ? draft.values : accepted
+      const serverAccepted = scopedPath === null ? globalDraft : applied(globalDraft, previousOverride)
+      // The base tracks our own successful writes so consecutive autosaves diff
+      // against what we last sent, not a stale Host snapshot that has not caught up.
+      const accepted = baseRef.current !== null && baseRef.current.scope === effectiveScope
+        ? baseRef.current.values : serverAccepted
+      const values = draft !== null ? draft.values : accepted
       // Named combos are global-only; the role editors and the footer follow
       // the selected tab, falling back to an empty route for a combo removed
       // by an edit elsewhere.
@@ -1151,37 +1153,85 @@ window.__ModuleLoader__.load({
         : (values.combos[comboTab] || { planner: routeOf(null, 'planner'), executor: routeOf(null, 'executor') })
       const usable = snapshot !== undefined && snapshot.status === 'ready'
       const writable = usable && snapshot.writable === true
-      const disabled = !writable || saving
+      const saving = pendingRef.current !== null
+      const disabled = !writable
 
-      const edit = (mutate) => {
+      // One revision-fenced write of `next`; called by every autosave.
+      const commit = async (next, scopePath, base, revision) => {
+        if (!mutate || !writable) return
+        const errors = validate(next, t)
+        if (errors.length > 0) {
+          setFieldErrors(errorsToFields(errors, t))
+          setNotice({ kind: 'error', text: t('autosaveInvalid') })
+          return
+        }
+        setFieldErrors({})
+        const ops = scopePath === null
+          ? diffOps(base, next)
+          : workspaceOps(globalDraft, scopePath, next, previousOverride)
+        if (ops.length === 0) {
+          setDraft(null)
+          setNotice(null)
+          return
+        }
+        pendingRef.current = true
+        try {
+          const ok = await mutate(ops, revision)
+          if (ok) {
+            baseRef.current = { values: next, scope: scopePath, revision: revision + 1 }
+            setDraft(null)
+            setNotice(null)
+          } else {
+            // Host refused (e.g. a concurrent edit): keep the latest values and
+            // revision so the retry carries the freshest revision we know.
+            pendingRef.current = { values: next, scope: scopePath, revision }
+            setNotice({ kind: 'error', text: t('refused'), retry: true })
+          }
+        } catch (error) {
+          pendingRef.current = { values: next, scope: scopePath, revision }
+          setNotice({ kind: 'error', text: t('failed', { error: String(error && error.message ? error.message : error) }), retry: true })
+        }
+      }
+
+      // Apply a local change and autosave it. `debounce` defers the write for
+      // keystroke-driven fields; all other controls write immediately.
+      const change = (transform, { debounce = false } = {}) => {
+        const base = baseRef.current !== null && baseRef.current.scope === effectiveScope
+          ? baseRef.current : { values: accepted, scope: scopedPath, revision: snapshot ? snapshot.revision : 0 }
+        const next = transform(values)
+        const revision = pendingRef.current && typeof pendingRef.current === 'object'
+          ? pendingRef.current.revision : base.revision
+        setDraft({ values: next, revision })
         setNotice(null)
-        setDraft(current => {
-          const base = current !== null ? current : { values: accepted, revision: snapshot ? snapshot.revision : undefined }
-          return { values: mutate(base.values), revision: base.revision }
-        })
+        const run = () => { void commit(next, scopedPath, base.values, revision) }
+        if (timerRef.current !== null) { clearTimeout(timerRef.current); timerRef.current = null }
+        if (debounce) timerRef.current = setTimeout(() => { timerRef.current = null; run() }, AUTOSAVE_DEBOUNCE_MS)
+        else run()
+      }
+
+      const retry = () => {
+        const pending = pendingRef.current
+        if (pending === null || typeof pending !== 'object') return
+        void commit(pending.values, pending.scope, baseRef.current !== null && baseRef.current.scope === pending.scope ? baseRef.current.values : serverAccepted, pending.revision)
       }
 
       const selectScope = (next) => {
+        // Scope changes are local navigation only; no config value changes.
         setDraft(null)
         setNotice(null)
-        // Combos are global-only: a workspace edit has no named combo to show.
         setComboTab('orchestrator')
         setScope(next)
         writeScopeChoice(next)
       }
 
       const toggleScoped = (checked) => {
-        setNotice(null)
         setScope(GLOBAL_SCOPE)
         writeScopeChoice(GLOBAL_SCOPE)
-        setDraft(current => {
-          const base = current !== null && scopedPath === null ? current.values : globalDraft
-          return { values: { ...base, workspaceScoped: checked }, revision: snapshot ? snapshot.revision : undefined }
-        })
+        change(current => ({ ...current, workspaceScoped: checked }))
       }
 
       const onRoute = (role, field, value) => {
-        edit(current => {
+        change(current => {
           if (comboTab === 'orchestrator') {
             const next = { ...current, [role]: { ...current[role], [field]: value } }
             if (field === 'provider') next[role].model = ''
@@ -1202,26 +1252,20 @@ window.__ModuleLoader__.load({
           setNotice({ kind: 'error', text: t('errComboName') })
           return
         }
-        // Check the draft on screen, not the snapshot the page opened with;
-        // hasOwn keeps inherited keys such as `constructor` from colliding.
         if (Object.hasOwn(combosOf(values), name)) {
           setNotice({ kind: 'error', text: t('errComboExists') })
           return
         }
-        edit(current => (Object.hasOwn(combosOf(values), name) ? current : {
+        change(current => ({
           ...current,
-          combos: {
-            ...current.combos,
-            [name]: { planner: routeOf(null, 'planner'), executor: routeOf(null, 'executor') },
-          },
+          combos: { ...current.combos, [name]: { planner: routeOf(null, 'planner'), executor: routeOf(null, 'executor') } },
         }))
         setComboTab(name)
         setNewComboName('')
-        setNotice(null)
       }
 
       const deleteCombo = (name) => {
-        edit(current => {
+        change(current => {
           const combos = { ...current.combos }
           delete combos[name]
           return { ...current, combos }
@@ -1230,40 +1274,12 @@ window.__ModuleLoader__.load({
       }
 
       const onCount = (key, text) => {
-        edit(current => ({ ...current, [key]: text === '' ? '' : Number(text) }))
-      }
-
-      const save = async () => {
-        if (!mutate || saving || !writable) return
-        const next = editing ? draft.values : accepted
-        const errors = validate(next, t)
-        if (errors.length > 0) {
-          setNotice({ kind: 'error', text: errors[0] })
-          return
-        }
-        const ops = scopedPath === null
-          ? diffOps(accepted, next)
-          : workspaceOps(globalDraft, scopedPath, next, previousOverride)
-        if (ops.length === 0) {
-          setDraft(null)
-          setNotice({ kind: 'saved', text: t('noChanges') })
-          return
-        }
-        setSaving(true)
-        setNotice(null)
-        const revision = editing ? draft.revision : snapshot.revision
-        try {
-          const acceptedWrite = await mutate(ops, revision)
-          if (acceptedWrite) {
-            setDraft(null)
-            setNotice({ kind: 'saved', text: scopedPath === null ? t('saved') : t('savedWorkspace', { path: scopedPath }) })
-          } else {
-            setNotice({ kind: 'error', text: t('refused') })
-          }
-        } catch (error) {
-          setNotice({ kind: 'error', text: t('failed', { error: String(error && error.message ? error.message : error) }) })
-        } finally {
-          setSaving(false)
+        // Invalid numbers are kept in the draft and flagged but NOT written.
+        const value = text === '' ? '' : Number(text)
+        change(current => ({ ...current, [key]: value }), { debounce: true })
+        const limit = LIMITS[key]
+        if (value === '' || !Number.isInteger(value) || value < limit.min || value > limit.max) {
+          setFieldErrors({ [key]: t('errRange', { min: limit.min, max: limit.max }) })
         }
       }
 
@@ -1383,7 +1399,6 @@ window.__ModuleLoader__.load({
         h('section', { style: S.section, 'data-role': 'loop' },
           h('div', { style: S.sectionHead },
             h('h4', { style: S.sectionTitle }, t('limitsTitle')),
-            editing ? h('span', { style: S.hint }, t('dirty')) : null,
           ),
           h('div', { style: S.switchRow },
             h('input', {
@@ -1393,7 +1408,7 @@ window.__ModuleLoader__.load({
               checked: values.enabled,
               disabled,
               'data-field': 'enabled',
-              onChange: event => { edit(current => ({ ...current, enabled: event.target.checked })) },
+              onChange: event => { change(current => ({ ...current, enabled: event.target.checked })) },
             }),
             h('div', {},
               h('label', { htmlFor: 'dsh-orchestrator-enabled', style: S.label }, t('enabledTitle')),
@@ -1408,7 +1423,7 @@ window.__ModuleLoader__.load({
               checked: values.quotaEnabled,
               disabled: disabled || scopedPath !== null,
               'data-field': 'quotaEnabled',
-              onChange: event => { edit(current => ({ ...current, quotaEnabled: event.target.checked })) },
+              onChange: event => { change(current => ({ ...current, quotaEnabled: event.target.checked })) },
             }),
             h('div', {},
               h('label', { htmlFor: 'dsh-orchestrator-quota', style: S.label }, t('quotaTitle')),
@@ -1431,6 +1446,7 @@ window.__ModuleLoader__.load({
                 'data-field': 'executorStepCap',
                 onChange: event => { onCount('executorStepCap', event.target.value) },
               }),
+              fieldErrors.executorStepCap ? h('span', { style: S.error, 'data-error': 'executorStepCap' }, fieldErrors.executorStepCap) : null,
             ),
             h(Field, { label: t('failLabel'), hint: t('failHint'), field: 'toolFailThreshold' },
               h('input', {
@@ -1445,6 +1461,7 @@ window.__ModuleLoader__.load({
                 'data-field': 'toolFailThreshold',
                 onChange: event => { onCount('toolFailThreshold', event.target.value) },
               }),
+              fieldErrors.toolFailThreshold ? h('span', { style: S.error, 'data-error': 'toolFailThreshold' }, fieldErrors.toolFailThreshold) : null,
             ),
             h(Field, { label: t('roundsLabel'), hint: t('roundsHint'), field: 'maxReviewRounds' },
               h('input', {
@@ -1459,6 +1476,7 @@ window.__ModuleLoader__.load({
                 'data-field': 'maxReviewRounds',
                 onChange: event => { onCount('maxReviewRounds', event.target.value) },
               }),
+              fieldErrors.maxReviewRounds ? h('span', { style: S.error, 'data-error': 'maxReviewRounds' }, fieldErrors.maxReviewRounds) : null,
             ),
           ),
         ),
@@ -1468,22 +1486,15 @@ window.__ModuleLoader__.load({
               ? notice.text
               : `${t('currentTitle')}: ${snapshot.value && snapshot.value.enabled === true ? '' : `${t('currentOff')} · `}${routeText(activeRoutes.planner, t)} → ${routeText(activeRoutes.executor, t)} · ${t('comboCurrent')}: ${comboTab === 'orchestrator' ? 'orchestrator' : `orchestrator-${comboTab}`}${scopedPath === null ? '' : ` · ${scopedPath}`}`),
           h('div', { style: S.actions },
-            editing
+            notice && notice.retry
               ? h('button', {
                 type: 'button',
-                style: S.button,
-                disabled: saving,
-                'data-action': 'discard',
-                onClick: () => { setDraft(null); setNotice(null) },
-              }, t('discard'))
+                style: S.primary,
+                disabled: disabled || saving,
+                'data-action': 'retry',
+                onClick: retry,
+              }, t('retry'))
               : null,
-            h('button', {
-              type: 'button',
-              style: Object.assign({}, S.primary, (!editing || disabled) ? { opacity: 0.55, cursor: 'default' } : {}),
-              disabled: !editing || disabled,
-              'data-action': 'save',
-              onClick: () => { void save() },
-            }, saving ? t('saving') : t('save')),
           ),
         ),
       )
