@@ -23,12 +23,12 @@
 
 export type QuotaProvider = 'opencode' | 'zai' | 'minimax'
 
-/** One usage window. `usedPct` is percent *used* (minimax's remaining is inverted at parse). */
+/** One usage window. `remainingPct` is percent *remaining* (opencode/zai's used is inverted at parse). */
 export interface QuotaWindow {
   /** Stable window key: `5h` (short rolling), `w` (weekly), `m` (monthly). */
   key: '5h' | 'w' | 'm'
-  /** Percent used, 0–100. */
-  usedPct: number
+  /** Percent remaining, 0–100. */
+  remainingPct: number
   /** Epoch ms when the window resets, when the provider discloses one. */
   resetsAt?: number
 }
@@ -125,10 +125,22 @@ export function isChinaRoute(routeId: string, baseURL: string | undefined): bool
 
 // ---------------------------------------------------------------- shared parsing
 
+/**
+ * Range-check a raw percent then invert it into a remaining percentage.
+ * `100 - raw` is computed on the *raw* value before rounding, so 99.6% used
+ * becomes exactly 0% remaining (exhaustion) and 0.4% used becomes 100%.
+ * `100.4`/negatives are out of range and rejected rather than clamped.
+ */
+function remainingFromUsed(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined
+  if (value < 0 || value > 100) return undefined
+  const remaining = 100 - value
+  return Math.round(remaining < 0 ? 0 : remaining > 100 ? 100 : remaining)
+}
+
+/** Range-check a value that is already a remaining percentage (minimax). */
 function clampPct(value: unknown): number | undefined {
   if (typeof value !== 'number' || !Number.isFinite(value)) return undefined
-  // Range-check the raw value: `99.6` is in range and rounds to 100, but
-  // `100.4` is out of range and must be rejected rather than clamped.
   if (value < 0 || value > 100) return undefined
   return Math.round(value)
 }
@@ -150,15 +162,18 @@ function epochOf(value: unknown): number | undefined {
 // ---------------------------------------------------------------- opencode go
 
 /**
- * opencode go usage: `{ rolling: {status, percent, resetsAt}, weekly: ..., monthly: ... }`.
- * `status: 'ok' | 'rate_limited' | ...`; every window is *percent used*.
- * 403 (no Go subscription) is handled by the caller, not here.
+ * opencode go usage: `{ rolling: {...}, weekly: ..., monthly: ... }` optionally
+ * wrapped in a `usage` envelope (live 2026-12-04 response). Each window is
+ * `{status, percent, resetsAt}`, all *percent used*.
+ * `status: 'ok' | 'rate_limited' | ...`; 403 (no Go subscription) is handled
+ * by the caller, not here.
  */
 export function parseOpencodeUsage(body: unknown): QuotaParse {
   if (body === null || typeof body !== 'object' || Array.isArray(body)) {
     return { windows: [], error: 'body is not an object' }
   }
-  const source = body as Record<string, unknown>
+  const top = body as Record<string, unknown>
+  const source = (top.usage !== null && typeof top.usage === 'object' && !Array.isArray(top.usage) ? top.usage : top) as Record<string, unknown>
   const slots: ReadonlyArray<readonly [QuotaWindow['key'], string]> = [
     ['5h', 'rolling'],
     ['w', 'weekly'],
@@ -169,10 +184,10 @@ export function parseOpencodeUsage(body: unknown): QuotaParse {
     const raw = source[field]
     if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) continue
     const window = raw as Record<string, unknown>
-    const usedPct = clampPct(window.percent ?? window.usedPercent ?? window.percentage)
-    if (usedPct === undefined) continue
+    const remainingPct = remainingFromUsed(window.percent ?? window.usedPercent ?? window.percentage)
+    if (remainingPct === undefined) continue
     const resetsAt = epochOf(window.resetsAt ?? window.resetAt)
-    windows.push({ key, usedPct, ...(resetsAt === undefined ? {} : { resetsAt }) })
+    windows.push({ key, remainingPct, ...(resetsAt === undefined ? {} : { resetsAt }) })
   }
   if (windows.length === 0) return { windows: [], error: 'no usable usage windows' }
   return { windows }
@@ -181,35 +196,39 @@ export function parseOpencodeUsage(body: unknown): QuotaParse {
 // ---------------------------------------------------------------- zai
 
 /**
- * zai usage limit: `{ limits: [{ kind: 'TOKENS_LIMIT'|'CREDIT_LIMIT'|'TIME_LIMIT',
- * unit: 3|6, number: N, percent|usagePercent|percentUsed, resetTime }] }`.
- * `unit=3, number=5` = 5h window; `unit=6, number=1` = weekly; `TIME_LIMIT` =
- * monthly MCP. Percent fields are *used*. The pro-protocol bodies carry no
- * monthly row at all — only present windows are emitted.
+ * zai usage limit: `{ limits: [...] }`, optionally wrapped in a `{ data: ... }`
+ * envelope (live 2026-12-04 response). Rows carry `kind|type` and a percent in
+ * `percent|usagePercent|percentUsed|usedPercent|percentage`, reset in
+ * `resetTime|resetAt|resetsAt|nextResetTime`. Percent fields are *used*.
+ * `unit=3, number=5` = 5h; `unit=6, number=1` = weekly; `TIME_LIMIT` = monthly
+ * MCP. Pro-protocol bodies carry no monthly row — only present windows show.
  */
 export function parseZaiLimit(body: unknown): QuotaParse {
   if (body === null || typeof body !== 'object' || Array.isArray(body)) {
     return { windows: [], error: 'body is not an object' }
   }
-  const limits = (body as Record<string, unknown>).limits
+  const top = body as Record<string, unknown>
+  const source = (top.data !== null && typeof top.data === 'object' && !Array.isArray(top.data)
+    ? top.data : top) as Record<string, unknown>
+  const limits = source.limits
   if (!Array.isArray(limits)) return { windows: [], error: 'body has no limits array' }
   const windows: QuotaWindow[] = []
   for (const raw of limits) {
     if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) continue
     const limit = raw as Record<string, unknown>
-    const usedPct = clampPct(limit.percent ?? limit.usagePercent ?? limit.percentUsed ?? limit.usedPercent)
-    if (usedPct === undefined) continue
+    const remainingPct = remainingFromUsed(limit.percent ?? limit.usagePercent ?? limit.percentUsed ?? limit.usedPercent ?? limit.percentage)
+    if (remainingPct === undefined) continue
     let key: QuotaWindow['key']
-    // The monthly row is identified by kind alone; the rolling rows by unit
-    // plus the window length, so a `unit: 3, number: 1` (1h) quota never
-    // displaces the real 5h window.
-    if (limit.kind === 'TIME_LIMIT') key = 'm'
+    // The monthly row is identified by kind/type alone; rolling rows by unit
+    // plus window length, so a `unit: 3, number: 1` (1h) quota never displaces
+    // the real 5h window.
+    if (limit.kind === 'TIME_LIMIT' || limit.type === 'TIME_LIMIT') key = 'm'
     else if (limit.unit === 6 && (limit.number === undefined || limit.number === 1)) key = 'w'
     else if (limit.unit === 3 && (limit.number === undefined || limit.number === 5)) key = '5h'
     else continue
     if (windows.some(existing => existing.key === key)) continue
-    const resetsAt = epochOf(limit.resetTime ?? limit.resetAt ?? limit.resetsAt)
-    windows.push({ key, usedPct, ...(resetsAt === undefined ? {} : { resetsAt }) })
+    const resetsAt = epochOf(limit.resetTime ?? limit.resetAt ?? limit.resetsAt ?? limit.nextResetTime)
+    windows.push({ key, remainingPct, ...(resetsAt === undefined ? {} : { resetsAt }) })
   }
   if (windows.length === 0) return { windows: [], error: 'no usable limit rows' }
   return { windows }
@@ -220,7 +239,7 @@ export function parseZaiLimit(body: unknown): QuotaParse {
 /**
  * minimax token plan remains: `{ detail: [{ model_name: 'general', five_hour_remains_percent,
  * five_hour_status, week_remains_percent, week_status, month_remains_percent, month_status, ...reset times }] }`.
- * Values are *remaining* percent — inverted here so every window is *used*.
+ * Values are *remaining* percent — kept as-is, like every window now.
  * `*_status === 3` means the window is exhausted/irrelevant and is hidden
  * (the API reports a meaningless 100% for it); `plan not found` bodies yield
  * an error so the chip disappears entirely.
@@ -257,7 +276,7 @@ export function parseMinimaxRemains(body: unknown): QuotaParse {
     const remains = clampPct(entry[remainsField])
     if (remains === undefined) continue
     const resetsAt = epochOf(entry[resetField])
-    windows.push({ key, usedPct: 100 - remains, ...(resetsAt === undefined ? {} : { resetsAt }) })
+    windows.push({ key, remainingPct: remains, ...(resetsAt === undefined ? {} : { resetsAt }) })
   }
   if (windows.length === 0) return { windows: [], error: 'no usable remains rows' }
   return { windows }
@@ -274,16 +293,16 @@ export function parseQuotaBody(provider: QuotaProvider, body: unknown): QuotaPar
 
 const WINDOW_LABEL: Record<QuotaWindow['key'], string> = { '5h': '5h', w: 'W', m: 'M' }
 
-/** One window as `5h 30%`; hidden when out of range (defensive — parsers clamp already). */
+/** One window as `5h 70%` (percent remaining); hidden when out of range (defensive — parsers clamp already). */
 function windowText(window: QuotaWindow): string | undefined {
   const label = WINDOW_LABEL[window.key]
   if (label === undefined) return undefined
-  const pct = clampPct(window.usedPct)
+  const pct = clampPct(window.remainingPct)
   if (pct === undefined) return undefined
   return `${label} ${pct}%`
 }
 
-/** The dock chip's text: `5h 30% | M 3%` (`| W 3%` when only a weekly window exists). */
+/** The dock chip's text: `5h 70% | W 9%` (`| M 3%` when only a monthly window exists). */
 export function formatQuota(windows: readonly QuotaWindow[]): string {
   return windows
     .map(windowText)
@@ -291,12 +310,15 @@ export function formatQuota(windows: readonly QuotaWindow[]): string {
     .join(' | ')
 }
 
-/** The dock chip's level: `err` at ≥100, `warn` at ≥80, else `ok`. */
+/**
+ * The dock chip's level by remaining, worst window wins:
+ * `err` below 10 (red), `warn` at 10–20 (yellow), else `ok` (green).
+ */
 export function quotaLevel(windows: readonly QuotaWindow[]): 'ok' | 'warn' | 'err' {
   let worst: 'ok' | 'warn' | 'err' = 'ok'
   for (const window of windows) {
-    if (window.usedPct >= 100) return 'err'
-    if (window.usedPct >= 80) worst = 'warn'
+    if (window.remainingPct < 10) return 'err'
+    if (window.remainingPct <= 20) worst = 'warn'
   }
   return worst
 }
