@@ -42,6 +42,7 @@ Three entry points, all editing the same config:
 | `maxReviewRounds` | Send-backs per plan before the planner must report | `5` |
 | `workspaceScoped` | Enable per-workspace overrides | `true` |
 | `workspaces` | Overrides keyed by absolute workspace path | `{}` |
+| `quotaEnabled` | Show the dock quota chip and allow usage queries | `false` |
 
 Equivalent YAML (profile `cordis.patch.yml`):
 
@@ -70,9 +71,17 @@ Equivalent YAML (profile `cordis.patch.yml`):
 
 With `workspaceScoped` on, the config for the current workspace overrides the global values; only keys listed there are changed, the rest are inherited. Turn it off to use global values everywhere (saved overrides stay in the file but are ignored). Workspace overrides only affect the default combination, not named ones. Planner and executor on the same provider + model + effort means nothing to orchestrate — the loop does not activate.
 
+**Autosave.** Every change in the settings page is written immediately (number fields after a 400 ms debounce); there is no Save button. Invalid numbers are flagged in place and are not written. If a write is refused, the page keeps the value and offers **Retry**.
+
+**Local snapshot / restore.** Model-related settings (routes, combos, limits, workspace overrides, `plannerSkills`) are mirrored to `dsh-orchestrator.config.json` in the active profile directory (`~/.dsh/profiles/<profile>/`). If the plugin is uninstalled and reinstalled, the next start restores that snapshot **only when the config is completely unconfigured** (both routes empty and no combos) — an existing configuration is never overwritten. Behavior switches (`enabled`, `quotaEnabled`) are not snapshotted; they keep their own defaults on a fresh install.
+
+### Quota chip
+
+When `quotaEnabled` is on, the dock shows a chip with each usage window's **remaining** percentage (e.g. `5h 70% | W 9%`) for opencode go, zai and minimax. Colors follow remaining capacity: yellow at ≤20%, red at 0. No keys are read and no usage request is sent while the switch is off. It is **off by default**.
+
 ### Switching combinations
 
-The configuration page's **Combinations** section manages combination settings (create/delete tabs, edit each named tab's routes and save). To switch the **current session** to a combination, use the selector next to **Enable Orchestrator** in the model menu, or run `/orchestrator on [name]` (e.g. `/orchestrator on glm`; no argument selects the default). Switching is instant; the model badge shows `Orchestrator · <name>`. `/orchestrator status` shows the current `combo`.
+The configuration page's **Combinations** section manages combination settings (create/delete tabs, edit each named tab's routes; changes save automatically). To switch the **current session** to a combination, use the selector next to **Enable Orchestrator** in the model menu, or run `/orchestrator on [name]` (e.g. `/orchestrator on glm`; no argument selects the default). Switching is instant; the model badge shows `Orchestrator · <name>`. `/orchestrator status` shows the current `combo`.
 
 The first combination is fixed as `orchestrator` (the top-level `planner` / `executor` routes) and cannot be deleted. Additional combinations are exposed as virtual models with the id `orchestrator-<name>`: `<name>` is lowercase letters, digits and hyphens (up to 32 chars) and case-sensitive. The enable switch and loop limits are shared globally.
 

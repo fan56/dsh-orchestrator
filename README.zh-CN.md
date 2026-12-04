@@ -42,6 +42,7 @@ dsh plugin --profile <web|desktop> add @aiwayds/dsh-orchestrator
 | `maxReviewRounds` | 每份计划最多打回多少次，之后 planner 必须给出结论 | `5` |
 | `workspaceScoped` | 是否启用按工作区覆盖配置 | `true` |
 | `workspaces` | 以工作区绝对路径为键的覆盖项 | `{}` |
+| `quotaEnabled` | 是否在 dock 显示额度芯片并允许用量查询 | `false` |
 
 等价 YAML（profile 的 `cordis.patch.yml`）：
 
@@ -70,9 +71,17 @@ dsh plugin --profile <web|desktop> add @aiwayds/dsh-orchestrator
 
 `workspaceScoped` 开启时，当前工作区的配置会覆盖全局值；只覆盖其中列出的键，其余继承全局值。关闭后所有工作区只用全局值（已保存的覆盖项仍保留在文件中，但被忽略）。工作区覆盖只作用于默认组合，不影响具名组合。planner 与 executor 的 provider + model + effort 完全相同就没有可编排的差异——循环不会激活。
 
+**自动保存。** 设置页里的每次改动立即写入（数字输入框防抖 400ms），没有「保存」按钮。无效数字就地标记错误且不写入。写入被拒时页面保留改动并提供「重试」。
+
+**本地快照与恢复。** 模型相关配置（路由、组合、阈值、工作区覆盖、`plannerSkills`）会同步镜像到当前 profile 目录下的 `dsh-orchestrator.config.json`（`~/.dsh/profiles/<profile>/`）。卸载并重新安装插件后，下次启动**仅在配置完全未设置**（两个路由都为空且无具名组合）时从快照恢复——已有配置绝不会被覆盖。行为开关（`enabled`、`quotaEnabled`）不进快照，全新安装走各自默认值。
+
+### 额度芯片
+
+打开 `quotaEnabled` 后，dock 会显示 opencode go / zai / minimax 各用量窗口的**剩余**百分比（例如 `5h 70% | W 9%`）。颜色随剩余量变化：≤20% 黄色、0 红色。开关关闭时不读取密钥、不发起任何用量查询。**默认关闭**。
+
 ### 切换组合
 
-配置页的**组合**区域用于管理组合配置（新建/删除 tab、编辑各具名 tab 的路由并保存）。要切换**当前会话**使用的组合，请用会话模型菜单中 **Enable Orchestrator** 旁的组合选择器，或运行 `/orchestrator on [名]`（如 `/orchestrator on glm`；不带参数则选默认组合）。切换即时生效，模型徽章显示 `Orchestrator · <名>`；`/orchestrator status` 显示当前的 `combo`。
+配置页的**组合**区域用于管理组合配置（新建/删除 tab、编辑各具名 tab 的路由，改动自动保存）。要切换**当前会话**使用的组合，请用会话模型菜单中 **Enable Orchestrator** 旁的组合选择器，或运行 `/orchestrator on [名]`（如 `/orchestrator on glm`；不带参数则选默认组合）。切换即时生效，模型徽章显示 `Orchestrator · <名>`；`/orchestrator status` 显示当前的 `combo`。
 
 第一个组合固定为 `orchestrator`（顶层 `planner` / `executor` 路由），不可删除。其余组合以虚拟模型 `orchestrator-<名>` 暴露：`<名>` 由小写字母、数字和连字符组成（不超过 32 字符），大小写敏感。启用开关与循环阈值为全局共用。
 
