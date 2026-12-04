@@ -95,15 +95,39 @@ test('pick: custom wins over selection; empty means skipped', () => {
 test('planner first pass has no review instructions; review pass shows the round and forbids handoff when exhausted', () => {
   const first = plannerSection({ plan: null, reviewRound: 0, maxReviewRounds: 2, interrupted: false, planTruncated: false })
   assert.match(first, /orchestrator_handoff\(plan\)/)
-  assert.doesNotMatch(first, /Send back|Review round/)
+  assert.doesNotMatch(first, /send back|Review round/)
   const review = plannerSection({ plan: '# P', reviewRound: 1, maxReviewRounds: 2, interrupted: false, planTruncated: false })
   assert.match(review, /Review round 1\/2/)
-  assert.match(review, /Send back/)
+  assert.match(review, /send back/)
   assert.match(review, /<plan>\n# P\n<\/plan>/)
   const done = plannerSection({ plan: '# P', reviewRound: 2, maxReviewRounds: 2, interrupted: false, planTruncated: true })
-  assert.match(done, /Rounds exhausted/)
+  assert.match(done, /rounds exhausted/)
   assert.match(done, /truncated/)
-  assert.doesNotMatch(done, /Send back/)
+  assert.doesNotMatch(done, /send back/i)
+})
+
+test('review intro states the silent-stop rule, and goalActive adds the goal line', () => {
+  const review = plannerSection({ plan: '# P', reviewRound: 1, maxReviewRounds: 3, interrupted: false, planTruncated: false })
+  // The rule the 0.5.2 guard enforces must be visible to the model, not implicit.
+  assert.match(review, /no tool call at all/)
+  assert.match(review, /treated a silent stop as|treats a silent stop as/)
+  assert.match(review, /update_goal complete/)
+  assert.doesNotMatch(review, /Session goal is still open/)
+
+  const withGoal = plannerSection({ plan: '# P', reviewRound: 1, maxReviewRounds: 3, interrupted: false, planTruncated: false, goalActive: true })
+  assert.match(withGoal, /Session goal is still open/)
+  // The first pass must not claim a goal is open before one exists.
+  const first = plannerSection({ plan: null, reviewRound: 0, maxReviewRounds: 3, interrupted: false, planTruncated: false })
+  assert.doesNotMatch(first, /Session goal is still open/)
+})
+
+test('the first pass documents the session goal workflow (ask, then create_goal)', () => {
+  const first = plannerSection({ plan: null, reviewRound: 0, maxReviewRounds: 3, interrupted: false, planTruncated: false })
+  assert.match(first, /## Session goal/)
+  assert.match(first, /create_goal/)
+  assert.match(first, /ask_user_question/)
+  // Skipping the confirmation means no goal at all, so the loop still terminates.
+  assert.match(first, /skips the question, do not create a goal/)
 })
 
 test('planner prompt lists the full allowlist and never claims trivial changes are done in-role', () => {

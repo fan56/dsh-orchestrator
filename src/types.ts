@@ -169,6 +169,13 @@ export interface RoleUnitState extends RoleEvent {
   bashCallIds: string[]
   /** Text of the latest planner `assistant/message` in the current step (host-only, for `'done'` summary capture). */
   lastStepText: string
+  /**
+   * Did a planner `ask_user_question` call land in the current step (host-only)?
+   * Reset at every `step/start` and role record. The stop guard pairs it with
+   * `hasInlineQuestions(lastStepText)`: questions in prose plus no ask call
+   * means the user was never actually asked.
+   */
+  lastStepAsked: boolean
   /** Role changes since activation (planner ⇄ executor), for the status bar. */
   switches: number
   /** Last transitions, oldest first, capped by the projection. */
@@ -205,7 +212,7 @@ export interface RoleUnitState extends RoleEvent {
  * (`bashCallIds`, `lastStepText`). This is what crosses the wire and what the
  * conversation dock reads, so every dock field must be present here.
  */
-export type OrchestratorView = Omit<RoleUnitState, 'bashCallIds' | 'lastStepText'>
+export type OrchestratorView = Omit<RoleUnitState, 'bashCallIds' | 'lastStepText' | 'lastStepAsked'>
 
 /**
  * The client projection table entry. Without this declaration the registration

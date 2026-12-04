@@ -96,7 +96,7 @@ dsh plugin --profile <web|desktop> add @aiwayds/dsh-orchestrator
 
 ## Bundled skills（内置技能）
 
-插件内置了来自 [mattpocock/skills](https://github.com/mattpocock/skills) 的八个技能（commit `58af1d77`；每个 vendored `SKILL.md` 顶部带来源 commit 注释），启动时作为 runtime skills 注册，因此循环不依赖你 `~/.agents/skills` 里的自装技能。每份副本都带 `modelInvocable: true`——覆盖上游的 `disable-model-invocation`——两个角色都能通过 `skill` 工具加载。同名解析按宿主注册表（各 provider 的注册顺序）处理：默认分层下，装在 `~/.agents/skills` 里的技能先于包内副本被解析到。
+插件内置了来自 [mattpocock/skills](https://github.com/mattpocock/skills) 的八个技能（commit `58af1d77`；每个 vendored `SKILL.md` 顶部带来源 commit 注释）。它们**不注册**进 skills 服务：这是循环自己的材料，直接从包内读取，在需要的步骤注入。因此它们不会出现在你的 `/skill` 列表或任何客户端技能选择器里；`~/.agents/skills` 里的同名副本也不会被循环采用。你手动加载自己的 `grilling` 副本仍然生效——循环用的那份属于循环。
 
 | 技能 | 用途 |
 |---|---|
@@ -110,13 +110,21 @@ dsh plugin --profile <web|desktop> add @aiwayds/dsh-orchestrator
 
 - **planner 首轮**（尚无任何 plan 时）预载审计集：`grill-me`、`grill-with-docs`、`grilling`、`domain-modeling`、`wayfinder`。
 - 当 plan 声明 `## Proof: required` 时，**executor** 每一步注入 `proof-it-works`，**planner** 每轮复核再次拿到它，用于检查报告是否引用了证据文件。
-- `research` 和 `prototype` 在被传递注入时解析 `wayfinder` 的工单类型引用。
-- 通过 `plannerSkills` 配置或按名称提及的技能仍按原有逻辑注入。
+- `research` 和 `prototype` **永不**注入：两者都要求派生后台 agent，而 planner 不能派。`wayfinder` 里对它们的引用只作说明保留。
+- 通过 `plannerSkills` 配置或按名称提及的**用户**技能仍经 skills 服务注入。名字与内置重名时，解析到**包内**副本。
+
+## 0.5.2 变更
+
+- **纯文本收尾不再终结循环。** review 轮里「没有工具调用的回复」是循环唯一的「本轮结束」信号，所以 planner 一旦判断「审查通过，继续」就收尾，计划会带着未完成的工作被关掉。现在只要回复既没有交付语义、计划也没全部完成，循环就会**续跑一次** executor，并提示 planner 该 handoff 而不是静默停止。
+- **提问必须走 `ask_user_question`。** 正文里的 `❓ **Q1** …` 会被检测到，planner 被打回一次、要求改用工具重新提问。包内技能也明确写了这条，不再只描述一种正文格式。
+- **session goal。** planner 可 `get_goal` / `create_goal` / `update_goal`，executor 不可。任务跨多次 handoff 时，planner 先用 `ask_user_question` 与用户确认目标与可观测的完成条件，再创建 goal。goal 处于 active 时不能收尾，必须先标记 complete。
+- **内置技能对用户不可见。** 不再注册为 runtime skills，因此不出现在 `/skill` 或任何选择器中。详见上一节。
 
 ## Notes（注意事项）
 
 - planner 只规划和审查，不执行 shell 命令、不写文件；它可以写长期记忆。
 - executor 不直接向用户提问，问题由 planner 转达。
+- goal 轮次：宿主的 `goal-round-driver` 会在 agent 空闲时自动续跑 active goal。它与本循环的续跑保护相互独立，本版未做协调。
 - TUI 没有设置页，请用 `/orchestrator config`。
 - 每个 profile 都需要单独安装和配置。
 - 只有两个角色：planner 同时担任审查者；没有并行 executor。

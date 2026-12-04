@@ -104,6 +104,42 @@ test('failures: isError counts, excluded identities do not, bash exit text count
   assert.equal(f.consecutiveFailures, 0)
 })
 
+test('lastStepAsked tracks a planner ask_user_question call within the current step', () => {
+  let state = fold([roleEv({ role: 'planner', reason: 'activate', plan: null, reviewRound: 0, prev: null, selection: PLANNER })])
+  assert.equal(state.lastStepAsked, false)
+
+  // A planner ask in this step sets it.
+  state = fold([
+    ev('step/start', { turn: 1, step: 1 }),
+    ev('tool/call', { turn: 1, step: 1, name: 'ask_user_question', callId: 'q1' }),
+  ], state)
+  assert.equal(state.lastStepAsked, true, 'planner ask marks the step as asked')
+
+  // The same call replayed / replaced is not a new ask, and the next step clears it.
+  state = fold([
+    ev('step/start', { turn: 1, step: 2 }),
+    ev('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: '❓ **Q1** - prose instead' }] } }, 'append'),
+  ], state)
+  assert.equal(state.lastStepAsked, false, 'step/start clears lastStepAsked')
+
+  // An executor ask never sets it (the executor is denied ask_user_question;
+  // a log from an older build must not be read as a planner ask).
+  state = fold([roleEv({ role: 'executor', reason: 'handoff', plan: '# P', reviewRound: 1, prev: 'planner', selection: EXECUTOR })], state)
+  state = fold([
+    ev('step/start', { turn: 1, step: 3 }),
+    ev('tool/call', { turn: 1, step: 3, name: 'ask_user_question', callId: 'q2' }),
+  ], state)
+  assert.equal(state.lastStepAsked, false, 'executor ask does not mark the planner step')
+
+  // A compaction-replaced call is not an ask either.
+  state = fold([roleEv({ role: 'planner', reason: 'review', plan: '# P', reviewRound: 1, prev: 'executor', selection: PLANNER })], state)
+  state = fold([
+    ev('step/start', { turn: 2, step: 1 }),
+    ev('tool/call', { turn: 2, step: 1, name: 'ask_user_question', callId: 'q3' }, { op: 'replace', startSeq: 1, endSeq: 2 }),
+  ], state)
+  assert.equal(state.lastStepAsked, false, 'a replacement is not a fresh ask')
+})
+
 test('sameSelection compares route and effort', () => {
   assert.equal(sameSelection(PLANNER, { provider: 'p', model: 'planner' }), true)
   assert.equal(sameSelection(PLANNER, { ...PLANNER, reasoningEffort: 'high' as never }), false)
@@ -346,6 +382,7 @@ test('done record freezes turn-wide totals (activity + turnSteps) and summary, w
   assert.equal(state.lastStepText, 'planning draft')
   state = fold([roleEv(roleEvent(state, 'executor', 'handoff', { plan: '# P', selection: EXECUTOR }))], state)
   assert.equal(state.lastStepText, '', 'role transition clears lastStepText')
+  assert.equal(state.lastStepAsked, false, 'role transition clears lastStepAsked')
 
   // Phase 2: executor runs 2 steps, 2 calls, 1 failure, then returns on progress
   state = fold([
@@ -378,6 +415,7 @@ test('done record freezes turn-wide totals (activity + turnSteps) and summary, w
   // Client view strips host-only lastStepText while keeping turnSteps
   const view = roleProjectionDefinition.wire.view(state)
   assert.equal('lastStepText' in view, false)
+  assert.equal('lastStepAsked' in view, false, 'lastStepAsked is host-only too')
   assert.equal(view.turnSteps, 3)
 
   const done = roleEvent(state, 'planner', 'done', { summary: 'All tests passed.' })
@@ -468,7 +506,7 @@ test('an abort while the loop is inactive (no plan) never reaches the guard pred
 })
 
 test('v8 activeCard & whole-session fields track latestTool, asks, todos, replies, running, and session totals', () => {
-  assert.equal(roleProjectionDefinition.stateVersion, 9)
+  assert.equal(roleProjectionDefinition.stateVersion, 10)
   const initState = roleProjectionDefinition.init({} as never, 0 as never)
   assert.equal(initState.activeCard, null)
   assert.equal(initState.sessionSteps, 0)
