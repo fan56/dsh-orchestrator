@@ -9,7 +9,7 @@ const current: WizardValues = {
   executor: { provider: 'zai-coding-cn', model: 'glm-5.3-flash', effort: '' },
   executorStepCap: 30,
   toolFailThreshold: 2,
-  maxReviewRounds: 5,
+  maxReviewRounds: 10,
 }
 
 const catalog: LlmCatalog = {

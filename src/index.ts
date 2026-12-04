@@ -43,6 +43,7 @@ import { BUILTIN_SKILLS } from './builtin-skills.js'
 import { NOTICES, executorSection, plannerSection } from './prompts.js'
 import { allTodosCompleted, hasInlineQuestions, looksDelivered } from './guards.js'
 import type {} from '@deepseek-ai/dsh-goal'
+import type { GoalActivation, GoalPhase } from '@deepseek-ai/dsh-goal'
 import { executorDenialReason, plannerDenialReason } from './policy.js'
 import { gitInspectTool } from './git-inspect.js'
 import type { AskUserQuestionAnswerItem, AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
@@ -640,7 +641,7 @@ export default class Orchestrator extends Service {
             maxReviewRounds: this.values(session, undefined, current).maxReviewRounds,
             interrupted: state.reason === 'user' && state.prev === 'executor',
             planTruncated: state.planTruncated === true,
-            goalActive: this.goalPhaseOf(context.agent) === 'active',
+            goalActive: this.goalViewOf(context.agent)?.phase === 'active',
           })
         }
         if (state.role === 'executor' && state.plan !== null) {
@@ -678,7 +679,10 @@ export default class Orchestrator extends Service {
       if (depthOf(session) !== 0) return
       if (event.type === 'user/message' && this.pendingUserRole.has(session)) {
         const data = event.data as { source?: { kind?: string } } | undefined
-        if (data?.source?.kind === 'user' || data?.source?.kind === 'steering') {
+        // `goal` belongs here for the same reason it belongs in `atStepStart`:
+        // the host driver's continuation is the anchor the pending planner
+        // record waited for, so the card must land after it like any user turn.
+        if (data?.source?.kind === 'user' || data?.source?.kind === 'steering' || data?.source?.kind === 'goal') {
           queueMicrotask(() => {
             try {
               this.flushPendingUserRole(session)
@@ -797,17 +801,32 @@ export default class Orchestrator extends Service {
 
           // Guard 2: a review-phase return (or a progress / failure return) that
           // ends with neither a handoff nor a delivery, while the plan still has
-          // unfinished todos and no goal has been marked complete. Undo the
-          // stop once: route back to the executor and let the plan continue.
+          // unfinished todos. Undo the stop once: route back to the executor and
+          // let the plan continue.
           const resumableReasons: ReadonlySet<RoleEvent['reason']> = new Set(['review', 'progress', 'tool-failures'])
-          // An ACTIVE goal outranks the reply's wording: the loop keeps going
-          // until the planner marks it complete. A complete / paused / blocked
-          // goal — or none at all — leaves the plan-only rules in charge, so a
-          // goal a human paused never traps the loop.
-          const goalActive = this.goalPhaseOf(agent) === 'active'
-          const unfinished = goalActive
-            || (!looksDelivered(state.lastStepText) && !allTodosCompleted(state.sessionTodos))
-          const maxRounds = limit(values.maxReviewRounds, 1, 10)
+          // An ACTIVE goal used to outrank the reply's wording unconditionally.
+          // It no longer does: the dsh `goal-round-driver` already owns
+          // continuation for an active goal, and it wins the race. On
+          // `agent/status → idle` it queues the next goal round with
+          // `agent.followup()` — a different trigger and a different API from
+          // this guard's `agent.steer()` at `turn-stopping`. Steering here too
+          // drove the same round twice (see docs/notes/goal-driver-handoff.md).
+          //
+          // So continuation has exactly one owner:
+          //   active + armed   → the driver owns it; this guard stays out.
+          //   active + disarmed → nobody else will continue (the driver only
+          //                       acts while armed), so the guard keeps its
+          //                       0.5.2 role even past delivery wording.
+          //   paused / blocked / complete / no goal → plan-only rules, so a
+          //                       goal a human paused never traps the loop.
+          const goal = this.goalViewOf(agent)
+          const driverOwnsContinuation = goal?.phase === 'active' && goal.activation === 'armed'
+          const goalOutranksWording = goal?.phase === 'active'
+          const unfinished = driverOwnsContinuation
+            ? false
+            : goalOutranksWording
+              || (!looksDelivered(state.lastStepText) && !allTodosCompleted(state.sessionTodos))
+          const maxRounds = limit(values.maxReviewRounds, 1, 20)
           if (resumableReasons.has(state.reason)
             && unfinished
             && state.reviewRound < maxRounds
@@ -826,6 +845,16 @@ export default class Orchestrator extends Service {
               return
             }
           }
+
+          // The driver owns continuation, so this turn must end with the round
+          // still OPEN: return without writing `done`. A `done` here clears
+          // `activeCard` while leaving `role` and `plan` in place
+          // (projection.ts:579-581), and every later guard in this block is
+          // gated on `reason !== 'done'` — so the goal round the driver feeds
+          // next would run as a read-only planner and loop to `maxGoalRounds`.
+          // `atStepStart` admits that round as a fresh planner turn (see its
+          // `source.kind === 'goal'` branch), which reopens the card.
+          if (driverOwnsContinuation) return
 
           // Emit the completion card carrying the final summary and the turn's
           // total activity counts. Without a plan the planner answered directly,
@@ -906,7 +935,7 @@ export default class Orchestrator extends Service {
           throw new Error('executor cannot hand off; finish or stop')
         }
         const values = this.values(agent.session, undefined, agent.model?.current())
-        const max = limit(values.maxReviewRounds, 1, 10)
+        const max = limit(values.maxReviewRounds, 1, 20)
         if (state.reviewRound >= max) {
           throw new Error(`review rounds exhausted (${max}); report the outcome to the user`)
         }
@@ -1102,20 +1131,38 @@ export default class Orchestrator extends Service {
   }
 
   /**
-   * Goal phase of this session, or `undefined` when there is no goal (or the
-   * goal service / agent is unavailable). Only `'active'` blocks the loop from
-   * closing: a `paused` or `blocked` goal is a human decision, and treating it
-   * as unfinished would trap the loop forever.
+   * Current session goal as far as the loop cares about it, or `undefined`
+   * when there is no goal (or the goal service / agent is unavailable).
+   *
+   * Both fields matter and they answer different questions:
+   * - `phase` is durable. Only `'active'` is unfinished work; `paused` /
+   *   `blocked` / `complete` are human or budget decisions.
+   * - `activation` is process-local ("may this process continue it?"), never
+   *   persisted. `dsh-goal`'s `disarm()` drops it without touching `phase`
+   *   (e.g. when a lifecycle driver unloads), so an `active` goal can be
+   *   `disarmed` and then **nobody** continues it automatically.
+   *
+   * The continuation owner follows from the pair: `active` + `armed` belongs to
+   * the dsh `goal-round-driver`, which continues on `agent/status → idle` via
+   * `agent.followup()`. Everything else falls back to this plugin's own
+   * `turn-stopping` stop guard, which uses `agent.steer()`. See
+   * docs/notes/goal-driver-handoff.md.
+   *
+   * `activation` is optional on the return type because a missing value is not
+   * a runtime case for the shipped dependency (`GoalView.activation` is
+   * required there) — it only appears in a pre-activation goal service or a
+   * test stub. Callers treat it as "not armed", which is the safe reading.
    *
    * `ctx.goals.get()` requires the registry's exact live agent, so this is
    * called from a hook that already holds one, and any failure degrades to
    * "no goal" rather than breaking the turn stop.
    */
-  private goalPhaseOf(agent: Agent): 'active' | 'paused' | 'blocked' | 'complete' | undefined {
+  private goalViewOf(agent: Agent): { phase: GoalPhase, activation?: GoalActivation } | undefined {
     try {
       const goals = this.ctx.get('goals')
       if (goals === undefined) return undefined
-      return goals.get(agent)?.phase
+      const goal = goals.get(agent) as { phase: GoalPhase, activation?: GoalActivation } | undefined
+      return goal === undefined ? undefined : { phase: goal.phase, activation: goal.activation }
     } catch (error: unknown) {
       this.ctx.logger.warn('dsh-orchestrator: reading the session goal failed: %o', error)
       return undefined
@@ -1225,7 +1272,16 @@ export default class Orchestrator extends Service {
     // Resolve after `switchCombo`: the role routes below must come from the
     // combination now in effect, not the one the step started with.
     const values = this.values(session, undefined, agent.model.current())
-    if (messages.some(message => message.source.kind === 'user')) {
+    // A `goal` message is an automatic continuation the host's
+    // `goal-round-driver` queued with `agent.followup()`, not a user reply — but
+    // for this loop it starts a round the same way a user turn does. Recording
+    // it as anything else leaves the step running under whatever role the
+    // previous round ended in, which is a read-only planner once the guard has
+    // stood down. The system prompt is assembled before this `pre-step` runs
+    // and is not recomputed afterwards, so the goal round's own step 1 still
+    // renders the previous round's review prompt with its plan; from step 2 the
+    // fresh user turn (plan null, reviewRound 0) flips it to a first pass.
+    if (messages.some(message => message.source.kind === 'user' || message.source.kind === 'goal')) {
       const planner = routeOf(values.planner)
       // Without a planner route the loop cannot continue: leave it inactive
       // rather than parking the session in a read-only role forever.
