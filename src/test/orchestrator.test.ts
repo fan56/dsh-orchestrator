@@ -1756,6 +1756,66 @@ test('review rounds: the 0.6.0 default is 10 and the hard ceiling clamps 25 to 2
   assert.equal(at20.message, 'review rounds exhausted (20); report the outcome to the user')
 })
 
+test('goal round enters as a planner turn after the guard stood down', async () => {
+  const env = await mountRealSessionOrchestrator()
+  try {
+    env.ctx.provide('goals', { get: () => ({ phase: 'active', activation: 'armed' }) } as never)
+    const { session, agent } = await activateReal(env, 's-goal-round-planner')
+    await planAndReview(env, agent)
+
+    // 1. The planner ends the review round with a bare reply. The guard must
+    //    stand down (the driver owns continuation) WITHOUT writing `done`:
+    //    a `done` here leaves role=planner and the plan in place
+    //    (projection.ts:579-581) while closing the card, so the goal round
+    //    that follows would run as a read-only planner.
+    plannerSays(session, '审查通过，继续执行。')
+    const hook = env.listeners.get('agent/turn-stopping')?.[0]
+    assert.ok(hook)
+    hook({ agent, signal: new AbortController().signal })
+
+    const afterStop = env.orchestrator.state(session)
+    assert.notEqual(afterStop.reason, 'done', 'the guard must not close the round when the driver owns continuation')
+    assert.equal(afterStop.reason, 'review', 'the reason stays review so the round is still open')
+    assert.notEqual(afterStop.activeCard, null, 'the phase card stays open for the incoming goal round')
+    assert.equal(afterStop.role, 'planner')
+    assert.equal(roleRecordsOf(session).filter(r => r.data.reason === 'done').length, 0, 'no done was written')
+
+    // 2. The driver then follows up with a goal-round message. It must be
+    //    admitted as a planner turn (a fresh user turn), not silently dropped:
+    //    `atStepStart` only recorded `source.kind === 'user'` before 0.6.0.
+    const preStep = env.listeners.get('agent/pre-step')?.[0]
+    assert.ok(preStep)
+    const before = roleRecordsOf(session).length
+    const goalMessage = {
+      id: 'goal-round-1',
+      source: { kind: 'goal', goalId: 'g1', revision: 1, round: 1 },
+      content: [{ type: 'text', text: 'Continue working toward the objective.' }],
+    }
+    const decision = await preStep(
+      { agent, messages: [goalMessage], signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    ) as { kind: string }
+    assert.equal(decision.kind, 'enter')
+
+    // The role record is deferred until the message lands on the log, exactly
+    // as for a user turn, so the planner card is anchored below the prompt.
+    ;(session.append as unknown as (inputs: unknown) => unknown)([[
+      'user/message',
+      { id: 'goal-round-1', source: { kind: 'goal', goalId: 'g1', revision: 1, round: 1 }, content: [{ type: 'text', text: 'Continue working toward the objective.' }] },
+      { surfaceOp: 'append' },
+    ]])
+    await new Promise(resolve => setImmediate(resolve))
+
+    const added = roleRecordsOf(session).slice(before)
+    assert.equal(added.length, 1, 'the goal round starts exactly one planner turn')
+    assert.equal(added[0].data.role, 'planner')
+    assert.equal(added[0].data.reason, 'user')
+    assert.notEqual(env.orchestrator.state(session).activeCard, null, 'the planner card is open for the goal round')
+  } finally {
+    await env.dispose()
+  }
+})
+
 test('stop guard: an armed goal hands continuation to the goal-round-driver; every other goal leaves the guard in charge', async () => {
   // `active` + `armed` is the one pair the dsh goal-round-driver continues on
   // its own (`agent/status → idle` → `agent.followup`). The guard must stay out
@@ -1772,8 +1832,14 @@ test('stop guard: an armed goal hands continuation to the goal-round-driver; eve
       assert.ok(hook)
       hook({ agent, signal: new AbortController().signal })
       const state = env.orchestrator.state(session)
-      assert.equal(state.reason, 'done', 'an armed goal closes the round; the driver continues it')
+      // NOT `done`: closing here would clear activeCard while leaving
+      // role/plan in place, so the driver's next goal round would run as a
+      // read-only planner (B1). The round stays open; the goal-round test
+      // below covers what happens when that round arrives.
+      assert.equal(state.reason, 'review', 'the round stays open for the incoming goal round')
       assert.equal(state.role, 'planner')
+      assert.notEqual(state.activeCard, null, 'the phase card stays open')
+      assert.equal(roleRecordsOf(session).filter(r => r.data.reason === 'done').length, 0, 'no done was written')
       assert.equal(agent.steered.length, steerCount, 'the guard must not steer when the driver owns continuation')
     } finally {
       await env.dispose()

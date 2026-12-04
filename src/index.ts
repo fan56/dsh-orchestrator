@@ -679,7 +679,10 @@ export default class Orchestrator extends Service {
       if (depthOf(session) !== 0) return
       if (event.type === 'user/message' && this.pendingUserRole.has(session)) {
         const data = event.data as { source?: { kind?: string } } | undefined
-        if (data?.source?.kind === 'user' || data?.source?.kind === 'steering') {
+        // `goal` belongs here for the same reason it belongs in `atStepStart`:
+        // the host driver's continuation is the anchor the pending planner
+        // record waited for, so the card must land after it like any user turn.
+        if (data?.source?.kind === 'user' || data?.source?.kind === 'steering' || data?.source?.kind === 'goal') {
           queueMicrotask(() => {
             try {
               this.flushPendingUserRole(session)
@@ -842,6 +845,16 @@ export default class Orchestrator extends Service {
               return
             }
           }
+
+          // The driver owns continuation, so this turn must end with the round
+          // still OPEN: return without writing `done`. A `done` here clears
+          // `activeCard` while leaving `role` and `plan` in place
+          // (projection.ts:579-581), and every later guard in this block is
+          // gated on `reason !== 'done'` — so the goal round the driver feeds
+          // next would run as a read-only planner and loop to `maxGoalRounds`.
+          // `atStepStart` admits that round as a fresh planner turn (see its
+          // `source.kind === 'goal'` branch), which reopens the card.
+          if (driverOwnsContinuation) return
 
           // Emit the completion card carrying the final summary and the turn's
           // total activity counts. Without a plan the planner answered directly,
@@ -1135,15 +1148,20 @@ export default class Orchestrator extends Service {
    * `turn-stopping` stop guard, which uses `agent.steer()`. See
    * docs/notes/goal-driver-handoff.md.
    *
+   * `activation` is optional on the return type because a missing value is not
+   * a runtime case for the shipped dependency (`GoalView.activation` is
+   * required there) — it only appears in a pre-activation goal service or a
+   * test stub. Callers treat it as "not armed", which is the safe reading.
+   *
    * `ctx.goals.get()` requires the registry's exact live agent, so this is
    * called from a hook that already holds one, and any failure degrades to
    * "no goal" rather than breaking the turn stop.
    */
-  private goalViewOf(agent: Agent): { phase: GoalPhase, activation: GoalActivation } | undefined {
+  private goalViewOf(agent: Agent): { phase: GoalPhase, activation?: GoalActivation } | undefined {
     try {
       const goals = this.ctx.get('goals')
       if (goals === undefined) return undefined
-      const goal = goals.get(agent)
+      const goal = goals.get(agent) as { phase: GoalPhase, activation?: GoalActivation } | undefined
       return goal === undefined ? undefined : { phase: goal.phase, activation: goal.activation }
     } catch (error: unknown) {
       this.ctx.logger.warn('dsh-orchestrator: reading the session goal failed: %o', error)
@@ -1254,7 +1272,13 @@ export default class Orchestrator extends Service {
     // Resolve after `switchCombo`: the role routes below must come from the
     // combination now in effect, not the one the step started with.
     const values = this.values(session, undefined, agent.model.current())
-    if (messages.some(message => message.source.kind === 'user')) {
+    // A `goal` message is an automatic continuation the host's
+    // `goal-round-driver` queued with `agent.followup()`, not a user reply — but
+    // for this loop it starts a round the same way a user turn does: the
+    // planner re-reviews and hands back. Recording it as anything else leaves
+    // the step running under whatever role the previous round ended in, which
+    // is a read-only planner once the guard has stood down.
+    if (messages.some(message => message.source.kind === 'user' || message.source.kind === 'goal')) {
       const planner = routeOf(values.planner)
       // Without a planner route the loop cannot continue: leave it inactive
       // rather than parking the session in a read-only role forever.

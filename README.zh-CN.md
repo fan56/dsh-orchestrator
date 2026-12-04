@@ -115,7 +115,7 @@ dsh plugin --profile <web|desktop> add @aiwayds/dsh-orchestrator
 
 ## 0.6.0 变更
 
-- **续跑只由一个角色负责。** 会话有活跃 goal 时，本插件自己的静默停止 guard 让位：dsh 的 `goal-round-driver` 在 agent 空闲时用 `agent.followup()` 接管续跑，本插件再用 `agent.steer()` 推同一轮就是重复推动。没有 goal、或 goal 处于 paused / blocked / complete、或 goal 虽是 active 但已被 `disarm()`（例如 driver 卸载后）时，guard 照旧顶住。依据见 `docs/notes/goal-driver-handoff.md`。
+- **续跑只由一个角色负责。** 会话有活跃 goal 时，本插件自己的静默停止 guard 让位：dsh 的 `goal-round-driver` 在 agent 空闲时用 `agent.followup()` 接管续跑，本插件再用 `agent.steer()` 推同一轮就是重复推动。没有 goal、或 goal 处于 paused / blocked / complete、或 goal 虽是 active 但已被 `disarm()` 时，guard 照旧顶住。`disarm()` 并不罕见：driver 在任何 `agent/error`（含每一次 LLM 报错或限流）、`max-tokens` 收尾、goal round 尚未入场就被 abort、以及 driver 卸载时都会撤销授权。这种情况下只有 `update_goal resume` 能重新武装，在那之前是 guard 在维持循环。依据见 `docs/notes/goal-driver-handoff.md`。
 - **打回轮次默认 10、硬上限 20。** `maxReviewRounds` 默认值 5 → 10，上下限 1..10 → 1..20；`/orchestrator config` 的向导选项为 `1 / 5 / 10 / 20`，10 标为默认。这一点不改变「提问写正文」那条 guard——它仍然每轮只打回一次。
 
 ## 0.5.2 变更

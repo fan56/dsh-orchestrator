@@ -115,7 +115,7 @@ Injection rules:
 
 ## What changed in 0.6.0
 
-- **Exactly one owner continues the loop.** When the session has an active goal, this plugin's silent-stop guard now stands down: the host's `goal-round-driver` continues on `agent/status → idle` with `agent.followup()`, and steering the same round here too drove it twice. Without a goal — or with it paused / blocked / complete, or active but `disarm()`ed (e.g. after a driver unload) — the guard keeps its 0.5.2 job. Evidence: `docs/notes/goal-driver-handoff.md`.
+- **Exactly one owner continues the loop.** When the session has an active goal, this plugin's silent-stop guard now stands down: the host's `goal-round-driver` continues on `agent/status → idle` with `agent.followup()`, and steering the same round here too drove it twice. Without a goal — or with it paused / blocked / complete, or active but `disarm()`ed — the guard keeps its 0.5.2 job. `disarm()` is not rare: the driver drops activation on any `agent/error` (including every LLM provider error or rate limit), on a `max-tokens` turn end, on an abort before the round is admitted, and when the driver unloads. In those cases only `update_goal resume` re-arms it, and until then the guard is the one keeping the loop alive. Evidence: `docs/notes/goal-driver-handoff.md`.
 - **Send-backs default to 10, capped at 20.** `maxReviewRounds` goes 5 → 10 and its bounds 1..10 → 1..20; `/orchestrator config` offers `1 / 5 / 10 / 20` with 10 marked default. The separate "questions written into the reply body" guard is unchanged — it still sends back once per round.
 
 ## What changed in 0.5.2

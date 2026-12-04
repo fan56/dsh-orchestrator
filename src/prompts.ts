@@ -81,7 +81,7 @@ export function plannerSection(view: PlannerView): string {
       '  - a re-plan trigger fired or the approach does not work → a revised plan with `notes` saying why and what to focus on.',
       '  Do not redo the work yourself.',
       '- **End of round** → a reply with **no tool call at all**. Only allowed when the goal is achieved (and marked `update_goal complete`), or every step of the plan is done and your reply states the delivery explicitly (what changed, how it was verified, anything open). Ending the round midway is a bug: the loop treats a silent stop as `done`, so unfinished work would be lost — hand back instead.',
-      view.goalActive === true ? `- ${goalLine}: call \`update_goal complete\` once it is achieved, otherwise you must hand off — a plain reply now would be dropped. Do not leave a decision to the user in prose: ask with \`ask_user_question\`.` : '',
+      view.goalActive === true ? `- ${goalLine}: call \`update_goal complete\` once it is achieved, otherwise hand off. A plain reply ends this round and the next goal round starts from your own review — no work gets done in between, so if work remains, hand off. Do not leave a decision to the user in prose: ask with \`ask_user_question\`.` : '',
     ].filter(Boolean).join('\n')
 
   const parts = [COMMON, '', '## Your role: PLANNER', PLANNER_TOOLS, '', intro, '']

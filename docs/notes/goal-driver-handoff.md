@@ -111,8 +111,48 @@ if (goal.roundsStarted >= goal.maxGoalRounds) {
 
 反过来说，**没有 goal 时 driver 什么也不做**（`drivable(undefined)` 为 false），这正是 Guard 2 必须继续存在的原因。
 
-## 7. 一个未验证的边角
+## 7. `competingQueued` 空档 —— 源码核验：不成立
 
-driver 的 `followup` 发生在 `agent/status → idle`。orchestrator 的 `turn-stopping` 钩子在 turn 结束前跑，它调用的 `agent.steer` 会把消息排进 inbox。如果 Guard 2 在 goal active 时改为**跳过**，那么这一轮结束后的唯一推动者是 driver。若 driver 因为 `competingQueued`（inbox 里还有别的消息，driver `index.ts:315-322`）而暂缓，而那条竞争消息又不触发新一轮，理论上存在一个都不续跑的空档。
+这一节原本记录一个担心的场景：Guard 2 在 goal active 时跳过，而 driver 因为 `competingQueued`（inbox 里还有别的消息，driver `index.ts:315-322`）暂缓，那条竞争消息又不触发新一轮，于是这一轮一个推动者都没有。**oldfox 在 PR #11 review 时核验了这条路径，结论是不成立**，核验依据如下。
 
-这个场景需要真实会话才能验证，本 note 无法覆盖。减轻因素：`competingQueued` 只由 `agent/inbox/inserted` 里进 `nextTurn` 的消息置位（`index.ts:316-320`），用户消息本来就会开启新一轮；`agent/status → idle` 每次都会重新 `requestDrive`。**建议在 0.6.0 发布前用一次真实桌面会话确认**，这也是 proof 里 A1 只做到单测级别的原因。
+**不变量：进 `nextTurn` 的每条消息都会自己开一轮。** 编译产物里没有任何 `inbox.splice / append / prepend('next-turn', …)` 的直接写入者（全量 grep `@deepseek-ai/*/lib`，零命中）。所有 `nextTurn` 写入都走 `agent.followup()` → `send(msg, 'next-turn', wakeup = true)` → `wakeDriver()`（`dsh-agent-loop/src/agent.ts:235`）。`dsh-schedule` 的注释直接写了这条不变量：「at the next-turn tail so followup opens its driver」。
+
+**三种时序都收敛到「下一轮自然恢复」：**
+
+| 竞争消息到达时机 | 结果 |
+|---|---|
+| `turn-stopping` **之前** | `hasPending` → 直接开下一轮消费它（`agent.ts:433`），agent 根本没 idle，driver 不参与 |
+| `turn-stopping` **之后、idle 之前**（microtask 窗口） | `setPhase(idle)` → driver handler（`index.ts:277`）**先** `competingQueued = false` **再** `requestDrive` → driver 正常排队，排在用户消息后面（`claim` 每轮只取 1 条，`inbox.ts:110`） |
+| driver `await flush / waitForTreeWork` **期间** | `competingQueued = true`，但同一时刻 `followup()` 的 `wakeDriver()` 已把 agent 变成 `running` → `readyAfterCheckpoint` 失败 → driver 返回；用户轮跑完 idle → 重置 → `requestDrive` |
+
+所以不存在永久卡死。原 note 里「建议在 0.6.0 发布前用一次真实桌面会话确认」这句删掉了——它暗示了一个不存在的风险。
+
+## 8. 真实存在的坑：goal round 进来时的 role 处理
+
+这一节记录的是 0.6.0 **真的踩到**的坑（oldfox 在 PR #11 review 时发现并用 PR 自己的 harness 复现，已修）。后人改 guard 逻辑时大概率会再踩一次。
+
+**现象。** 0.6.0 的第一版让 Guard 2 在 `active + armed` 时「让位」——跳过 resume 分支，然后落到了下面的 `transition(session, 'planner', 'done')`。这看起来只是「不续跑、把本轮关掉」，但实际后果是：**此后每一轮 goal round 都以只读 planner 身份空转，直到 `maxGoalRounds`（默认 256）耗尽**，用户看到一张「完成」卡片加一堆 planner 纯文本。
+
+**链路。**
+
+1. `transition('done')` → `projection.ts:579-581`：`activeCard = null`、`running = false`，**但 `role` 仍是 `'planner'`、`plan` 仍保留**。
+2. driver 在 idle 后 `followup` 一条 `source.kind === 'goal'` 的消息。
+3. `atStepStart` 当时只对 `source.kind === 'user'` 做角色记录。`'goal'` 不是 → 不走 `pendingUserRole`，原样 `return decision`。**0 条 role record，0 次 steer。**
+4. 该步以 `stepRole = 'planner'` 运行 → `roleDenial` 拒绝所有 bash / write。而 goal round 的提示词要求「Make concrete progress and verify the result」——planner 做不到。
+5. 该步结束后 `turn-stopping`：guard 块被 `state.reason !== 'done'` 挡掉。无卡片、无转换。idle → driver 再推一轮 → 回到第 2 步。
+
+**根因是两个独立假设叠在一起：**
+
+- 假设「`done` 会重置角色」——不会，它只关卡片。
+- 假设「goal round 会被当作一次新的 user turn」——当时不会。
+
+**修法（0.6.0 最终版）。** 两处各一行，缺一不可：
+
+- (a) `driverOwnsContinuation` 时 guard 块**直接 `return`**，不写 `done`。`reason` 停在 `review`，`activeCard` 保持打开。(a) 单独不够：goal round 进来仍是 zombie。
+- (b) `atStepStart` 的判断加 `|| message.source.kind === 'goal'`，并把 `session/event` 里触发 `flushPendingUserRole` 的条件也加上 `'goal'`。goal round 走 `pendingUserRole { role: 'planner', reason: 'user' }` → planner 复审 → handoff 继续。
+
+**代价（已知且接受）。** goal round 等价于用户插话：`resetActivity` 触发、`reviewRound` 归零。语义上可接受——goal round 本来就是新一轮。
+
+**为什么会漏。** proof 的 A1 只断言到 `turn-stopping`，没有把 goal round 送进 `pre-step`。`source.kind = 'goal'` 完全可以用现有测试桩模拟，这不是「driver 不可测」的问题，是断言范围的问题。现在 `orchestrator.test.ts` 里 `goal round enters as a planner turn after the guard stood down` 这条用例专门覆盖这条链路。
+
+**顺带一个 prompt 修正。** `src/prompts.ts` 原来在 armed 时写「a plain reply now would be dropped」。0.6.0 之前 guard 确实会丢弃它（steer 回 executor）；修好之后 plain reply 是「结束本轮，下一轮 goal round 从 planner 自己的复审开始」。措辞已同步改掉，否则 planner 每轮都会被这句误导。
