@@ -2714,6 +2714,7 @@ describe('orchestrator dock helpers', () => {
 })
 
 describe('settings autosave', () => {
+  /** `revision` is undefined: the Host's fence chain (`expectedRevision ?? pendingRevision ?? snapshot.revision`) decides it. */
   type Call = { ops: Array<{ op: string, path: string[], value?: unknown }>, revision: unknown }
   const base = { enabled: true, workspaceScoped: false, planner: route('p', 'strong'), executor: route('p', 'cheap', 'low') }
   /** Render FormBody with a recording mutate; same hook slots across renders. */
@@ -2734,10 +2735,21 @@ describe('settings autosave', () => {
         ...(Array.isArray(el.children) ? el.children.flatMap(child => byProp(child, key)) : []),
       ]
     }
-    return { render, byProp, calls }
+    // The fake createElement never expands a component, so a role section is
+    // reached through its element props rather than rendered data-field nodes.
+    const rolesOf = (node: unknown): Record<string, unknown>[] => {
+      if (node === null || node === undefined || typeof node !== 'object') return []
+      if (Array.isArray(node)) return node.flatMap(child => rolesOf(child))
+      const el = node as FakeElement
+      return [
+        ...(el.type === __test.RoleSection ? [el.props as Record<string, unknown>] : []),
+        ...(Array.isArray(el.children) ? el.children.flatMap(child => rolesOf(child)) : []),
+      ]
+    }
+    return { render, byProp, rolesOf, calls }
   }
 
-  it('changing the enabled checkbox writes exactly once with the current revision', async () => {
+  it('changing the enabled checkbox writes exactly once and leaves revision to the Host', async () => {
     const { render, byProp, calls } = mount({})
     const page = render()
     const checkbox = byProp(page, 'data-field').find(p => p['data-field'] === 'enabled')
@@ -2746,7 +2758,7 @@ describe('settings autosave', () => {
     await new Promise(resolve => setImmediate(resolve))
     assert.equal(calls.length, 1, 'one change must produce exactly one write')
     assert.deepEqual(calls[0].ops, [{ op: 'set', path: ['enabled'], value: false }])
-    assert.equal(calls[0].revision, 7)
+    assert.equal(calls[0].revision, undefined, 'the Host fence chain decides the revision')
   })
 
   it('an out-of-range number is NOT written and is flagged beside the field', async () => {
@@ -2789,5 +2801,56 @@ describe('settings autosave', () => {
     await new Promise(resolve => setImmediate(resolve))
     assert.equal(calls.length, 2, 'Retry re-sends the write')
     assert.deepEqual(calls[1].ops, calls[0].ops, 'Retry carries the same change')
+    assert.equal(calls[1].revision, undefined, 'Retry must not re-send a stale revision')
+  })
+
+  const field = (page: unknown, name: string) => {
+    const found = byPropOf(page, 'data-field').find(p => p['data-field'] === name)
+    assert.ok(found, `${name} must render`)
+    return found
+  }
+  const byPropOf = (node: unknown, key: string): Record<string, unknown>[] => {
+    if (node === null || node === undefined || typeof node !== 'object') return []
+    if (Array.isArray(node)) return node.flatMap(child => byPropOf(child, key))
+    const el = node as FakeElement
+    return [
+      ...(key in (el.props ?? {}) ? [el.props as Record<string, unknown>] : []),
+      ...(Array.isArray(el.children) ? el.children.flatMap(child => byPropOf(child, key)) : []),
+    ]
+  }
+
+  it('two quick changes in the global scope both land, the second on top of the first', async () => {
+    const { render, calls } = mount({})
+    ;(field(render(), 'enabled')['onChange'] as (e: { target: { checked: boolean } }) => void)({ target: { checked: false } })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(calls.length, 1)
+    ;(field(render(), 'quotaEnabled')['onChange'] as (e: { target: { checked: boolean } }) => void)({ target: { checked: true } })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(calls.length, 2, 'both changes reach mutate')
+    const ops = calls[1].ops
+    assert.ok(ops.some(op => op.path.join('.') === 'quotaEnabled' && op.value === true), 'the second write carries its own change')
+    assert.equal(ops.some(op => op.path.join('.') === 'enabled'), false, 'the second write must not revert the first change')
+  })
+
+  it('a change made while a write is in flight is queued, not overlapped', async () => {
+    let release!: (ok: boolean) => void
+    let first = true
+    const { render, calls } = mount({}, async () => {
+      if (!first) return true
+      first = false
+      return new Promise<boolean>(resolve => { release = resolve })
+    })
+    ;(field(render(), 'enabled')['onChange'] as (e: { target: { checked: boolean } }) => void)({ target: { checked: false } })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(calls.length, 1, 'the first write is in flight')
+    // Second change while the first has not settled: it must not issue a write.
+    ;(field(render(), 'quotaEnabled')['onChange'] as (e: { target: { checked: boolean } }) => void)({ target: { checked: true } })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(calls.length, 1, 'a queued change must not overlap the in-flight write')
+    release(true)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(calls.length, 2, 'the queued change commits once the first settles')
+    assert.ok(calls[1].ops.some(op => op.path.join('.') === 'quotaEnabled' && op.value === true))
+    assert.equal(calls[1].ops.some(op => op.path.join('.') === 'enabled'), false, 'the queued write builds on the settled value')
   })
 })

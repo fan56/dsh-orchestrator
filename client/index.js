@@ -1105,10 +1105,12 @@ window.__ModuleLoader__.load({
       const [comboTab, setComboTab] = useState('orchestrator')
       const [newComboName, setNewComboName] = useState('')
       const [workspaceRows, setWorkspaceRows] = useState(() => (workspaceStore !== null ? workspaceStore.snapshot() : []))
-      // The last successfully written values + revision, and the pending write.
+      // The last successfully written values (keyed by effective scope), the
+      // pending write, and a change parked behind an in-flight write.
       const baseRef = useRef(null)
       const pendingRef = useRef(null)
       const timerRef = useRef(null)
+      const queuedRef = useRef(null)
       useEffect(() => (catalogStore === null
         ? undefined
         : catalogStore.subscribe(() => { setCatalog(catalogStore.snapshot()) })), [])
@@ -1156,13 +1158,19 @@ window.__ModuleLoader__.load({
       const saving = pendingRef.current !== null
       const disabled = !writable
 
-      // One revision-fenced write of `next`; called by every autosave.
-      const commit = async (next, scopePath, base, revision) => {
-        if (!mutate || !writable) return
+      // One write of `next`; called by every autosave. `revision` is left to
+      // the Host's fence chain (`expectedRevision ?? pendingRevision ??
+      // snapshot.revision`) so a Retry after a conflict never re-sends a stale
+      // revision. `after` runs once this write settles, so a queued change
+      // never overlaps it.
+      const commit = async (next, scopePath, base, after) => {
+        if (!mutate || !writable) { if (after) after(); return }
         const errors = validate(next, t)
         if (errors.length > 0) {
           setFieldErrors(errorsToFields(errors, t))
           setNotice({ kind: 'error', text: t('autosaveInvalid') })
+          pendingRef.current = null
+          if (after) after()
           return
         }
         setFieldErrors({})
@@ -1172,24 +1180,29 @@ window.__ModuleLoader__.load({
         if (ops.length === 0) {
           setDraft(null)
           setNotice(null)
+          pendingRef.current = null
+          if (after) after()
           return
         }
         pendingRef.current = true
         try {
-          const ok = await mutate(ops, revision)
+          const ok = await mutate(ops)
           if (ok) {
-            baseRef.current = { values: next, scope: scopePath, revision: revision + 1 }
+            baseRef.current = { values: next, scope: effectiveScope }
             setDraft(null)
             setNotice(null)
+            pendingRef.current = null
           } else {
-            // Host refused (e.g. a concurrent edit): keep the latest values and
-            // revision so the retry carries the freshest revision we know.
-            pendingRef.current = { values: next, scope: scopePath, revision }
+            // Host refused (e.g. a concurrent edit): keep the latest values so
+            // Retry re-commits them; the revision is resolved by the Host.
+            pendingRef.current = { values: next, scope: effectiveScope }
             setNotice({ kind: 'error', text: t('refused'), retry: true })
           }
         } catch (error) {
-          pendingRef.current = { values: next, scope: scopePath, revision }
+          pendingRef.current = { values: next, scope: effectiveScope }
           setNotice({ kind: 'error', text: t('failed', { error: String(error && error.message ? error.message : error) }), retry: true })
+        } finally {
+          if (after) after()
         }
       }
 
@@ -1197,13 +1210,26 @@ window.__ModuleLoader__.load({
       // keystroke-driven fields; all other controls write immediately.
       const change = (transform, { debounce = false } = {}) => {
         const base = baseRef.current !== null && baseRef.current.scope === effectiveScope
-          ? baseRef.current : { values: accepted, scope: scopedPath, revision: snapshot ? snapshot.revision : 0 }
+          ? baseRef.current : { values: accepted }
         const next = transform(values)
-        const revision = pendingRef.current && typeof pendingRef.current === 'object'
-          ? pendingRef.current.revision : base.revision
-        setDraft({ values: next, revision })
+        setDraft({ values: next })
         setNotice(null)
-        const run = () => { void commit(next, scopedPath, base.values, revision) }
+        // A write is in flight: park this change and commit it once the
+        // previous one settles, so two writes never share a revision window.
+        if (pendingRef.current === true) {
+          queuedRef.current = { transform }
+          return
+        }
+        const run = () => {
+          queuedRef.current = null
+          void commit(next, scopedPath, base.values, () => {
+            const queued = queuedRef.current
+            if (queued === null) return
+            // Re-run the parked change against the state the settled write left.
+            const latest = baseRef.current !== null && baseRef.current.scope === effectiveScope ? baseRef.current.values : serverAccepted
+            void commit(queued.transform(latest), scopedPath, latest)
+          })
+        }
         if (timerRef.current !== null) { clearTimeout(timerRef.current); timerRef.current = null }
         if (debounce) timerRef.current = setTimeout(() => { timerRef.current = null; run() }, AUTOSAVE_DEBOUNCE_MS)
         else run()
@@ -1212,7 +1238,9 @@ window.__ModuleLoader__.load({
       const retry = () => {
         const pending = pendingRef.current
         if (pending === null || typeof pending !== 'object') return
-        void commit(pending.values, pending.scope, baseRef.current !== null && baseRef.current.scope === pending.scope ? baseRef.current.values : serverAccepted, pending.revision)
+        const base = baseRef.current !== null && baseRef.current.scope === pending.scope ? baseRef.current.values : serverAccepted
+        pendingRef.current = null
+        void commit(pending.values, scopedPath, base)
       }
 
       const selectScope = (next) => {
