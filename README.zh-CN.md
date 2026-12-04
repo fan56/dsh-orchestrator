@@ -77,7 +77,7 @@ dsh plugin --profile <web|desktop> add @aiwayds/dsh-orchestrator
 
 ### 额度芯片
 
-打开 `quotaEnabled` 后，dock 会显示 opencode go / zai / minimax 各用量窗口的**剩余**百分比（例如 `5h 70% | W 9%`）。颜色随剩余量变化：≤20% 黄色、0 红色。开关关闭时不读取密钥、不发起任何用量查询。**默认关闭**。
+打开 `quotaEnabled` 后，dock 会显示 opencode go / zai / minimax 各用量窗口的**剩余**百分比（例如 `5h 70% | W 9%`）。芯片取所有窗口中最差的一档着色：剩余**低于 10%** 红色、**10–20%** 黄色、**高于 20%** 绿色。开关关闭时不读取密钥、不发起任何用量查询。**默认关闭**。
 
 ### 切换组合
 

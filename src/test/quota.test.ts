@@ -281,13 +281,16 @@ test('formatQuota renders existing windows only (percent remaining)', () => {
   assert.equal(formatQuota([]), '')
 })
 
-test('quotaLevel thresholds (remaining: <=0 err, <=20 warn, else ok)', () => {
+test('quotaLevel thresholds (remaining: <10 err, 10–20 warn, >20 ok)', () => {
   assert.equal(quotaLevel([{ key: '5h', remainingPct: 70 }]), 'ok')
   assert.equal(quotaLevel([{ key: '5h', remainingPct: 21 }]), 'ok')
+  assert.equal(quotaLevel([{ key: '5h', remainingPct: 20.5 }]), 'ok')
   assert.equal(quotaLevel([{ key: '5h', remainingPct: 20 }]), 'warn')
-  assert.equal(quotaLevel([{ key: '5h', remainingPct: 1 }]), 'warn')
+  assert.equal(quotaLevel([{ key: '5h', remainingPct: 10 }]), 'warn')
+  assert.equal(quotaLevel([{ key: '5h', remainingPct: 9.9 }]), 'err')
   assert.equal(quotaLevel([{ key: '5h', remainingPct: 0 }]), 'err')
   assert.equal(quotaLevel([{ key: '5h', remainingPct: 70 }, { key: 'm', remainingPct: 15 }]), 'warn')
+  assert.equal(quotaLevel([{ key: '5h', remainingPct: 70 }, { key: 'm', remainingPct: 9 }]), 'err')
 })
 
 test('remainingFromUsed range-checks the raw value before inverting', () => {

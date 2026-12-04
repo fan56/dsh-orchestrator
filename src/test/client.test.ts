@@ -1830,7 +1830,7 @@ describe('the dock displays whole-session state and phase cards live in the tran
     assert.ok(textsOf(chip).some(text => text.includes('5h 70% | M 97%')))
   })
 
-  it('colors the quota chip by the worst remaining window: warn at <=20, err at 0', async () => {
+  it('colors the quota chip by the worst remaining window: err at <10, warn at 10–20, ok above', async () => {
     const renderChip = async (remainingPct: number) => {
       const store = __test.createQuotaStore(async () => ({ ok: true, value: { windows: [{ key: '5h', remainingPct }] } }))
       store.refresh('zai-coding-cn')
@@ -1840,6 +1840,8 @@ describe('the dock displays whole-session state and phase cards live in the tran
     }
     assert.equal((await renderChip(21) as FakeElement).props?.['data-level'], 'ok')
     assert.equal((await renderChip(20) as FakeElement).props?.['data-level'], 'warn')
+    assert.equal((await renderChip(10) as FakeElement).props?.['data-level'], 'warn')
+    assert.equal((await renderChip(9) as FakeElement).props?.['data-level'], 'err')
     assert.equal((await renderChip(0) as FakeElement).props?.['data-level'], 'err')
   })
 

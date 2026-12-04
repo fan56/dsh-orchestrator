@@ -310,11 +310,14 @@ export function formatQuota(windows: readonly QuotaWindow[]): string {
     .join(' | ')
 }
 
-/** The dock chip's level by remaining: `err` at ≤0, `warn` at ≤20, else `ok`. */
+/**
+ * The dock chip's level by remaining, worst window wins:
+ * `err` below 10 (red), `warn` at 10–20 (yellow), else `ok` (green).
+ */
 export function quotaLevel(windows: readonly QuotaWindow[]): 'ok' | 'warn' | 'err' {
   let worst: 'ok' | 'warn' | 'err' = 'ok'
   for (const window of windows) {
-    if (window.remainingPct <= 0) return 'err'
+    if (window.remainingPct < 10) return 'err'
     if (window.remainingPct <= 20) worst = 'warn'
   }
   return worst

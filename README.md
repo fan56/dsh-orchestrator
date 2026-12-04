@@ -77,7 +77,7 @@ With `workspaceScoped` on, the config for the current workspace overrides the gl
 
 ### Quota chip
 
-When `quotaEnabled` is on, the dock shows a chip with each usage window's **remaining** percentage (e.g. `5h 70% | W 9%`) for opencode go, zai and minimax. Colors follow remaining capacity: yellow at ≤20%, red at 0. No keys are read and no usage request is sent while the switch is off. It is **off by default**.
+When `quotaEnabled` is on, the dock shows a chip with each usage window's **remaining** percentage (e.g. `5h 70% | W 9%`) for opencode go, zai and minimax. The chip takes the worst level across all of those windows: **below 10%** remaining is red, **10–20%** is yellow, and **above 20%** is green. No keys are read and no usage request is sent while the switch is off. It is **off by default**.
 
 ### Switching combinations
 

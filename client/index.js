@@ -761,12 +761,15 @@ window.__ModuleLoader__.load({
     /** The channel-relative RPC method: `connection.rpc.call('/api', <method>)`. */
     const QUOTA_RPC_METHOD = 'dsh-orchestrator/quota'
 
-    /** Percent remaining → chip level: err at ≤0, warn at ≤20 (same thresholds as the host parser's quotaLevel). */
+    /**
+     * Percent remaining → chip level, worst window wins: `err` below 10 (red),
+     * `warn` at 10–20 (yellow), else `ok` (green). Mirrors the host parser's quotaLevel.
+     */
     function quotaLevelOf(windows) {
       let worst = 'ok'
       for (const window of windows) {
         if (!window || typeof window.remainingPct !== 'number') continue
-        if (window.remainingPct <= 0) return 'err'
+        if (window.remainingPct < 10) return 'err'
         if (window.remainingPct <= 20) worst = 'warn'
       }
       return worst
@@ -2572,6 +2575,7 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
    tabular numerals; the old 110px cap clipped them. 230px leaves headroom
    while the ellipsis still guards against a malformed long string. */
 .dsh-orc-quota .dsh-orc-quotaText{overflow:hidden;text-overflow:ellipsis;max-width:230px}
+.dsh-orc-quota[data-level="ok"]{background:var(--orc-ok-soft);border-color:var(--orc-ok-line);color:var(--orc-ok)}
 .dsh-orc-quota[data-level="warn"]{background:var(--orc-warn-soft);border-color:var(--orc-warn-line);color:var(--orc-warn)}
 .dsh-orc-quota[data-level="err"]{background:color-mix(in srgb,var(--orc-err) 12%,transparent);border-color:color-mix(in srgb,var(--orc-err) 30%,transparent);color:var(--orc-err)}
 .dsh-orc-quota[data-stale="1"]{opacity:.55}
