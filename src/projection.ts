@@ -263,7 +263,10 @@ export function planTodosOf(plan: string | null): PhaseTodoItem[] {
     if (inSteps && /^#{2,3}\s/.test(line)) { inSteps = false; continue }
     if (!inSteps) continue
     const match = /^(\d+)[.)]\s+(.+)$/.exec(line)
-    if (match) out.push({ no: parseInt(match[1], 10), text: match[2].trim(), status: 'pending' })
+    // Renumber in document order rather than trusting the plan's own numbers:
+    // planners do write `0.` or gapped lists, and `no` must stay positive and
+    // unique for the todo schema (and for the client's list keys).
+    if (match) out.push({ no: out.length + 1, text: match[2].trim(), status: 'pending' })
   }
   return out
 }
@@ -501,7 +504,13 @@ export const roleProjectionDefinition = {
   // 7 → 8: `restore` joined the state; v7 checkpoints fail the new schema and
   // are discarded, so cold reads replay the log instead (a fresh activation
   // rewrites `restore` on the next `activate` record).
-  stateVersion: 8,
+  // 8 → 9: `planTodosOf` renumbers `## Steps` sequentially instead of trusting
+  // the plan's own numbering, which could start at `0.` and fold a `no: 0`
+  // todo that `phaseTodoItemSchema` (positive) rejects — that single invalid
+  // row failed the WHOLE session projection on the next cold read. v8 rows may
+  // already carry such state and cannot be repaired in place, so they are
+  // discarded and the log is replayed.
+  stateVersion: 9,
   stateSchema: roleUnitStateSchema,
   /**
    * Publish the fold to the client. Without `wire` the unit is host-only: the

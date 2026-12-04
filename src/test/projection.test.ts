@@ -468,7 +468,7 @@ test('an abort while the loop is inactive (no plan) never reaches the guard pred
 })
 
 test('v8 activeCard & whole-session fields track latestTool, asks, todos, replies, running, and session totals', () => {
-  assert.equal(roleProjectionDefinition.stateVersion, 8)
+  assert.equal(roleProjectionDefinition.stateVersion, 9)
   const initState = roleProjectionDefinition.init({} as never, 0 as never)
   assert.equal(initState.activeCard, null)
   assert.equal(initState.sessionSteps, 0)
@@ -486,6 +486,17 @@ test('v8 activeCard & whole-session fields track latestTool, asks, todos, replie
     { no: 2, text: '校验行数', status: 'pending' },
   ])
   assert.deepEqual(planTodosOf(null), [])
+
+  // Regression: a plan numbered from `0.` (or with gaps) must still fold to
+  // 1-based, unique todo numbers. Trusting the plan's numbers wrote `no: 0`,
+  // which `phaseTodoItemSchema` (positive) rejects, so the whole session
+  // projection failed on the next cold read (`failed to project session`).
+  assert.deepEqual(planTodosOf('## Steps\n0. bootstrap\n1. inspect\n3. apply'), [
+    { no: 1, text: 'bootstrap', status: 'pending' },
+    { no: 2, text: 'inspect', status: 'pending' },
+    { no: 3, text: 'apply', status: 'pending' },
+  ])
+  for (const item of planTodosOf('## Steps\n0. a\n1. b')) assert.ok(item.no > 0)
 
   // summarizeToolCall flattens newlines into one capped line
   const single = summarizeToolCall('bash', JSON.stringify({ command: 'echo a\necho b' }))
