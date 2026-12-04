@@ -494,7 +494,7 @@ window.__ModuleLoader__.load({
         executorStepCap: countOf(values, 'executorStepCap'),
         toolFailThreshold: countOf(values, 'toolFailThreshold'),
         maxReviewRounds: countOf(values, 'maxReviewRounds'),
-        quotaEnabled: !(values !== null && typeof values === 'object' && values.quotaEnabled === false),
+        quotaEnabled: !!(values !== null && typeof values === 'object' && values.quotaEnabled === true),
       }
     }
 

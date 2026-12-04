@@ -133,5 +133,5 @@ export const Config = z.object({
   workspaceScoped: z.boolean().default(true).volatile(),
   workspaces: z.dict(WorkspaceOverrideConfig).default({}).volatile(),
   plannerSkills: z.array(z.string()).default([]).volatile(),
-  quotaEnabled: z.boolean().default(true).volatile(),
+  quotaEnabled: z.boolean().default(false).volatile(),
 })

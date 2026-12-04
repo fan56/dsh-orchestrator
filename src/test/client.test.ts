@@ -380,14 +380,15 @@ describe('draft normalization', () => {
       executorStepCap: 30,
       toolFailThreshold: 2,
       maxReviewRounds: 5,
-      quotaEnabled: true,
+      quotaEnabled: false,
     })
   })
 
-  it('defaults quotaEnabled to true and keeps an explicit false', () => {
-    assert.equal(__test.normalize({}).quotaEnabled, true)
+  it('defaults quotaEnabled to false and keeps an explicit true', () => {
+    assert.equal(__test.normalize({}).quotaEnabled, false)
+    assert.equal(__test.normalize({ quotaEnabled: true }).quotaEnabled, true)
     assert.equal(__test.normalize({ quotaEnabled: false }).quotaEnabled, false)
-    assert.equal(__test.normalize({ quotaEnabled: 'x' }).quotaEnabled, true)
+    assert.equal(__test.normalize({ quotaEnabled: 'x' }).quotaEnabled, false)
   })
 
   it('reads a stored route and ignores wrong types', () => {
