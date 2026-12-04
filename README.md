@@ -39,7 +39,7 @@ Three entry points, all editing the same config:
 | `enabled` | Master switch; off makes the plugin inert | `false` |
 | `executorStepCap` | Executor steps before a progress review | `30` |
 | `toolFailThreshold` | Consecutive tool failures before returning to the planner | `2` |
-| `maxReviewRounds` | Send-backs per plan before the planner must report | `5` |
+| `maxReviewRounds` | Send-backs per plan before the planner must report (hard ceiling 20) | `10` |
 | `workspaceScoped` | Enable per-workspace overrides | `true` |
 | `workspaces` | Overrides keyed by absolute workspace path | `{}` |
 | `quotaEnabled` | Show the dock quota chip and allow usage queries | `false` |
@@ -59,7 +59,7 @@ Equivalent YAML (profile `cordis.patch.yml`):
         executor: { provider: zai-coding-cn, model: glm-5.3-flash, effort: high }
     executorStepCap: 30
     toolFailThreshold: 2
-    maxReviewRounds: 5
+    maxReviewRounds: 10
     workspaceScoped: true
     workspaces:
       /Users/you/work/project-a:
@@ -113,6 +113,11 @@ Injection rules:
 - `research` and `prototype` are **never** injected: both tell the reader to dispatch a background agent, and the planner cannot. `wayfinder`'s references to them stay in the text as documentation only.
 - User skills configured via `plannerSkills` or mentioned by name still inject through the skills service as before. A name that collides with a bundled one resolves to the **package** copy.
 
+## What changed in 0.6.0
+
+- **Exactly one owner continues the loop.** When the session has an active goal, this plugin's silent-stop guard now stands down: the host's `goal-round-driver` continues on `agent/status → idle` with `agent.followup()`, and steering the same round here too drove it twice. Without a goal — or with it paused / blocked / complete, or active but `disarm()`ed (e.g. after a driver unload) — the guard keeps its 0.5.2 job. Evidence: `docs/notes/goal-driver-handoff.md`.
+- **Send-backs default to 10, capped at 20.** `maxReviewRounds` goes 5 → 10 and its bounds 1..10 → 1..20; `/orchestrator config` offers `1 / 5 / 10 / 20` with 10 marked default. The separate "questions written into the reply body" guard is unchanged — it still sends back once per round.
+
 ## What changed in 0.5.2
 
 - **A silent stop no longer ends the loop.** In a review round, a reply with no tool call is the loop's only "end of round" signal, so a planner that concluded "review passed, continue" used to close the round with the plan unfinished. The loop now resumes the executor **once** when the reply states neither a delivery nor a completed plan, with the planner prompted to hand back rather than stop silently.
@@ -124,7 +129,7 @@ Injection rules:
 
 - The planner plans and reviews; it does not run shell commands or write files. It can write long-term memory.
 - The executor reports back instead of asking the user; questions go through the planner.
-- Goal rounds: the host's `goal-round-driver` auto-continues an active goal when the agent is idle. It is independent of this loop's resume guard; this release does not coordinate the two.
+- Goal rounds: the host's `goal-round-driver` auto-continues an active goal when the agent is idle. As of 0.6.0 the two no longer overlap — an active + armed goal belongs to the driver, every other case to this plugin's guard.
 - TUI has no settings page — use `/orchestrator config`.
 - Each profile needs its own install and config.
 - Two roles only: the planner is also the reviewer; no parallel executors.

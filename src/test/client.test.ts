@@ -315,7 +315,7 @@ const draft = (over: Partial<Draft> = {}): Draft => ({
   combos: {},
   executorStepCap: 30,
   toolFailThreshold: 2,
-  maxReviewRounds: 5,
+  maxReviewRounds: 10,
   quotaEnabled: true,
   ...over,
 })
@@ -379,7 +379,7 @@ describe('draft normalization', () => {
       combos: {},
       executorStepCap: 30,
       toolFailThreshold: 2,
-      maxReviewRounds: 5,
+      maxReviewRounds: 10,
       quotaEnabled: false,
     })
   })
@@ -502,7 +502,7 @@ describe('validation', () => {
     assert.match(__test.validate(draft({ executorStepCap: 501 }), t)[0] ?? '', /errRange/)
     assert.match(__test.validate(draft({ toolFailThreshold: 0 }), t)[0] ?? '', /errRange/)
     assert.match(__test.validate(draft({ toolFailThreshold: 21 }), t)[0] ?? '', /errRange/)
-    assert.match(__test.validate(draft({ maxReviewRounds: 11 }), t)[0] ?? '', /errRange/)
+    assert.match(__test.validate(draft({ maxReviewRounds: 21 }), t)[0] ?? '', /errRange/)
     assert.match(__test.validate(draft({ maxReviewRounds: '' as unknown as number }), t)[0] ?? '', /errRange/)
   })
 })

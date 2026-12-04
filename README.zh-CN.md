@@ -39,7 +39,7 @@ dsh plugin --profile <web|desktop> add @aiwayds/dsh-orchestrator
 | `enabled` | 总开关；关闭后插件不生效 | `false` |
 | `executorStepCap` | 执行多少步后触发一次进度审查 | `30` |
 | `toolFailThreshold` | 连续工具失败多少次后交回 planner | `2` |
-| `maxReviewRounds` | 每份计划最多打回多少次，之后 planner 必须给出结论 | `5` |
+| `maxReviewRounds` | 每份计划最多打回多少次，之后 planner 必须给出结论（硬上限 20） | `10` |
 | `workspaceScoped` | 是否启用按工作区覆盖配置 | `true` |
 | `workspaces` | 以工作区绝对路径为键的覆盖项 | `{}` |
 | `quotaEnabled` | 是否在 dock 显示额度芯片并允许用量查询 | `false` |
@@ -59,7 +59,7 @@ dsh plugin --profile <web|desktop> add @aiwayds/dsh-orchestrator
         executor: { provider: zai-coding-cn, model: glm-5.3-flash, effort: high }
     executorStepCap: 30
     toolFailThreshold: 2
-    maxReviewRounds: 5
+    maxReviewRounds: 10
     workspaceScoped: true
     workspaces:
       /Users/you/work/project-a:
@@ -113,6 +113,11 @@ dsh plugin --profile <web|desktop> add @aiwayds/dsh-orchestrator
 - `research` 和 `prototype` **永不**注入：两者都要求派生后台 agent，而 planner 不能派。`wayfinder` 里对它们的引用只作说明保留。
 - 通过 `plannerSkills` 配置或按名称提及的**用户**技能仍经 skills 服务注入。名字与内置重名时，解析到**包内**副本。
 
+## 0.6.0 变更
+
+- **续跑只由一个角色负责。** 会话有活跃 goal 时，本插件自己的静默停止 guard 让位：dsh 的 `goal-round-driver` 在 agent 空闲时用 `agent.followup()` 接管续跑，本插件再用 `agent.steer()` 推同一轮就是重复推动。没有 goal、或 goal 处于 paused / blocked / complete、或 goal 虽是 active 但已被 `disarm()`（例如 driver 卸载后）时，guard 照旧顶住。依据见 `docs/notes/goal-driver-handoff.md`。
+- **打回轮次默认 10、硬上限 20。** `maxReviewRounds` 默认值 5 → 10，上下限 1..10 → 1..20；`/orchestrator config` 的向导选项为 `1 / 5 / 10 / 20`，10 标为默认。这一点不改变「提问写正文」那条 guard——它仍然每轮只打回一次。
+
 ## 0.5.2 变更
 
 - **纯文本收尾不再终结循环。** review 轮里「没有工具调用的回复」是循环唯一的「本轮结束」信号，所以 planner 一旦判断「审查通过，继续」就收尾，计划会带着未完成的工作被关掉。现在只要回复既没有交付语义、计划也没全部完成，循环就会**续跑一次** executor，并提示 planner 该 handoff 而不是静默停止。
@@ -124,7 +129,7 @@ dsh plugin --profile <web|desktop> add @aiwayds/dsh-orchestrator
 
 - planner 只规划和审查，不执行 shell 命令、不写文件；它可以写长期记忆。
 - executor 不直接向用户提问，问题由 planner 转达。
-- goal 轮次：宿主的 `goal-round-driver` 会在 agent 空闲时自动续跑 active goal。它与本循环的续跑保护相互独立，本版未做协调。
+- goal 轮次：宿主的 `goal-round-driver` 会在 agent 空闲时自动续跑 active goal。0.6.0 起两者不再重叠——active + armed 的 goal 归 driver，其余情况归本插件的 guard。
 - TUI 没有设置页，请用 `/orchestrator config`。
 - 每个 profile 都需要单独安装和配置。
 - 只有两个角色：planner 同时担任审查者；没有并行 executor。

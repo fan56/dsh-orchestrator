@@ -9,7 +9,7 @@ const GLOBAL = {
   executor: { provider: 'e', model: 'executor', effort: 'low' },
   executorStepCap: 30,
   toolFailThreshold: 2,
-  maxReviewRounds: 5,
+  maxReviewRounds: 10,
 }
 
 test('workspaceScoped defaults to on and workspaces start empty', () => {

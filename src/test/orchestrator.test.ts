@@ -1718,7 +1718,91 @@ test('stop guard: exhausted review rounds close the round instead of resuming', 
   }
 })
 
-test('stop guard: an open goal keeps the loop running past delivery wording; a complete goal closes it', async () => {
+/**
+ * Drive a loop to `rounds` completed review rounds, then report whether one
+ * more handoff is accepted. Every round is spent with a genuine send-back, so
+ * `reviewRound` advances exactly once per round.
+ */
+async function handoffAcceptedAt(sessionId: string, rounds: number): Promise<{ accepted: boolean, message: string }> {
+  const env = await mountRealSessionOrchestrator({ maxReviewRounds: 25 })
+  try {
+    const { agent } = await activateReal(env, sessionId)
+    await planAndReview(env, agent)
+    const handoff = env.tools.get('orchestrator_handoff')
+    assert.ok(handoff)
+    for (let i = 0; i < rounds; i += 1) {
+      await handoff.execute({ plan: '# Plan\n\n## Steps\n1. Do it', notes: `round ${i + 1} short` }, { agent })
+      await toReview(env, agent)
+    }
+    try {
+      await handoff.execute({ plan: '# Plan\n\n## Steps\n1. Do it', notes: 'one more' }, { agent })
+      return { accepted: true, message: '' }
+    } catch (error: unknown) {
+      return { accepted: false, message: error instanceof Error ? error.message : String(error) }
+    }
+  } finally {
+    await env.dispose()
+  }
+}
+
+test('review rounds: the 0.6.0 default is 10 and the hard ceiling clamps 25 to 20', async () => {
+  // The configured 25 proves the clamp: without `limit(.., 1, 20)` the 20th
+  // round would be accepted and the 25th would be the first rejection.
+  const at19 = await handoffAcceptedAt('s-rounds-19', 19)
+  assert.equal(at19.accepted, true, `round 19 must still accept a handoff; got ${at19.message}`)
+
+  const at20 = await handoffAcceptedAt('s-rounds-20', 20)
+  assert.equal(at20.accepted, false, 'round 20 must be rejected: the ceiling is 20')
+  assert.equal(at20.message, 'review rounds exhausted (20); report the outcome to the user')
+})
+
+test('stop guard: an armed goal hands continuation to the goal-round-driver; every other goal leaves the guard in charge', async () => {
+  // `active` + `armed` is the one pair the dsh goal-round-driver continues on
+  // its own (`agent/status → idle` → `agent.followup`). The guard must stay out
+  // so the same round is not driven twice.
+  {
+    const env = await mountRealSessionOrchestrator()
+    try {
+      env.ctx.provide('goals', { get: () => ({ phase: 'active', activation: 'armed' }) } as never)
+      const { session, agent } = await activateReal(env, 's-guard-goal-armed')
+      await planAndReview(env, agent)
+      plannerSays(session, '已完成全部验证。')
+      const steerCount = agent.steered.length
+      const hook = env.listeners.get('agent/turn-stopping')?.[0]
+      assert.ok(hook)
+      hook({ agent, signal: new AbortController().signal })
+      const state = env.orchestrator.state(session)
+      assert.equal(state.reason, 'done', 'an armed goal closes the round; the driver continues it')
+      assert.equal(state.role, 'planner')
+      assert.equal(agent.steered.length, steerCount, 'the guard must not steer when the driver owns continuation')
+    } finally {
+      await env.dispose()
+    }
+  }
+
+  // `active` + `disarmed`: no driver will continue it, so the guard keeps its
+  // 0.5.2 role — even past delivery wording.
+  {
+    const env = await mountRealSessionOrchestrator()
+    try {
+      env.ctx.provide('goals', { get: () => ({ phase: 'active', activation: 'disarmed' }) } as never)
+      const { session, agent } = await activateReal(env, 's-guard-goal-disarmed')
+      await planAndReview(env, agent)
+      plannerSays(session, '已完成全部验证。')
+      const hook = env.listeners.get('agent/turn-stopping')?.[0]
+      assert.ok(hook)
+      hook({ agent, signal: new AbortController().signal })
+      const state = env.orchestrator.state(session)
+      assert.equal(state.reason, 'handoff', 'a disarmed active goal must still be resumed by the guard')
+      assert.equal(state.role, 'executor')
+      assert.match(lastSteer(agent), /Resume notice/)
+    } finally {
+      await env.dispose()
+    }
+  }
+
+  // Phase-only views (pre-0.6.0 callers, and a goal service that predates
+  // activation) are not the driver's job: only `active` outranks the wording.
   for (const [phase, expectDone] of [['active', false], ['complete', true], ['paused', true]] as const) {
     const env = await mountRealSessionOrchestrator()
     try {
