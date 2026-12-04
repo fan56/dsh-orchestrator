@@ -113,19 +113,30 @@ test('planner prompt lists the full allowlist and never claims trivial changes a
   assert.doesNotMatch(first, /model-switch notice/)
 })
 
-test('the planner first pass audits the requirement with model-invocable skills, translates questions, and avoids subagent', () => {
+test('the planner first pass audits the requirement with injected skills, translates questions, and avoids subagent', () => {
   const first = plannerSection({ plan: null, reviewRound: 0, maxReviewRounds: 2, interrupted: false, planTruncated: false })
   assert.match(first, /Requirement audit/)
-  assert.match(first, /`grilling`/)
-  assert.match(first, /`domain-modeling`/)
-  assert.doesNotMatch(first, /`grill-with-docs`/)
-  assert.match(first, /never question the user in your reply body/)
-  assert.match(first, /translate them into `ask_user_question` calls/)
+  assert.match(first, /injected below as skill-invocation messages/)
+  assert.doesNotMatch(first, /load the `grilling` and `domain-modeling` skills with the `skill` tool/)
+  assert.match(first, /MUST call `ask_user_question`/)
+  assert.match(first, /never print questions in your reply body/)
   assert.match(first, /do not call `subagent`/)
   assert.match(first, /executor reads it/)
   // The audit belongs to the first pass only: a review round re-states the plan.
   const review = plannerSection({ plan: '# P', reviewRound: 1, maxReviewRounds: 2, interrupted: false, planTruncated: false })
   assert.doesNotMatch(review, /Requirement audit/)
+})
+
+test('executorSection renders the proof-it-works gate only when the plan declares proof', () => {
+  const withProof = executorSection('# P\n## Proof\nrequired', null, false)
+  assert.match(withProof, /proof-it-works/)
+  assert.match(withProof, /do NOT call ask_user_question/)
+  const withoutProof = executorSection('# P\n## Acceptance criteria\n- works', null, false)
+  assert.doesNotMatch(withoutProof, /proof-it-works/)
+  // The placeholder plan template (NOTICE-style `<required | none — …>`) must not trigger.
+  assert.doesNotMatch(executorSection('# P\n## Proof\n<required | none — required when the change has a runtime surface>', null, false), /proof-it-works/)
+  const review = plannerSection({ plan: '# P\n## Proof\nrequired', reviewRound: 1, maxReviewRounds: 2, interrupted: false, planTruncated: false })
+  assert.match(review, /evidence files under the proof root/)
 })
 
 test('interrupted executor leaves a hint; executor notes render outside <plan> with the no-replan rule', () => {

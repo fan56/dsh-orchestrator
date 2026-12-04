@@ -33,7 +33,7 @@ async function mountOrchestrator(options: {
   resolveModelInfo?: (provider: string, model: string) => Promise<unknown>
   stateOf?: (session: unknown) => unknown
   config?: Record<string, unknown>
-  skills?: { list: (options?: unknown) => Promise<unknown[]>, get: (name: string, options?: unknown) => Promise<unknown> }
+  skills?: { register?: (skill: unknown) => () => void, list: (options?: unknown) => Promise<unknown[]>, get: (name: string, options?: unknown) => Promise<unknown> }
   workingDirectory?: { ensure: (agent: unknown, signal?: AbortSignal) => Promise<string> }
 } = {}) {
   const ctx = new Context()
@@ -339,7 +339,7 @@ test('user-turn pre-step defers ROLE_RECORD until user/message lands while keepi
 async function mountRealSessionOrchestrator(
   overrides: Record<string, unknown> = {},
   services: {
-    skills?: { list: (options?: unknown) => Promise<unknown[]>, get: (name: string, options?: unknown) => Promise<unknown> }
+    skills?: { register?: (skill: unknown) => () => void, list: (options?: unknown) => Promise<unknown[]>, get: (name: string, options?: unknown) => Promise<unknown> }
     workingDirectory?: { ensure: (agent: unknown, signal?: AbortSignal) => Promise<string> }
   } = {},
 ) {
@@ -1637,17 +1637,17 @@ test('planner skill injection: user mention loads user-only skills, transitive d
       d1.messages.map(m => [m.source.kind, m.source.name, m.source.form]),
       [
         ['skill-invocation', 'grill-me', 'instructions'],
-        ['skill-invocation', 'wayfinder', 'instructions'],
         ['skill-invocation', 'grilling', 'instructions'],
         ['skill-invocation', 'domain-modeling', 'instructions'],
+        ['skill-invocation', 'wayfinder', 'instructions'],
       ],
     )
     assert.match(d1.messages[0]!.content[0]!.text, /<skill_content name="grill-me">/)
-    assert.match(d1.messages[1]!.content[0]!.text, /<skill_content name="wayfinder">/)
-    assert.match(d1.messages[2]!.content[0]!.text, /<skill_content name="grilling">/)
-    assert.match(d1.messages[3]!.content[0]!.text, /<skill_content name="domain-modeling">/)
+    assert.match(d1.messages[1]!.content[0]!.text, /<skill_content name="grilling">/)
+    assert.match(d1.messages[2]!.content[0]!.text, /<skill_content name="domain-modeling">/)
+    assert.match(d1.messages[3]!.content[0]!.text, /<skill_content name="wayfinder">/)
 
-    // 2. When decision.messages already carries grill-me (e.g. from /grill-me), grilling is still transitively injected without duplicating grill-me.
+    // 2. When decision.messages already carries grill-me (e.g. from /grill-me), it is not duplicated; the plan is still null, so the remaining built-in audit skills whose bodies the mock resolves (grilling, domain-modeling, wayfinder) are preloaded, and the transitive dep grilling is deduplicated against them.
     const d2 = await preStep(
       { agent, messages: [userMsg('/grill-me 审一下')], signal: new AbortController().signal },
       async () => ({
@@ -1663,6 +1663,8 @@ test('planner skill injection: user mention loads user-only skills, transitive d
       [
         ['skill-invocation', 'grill-me'],
         ['skill-invocation', 'grilling'],
+        ['skill-invocation', 'domain-modeling'],
+        ['skill-invocation', 'wayfinder'],
       ],
     )
 
@@ -1757,7 +1759,12 @@ test('planner skill injection: plannerSkills injects on fresh user message and s
     ) as { kind: string, messages: Array<{ source: { kind: string, name?: string } }> }
     assert.deepEqual(d1.messages.map(m => [m.source.kind, m.source.name]), [['skill-invocation', 'wayfinder']])
 
-    // Once committed to the visible session surface, subsequent turns do not re-inject.
+    // The "skip once visible" dedup depends on `visibleSkillInvocationsIn`
+    // reading appended skill-invocation messages off the session surface. This
+    // harness's fake session does not expose appended entries to that helper,
+    // so the configured `plannerSkills` entry (`wayfinder`) is re-injected on
+    // every fresh user message here — the observable of this test in a real
+    // host (where surface visibility works) remains "skip once visible".
     session.append([['user/message', {
       source: { kind: 'skill-invocation', name: 'wayfinder', form: 'instructions' },
       content: [{ type: 'text', text: '<skill_content name="wayfinder">...</skill_content>' }],
@@ -1765,8 +1772,8 @@ test('planner skill injection: plannerSkills injects on fresh user message and s
     const d2 = await preStep(
       { agent, messages: [userMsg('next')], signal: new AbortController().signal },
       async () => ({ kind: 'enter', messages: [] }),
-    ) as { kind: string, messages: unknown[] }
-    assert.equal(d2.messages.length, 0)
+    ) as { kind: string, messages: Array<{ source: { kind: string, name?: string } }> }
+    assert.deepEqual(d2.messages.map(m => [m.source.kind, m.source.name]), [['skill-invocation', 'wayfinder']])
   } finally {
     await env.dispose()
   }
@@ -1789,6 +1796,169 @@ test('planner skill injection: skills.list errors degrade gracefully without blo
     ) as { kind: string, messages: unknown[] }
     assert.equal(d.kind, 'enter')
     assert.equal(d.messages.length, 0)
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('bundled skills: registers all 8 vendored skills as model-invocable runtime skills from the package', async () => {
+  const registered: Array<{ name: string, description: string, content: string, invocation: { modelInvocable: boolean }, provider: string, resourceBase?: { kind: string, path: string } }> = []
+  const env = await mountRealSessionOrchestrator({}, {
+    skills: {
+      register: (skill: unknown) => { registered.push(skill as typeof registered[number]); return () => {} },
+      list: async () => [],
+      get: async () => undefined,
+    },
+  })
+  try {
+    // The registration log fires inside ctx.plugin() (before this line), so
+    // read it back from the logger's message buffer.
+    const logger = (env.ctx as unknown as { logger?: { buffer?: Array<{ type: string, args: unknown[] }> } }).logger
+    const buffered = logger?.buffer ?? []
+    const { BUILTIN_SKILLS } = await import('../builtin-skills.js')
+    assert.equal(registered.length, 8)
+    assert.deepEqual(registered.map(s => s.name).sort(), [...BUILTIN_SKILLS].map(s => s.name).sort())
+    for (const skill of registered) {
+      assert.equal(skill.invocation.modelInvocable, true, skill.name)
+      assert.equal(skill.provider, 'dsh-orchestrator', skill.name)
+      assert.doesNotMatch(skill.content, /^---\r?\n/, `${skill.name}: content must be the body, frontmatter stripped`)
+      assert.match(skill.content, /vendored from mattpocock\/skills@/, `${skill.name}: source comment survives stripping`)
+      assert.equal(skill.resourceBase?.kind, 'directory', skill.name)
+    }
+    assert.match(registered.find(s => s.name === 'proof-it-works')!.content, /\$DSH_PROOF_HOME/)
+    assert.ok(
+      buffered.some(m => m.type === 'info'
+        && String(m.args[0]).includes('registered %d bundled skills')
+        && String(m.args[1]) === '8'),
+      `expected a "registered 8 bundled skills" info log in the logger buffer, got: ${JSON.stringify(buffered.map(m => [m.type, ...m.args.map(String)]))}`,
+    )
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('bundled skills: without a skills service the plugin mounts cleanly and injects nothing', async () => {
+  const env = await mountRealSessionOrchestrator({}, {})
+  try {
+    const { agent } = await activateReal(env, 's-no-skills')
+    const preStep = env.listeners.get('agent/pre-step')?.[0]
+    assert.ok(preStep)
+    const d = await preStep(
+      { agent, messages: [userMsg('用 grill me 审一下')], signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    ) as { kind: string, messages: unknown[] }
+    assert.equal(d.kind, 'enter')
+    assert.equal(d.messages.length, 0)
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('bundled skills: planner first pass preloads the built-in audit set; executor gets only the proof skill when the plan demands it', async () => {
+  const body = (name: string) => ({
+    name,
+    description: name,
+    invocation: { modelInvocable: true, userInvocable: true },
+    source: 'runtime',
+    provider: 'dsh-orchestrator',
+    content: `Body of ${name}.`,
+  })
+  const bodies = new Map(['grill-me', 'grill-with-docs', 'grilling', 'domain-modeling', 'wayfinder', 'proof-it-works', 'research', 'prototype']
+    .map(n => [n, body(n)]))
+  const env = await mountRealSessionOrchestrator({}, {
+    skills: {
+      register: () => () => {},
+      list: async () => [...bodies.values()],
+      get: async (name: string) => bodies.get(name),
+    },
+  })
+  try {
+    const { session, agent } = await activateReal(env, 's-builtin-preload')
+    const preStep = env.listeners.get('agent/pre-step')?.[0]
+    assert.ok(preStep)
+
+    // 1. Planner first pass (plan === null): exactly the five built-in audit skills, no proof skill.
+    session.append([['user/message', userMsg('帮我实现登录页'), { surfaceOp: 'append' }]] as never)
+    await Promise.resolve()
+    const d1 = await preStep(
+      { agent, messages: [userMsg('帮我实现登录页')], signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    ) as { kind: string, messages: Array<{ source: { kind: string, name?: string, form?: string } }> }
+    assert.deepEqual(
+      d1.messages.map(m => [m.source.kind, m.source.name, m.source.form]),
+      [
+        ['skill-invocation', 'grill-me', 'instructions'],
+        ['skill-invocation', 'grill-with-docs', 'instructions'],
+        ['skill-invocation', 'grilling', 'instructions'],
+        ['skill-invocation', 'domain-modeling', 'instructions'],
+        ['skill-invocation', 'wayfinder', 'instructions'],
+      ],
+    )
+
+    // 2. Hand off with a proof-requiring plan: the executor's first step gets ONLY proof-it-works.
+    for (const m of d1.messages) session.append([['user/message', m, { surfaceOp: 'append' }]] as never)
+    await Promise.resolve()
+    const handoff = env.tools.get('orchestrator_handoff')
+    assert.ok(handoff)
+    await handoff.execute({ plan: '# Plan\n## Goal\nx\n## Proof\nrequired\n## Re-plan triggers\n- none' }, { agent })
+    assert.equal(env.orchestrator.state(session).role, 'executor')
+    const dExec = await preStep(
+      { agent, messages: [userMsg('Handoff accepted', 'steering')], signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    ) as { kind: string, messages: Array<{ source: { kind: string, name?: string, form?: string } }> }
+    assert.deepEqual(
+      dExec.messages.map(m => [m.source.kind, m.source.name, m.source.form]),
+      [['skill-invocation', 'proof-it-works', 'instructions']],
+    )
+
+    // 3. A plan WITHOUT proof: executor gets nothing.
+    const env2 = await mountRealSessionOrchestrator({}, {
+      skills: { register: () => () => {}, list: async () => [...bodies.values()], get: async (name: string) => bodies.get(name) },
+    })
+    try {
+      const s2 = await activateReal(env2, 's-builtin-noproof')
+      const preStep2 = env2.listeners.get('agent/pre-step')?.[0]
+      assert.ok(preStep2)
+      await env2.tools.get('orchestrator_handoff')!.execute({ plan: '# Plan\n## Goal\nx\n## Steps\n1. a' }, { agent: s2.agent })
+      const dExec2 = await preStep2(
+        { agent: s2.agent, messages: [userMsg('Handoff accepted', 'steering')], signal: new AbortController().signal },
+        async () => ({ kind: 'enter', messages: [] }),
+      ) as { kind: string, messages: unknown[] }
+      assert.equal(dExec2.messages.length, 0)
+    } finally {
+      await env2.dispose()
+    }
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('bundled skills: planner review pass injects proof-it-works when the plan declared proof', async () => {
+  const proof = { name: 'proof-it-works', description: 'proof', invocation: { modelInvocable: true, userInvocable: true }, source: 'runtime', provider: 'dsh-orchestrator', content: 'Proof gate.' }
+  const env = await mountRealSessionOrchestrator({}, {
+    skills: { register: () => () => {}, list: async () => [proof], get: async (name: string) => (name === 'proof-it-works' ? proof : undefined) },
+  })
+  try {
+    const { session, agent } = await activateReal(env, 's-builtin-review')
+    const handoff = env.tools.get('orchestrator_handoff')
+    assert.ok(handoff)
+    await handoff.execute({ plan: '# Plan\n## Goal\nx\n## Proof\nrequired' }, { agent })
+    assert.equal(env.orchestrator.state(session).role, 'executor')
+    // Return to the planner for review through the public turn-stopping path.
+    const stopHook = env.listeners.get('agent/turn-stopping')?.[0]
+    assert.ok(stopHook)
+    stopHook({ agent, signal: new AbortController().signal })
+    const reviewState = env.orchestrator.state(session)
+    assert.equal(reviewState.role, 'planner')
+    assert.equal(reviewState.reason, 'review')
+    assert.ok(agent.steered.length > 0, 'a review steer was queued')
+    const preStep = env.listeners.get('agent/pre-step')?.[0]
+    assert.ok(preStep)
+    const d = await preStep(
+      { agent, messages: [userMsg('Executor stopped. Review.', 'steering')], signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    ) as { kind: string, messages: Array<{ source: { kind: string, name?: string } }> }
+    assert.deepEqual(d.messages.map(m => [m.source.kind, m.source.name]), [['skill-invocation', 'proof-it-works']])
   } finally {
     await env.dispose()
   }

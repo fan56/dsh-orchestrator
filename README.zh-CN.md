@@ -85,6 +85,25 @@ dsh plugin --profile <web|desktop> add @aiwayds/dsh-orchestrator
 | `/orchestrator status` | 当前角色、原因、执行步数、连续失败次数、当前 combo |
 | `/orchestrator config` | 打开配置向导 |
 
+## Bundled skills（内置技能）
+
+插件内置了来自 [mattpocock/skills](https://github.com/mattpocock/skills) 的八个技能（commit `58af1d77`；每个 vendored `SKILL.md` 顶部带来源 commit 注释），启动时作为 runtime skills 注册，因此循环不依赖你 `~/.agents/skills` 里的自装技能。每份副本都带 `modelInvocable: true`——覆盖上游的 `disable-model-invocation`——两个角色都能通过 `skill` 工具加载。同名解析按宿主注册表（各 provider 的注册顺序）处理：默认分层下，装在 `~/.agents/skills` 里的技能先于包内副本被解析到。
+
+| 技能 | 用途 |
+|---|---|
+| `grill-me`、`grill-with-docs` | 需求访谈入口（后者还会写 ADR 和术语表） |
+| `grilling`、`domain-modeling` | 入口与 `wayfinder` 依赖的访谈与建模纪律 |
+| `wayfinder` | 把大型工作拆解成 tracker 上的决策工单 |
+| `research`、`prototype` | `wayfinder` 的工单类型（背景调研、一次性原型） |
+| `proof-it-works` | 证据门：在 `$DSH_PROOF_HOME`（默认 `~/.dsh/proof/<repo>/`）下留出证据文件才算 "done" |
+
+注入规则：
+
+- **planner 首轮**（尚无任何 plan 时）预载审计集：`grill-me`、`grill-with-docs`、`grilling`、`domain-modeling`、`wayfinder`。
+- 当 plan 声明 `## Proof: required` 时，**executor** 每一步注入 `proof-it-works`，**planner** 每轮复核再次拿到它，用于检查报告是否引用了证据文件。
+- `research` 和 `prototype` 在被传递注入时解析 `wayfinder` 的工单类型引用。
+- 通过 `plannerSkills` 配置或按名称提及的技能仍按原有逻辑注入。
+
 ## Notes（注意事项）
 
 - planner 只规划和审查，不执行 shell 命令、不写文件；它可以写长期记忆。

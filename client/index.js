@@ -21,7 +21,7 @@ window.__ModuleLoader__.load({
     'use strict'
     const React = require('react')
     const h = React.createElement
-    const { useEffect, useMemo, useState } = React
+    const { useEffect, useMemo, useRef, useState } = React
     let MarkdownText = null
     let Switch = null
     try {
@@ -99,6 +99,10 @@ window.__ModuleLoader__.load({
         catalogError: '模型目录读取失败；已有路由仍可保存。',
         manualModel: '模型 id（该 provider 没有可列出的模型）',
         limitsTitle: '循环阈值',
+        quotaTitle: '显示模型额度',
+        quotaHintOn: '开：dock 上 max 右侧显示当前模型的套餐用量（opencode go / zai / minimax）。',
+        quotaHintOff: '关：不显示额度，也不会向 provider 发起用量查询。',
+        quotaScopeOnly: '（仅全局作用域可改）',
         enabledTitle: '启用 Orchestrator',
         enabledHintOn: '开：模型选择器提供 Orchestrator，也可用 /orchestrator on 进入循环。',
         enabledHintOff: '关：不提供 Orchestrator 路由，/orchestrator 命令也会报错。',
@@ -233,6 +237,11 @@ window.__ModuleLoader__.load({
         dockThinkDefault: '默认',
         dockSessionActivityTitle: '当前会话汇总',
         dockSessionActivityTotal: '工具 {commands} · 失败 {failures} · 步骤 {steps} · 思考块 {blocks}',
+        quotaTip: '{win} 窗口 {used}% 已用 · {reset}后重置',
+        quotaTipNoReset: '{win} 窗口 {used}% 已用',
+        quotaTipStale: '上次刷新失败，显示缓存值',
+        quotaWinWeek: '周',
+        quotaWinMonth: '月',
         'toggle.label': '启用 Orchestrator',
         'toggle.description': 'planner → executor → review 循环；模型行会变为 Orchestrator。',
         'toggle.failed': '开启失败：{message}',
@@ -269,6 +278,10 @@ window.__ModuleLoader__.load({
         catalogError: 'The model catalog failed to load; existing routes can still be saved.',
         manualModel: 'Model id (this provider lists no models)',
         limitsTitle: 'Loop limits',
+        quotaTitle: 'Show model quota',
+        quotaHintOn: 'On: the dock next to max shows the current model\'s plan usage (opencode go / zai / minimax).',
+        quotaHintOff: 'Off: no quota chip, and no usage requests to providers.',
+        quotaScopeOnly: '(global scope only)',
         enabledTitle: 'Enable Orchestrator',
         enabledHintOn: 'On: the picker offers Orchestrator, and /orchestrator on enters the loop.',
         enabledHintOff: 'Off: the Orchestrator route is hidden and /orchestrator reports an error.',
@@ -403,6 +416,11 @@ window.__ModuleLoader__.load({
         dockThinkDefault: 'default',
         dockSessionActivityTitle: 'Session totals',
         dockSessionActivityTotal: '{commands} tools · {failures} failed · {steps} steps · {blocks} thinking blocks',
+        quotaTip: '{win} window {used}% used · resets in {reset}',
+        quotaTipNoReset: '{win} window {used}% used',
+        quotaTipStale: 'Last refresh failed; showing the cached value',
+        quotaWinWeek: 'week',
+        quotaWinMonth: 'month',
         'toggle.label': 'Enable Orchestrator',
         'toggle.description': 'Planner → executor → review loop; the model badge becomes Orchestrator.',
         'toggle.failed': 'Could not enable: {message}',
@@ -476,6 +494,7 @@ window.__ModuleLoader__.load({
         executorStepCap: countOf(values, 'executorStepCap'),
         toolFailThreshold: countOf(values, 'toolFailThreshold'),
         maxReviewRounds: countOf(values, 'maxReviewRounds'),
+        quotaEnabled: !(values !== null && typeof values === 'object' && values.quotaEnabled === false),
       }
     }
 
@@ -539,6 +558,7 @@ window.__ModuleLoader__.load({
       }
       put(['enabled'], next.enabled, accepted.enabled)
       put(['workspaceScoped'], next.workspaceScoped, accepted.workspaceScoped)
+      put(['quotaEnabled'], next.quotaEnabled, accepted.quotaEnabled)
       for (const role of ROLES) {
         for (const field of ROUTE_FIELDS) put([role, field], next[role][field], accepted[role][field])
       }
@@ -603,6 +623,7 @@ window.__ModuleLoader__.load({
         executorStepCap: count('executorStepCap'),
         toolFailThreshold: count('toolFailThreshold'),
         maxReviewRounds: count('maxReviewRounds'),
+        quotaEnabled: base.quotaEnabled,
       }
     }
 
@@ -725,6 +746,160 @@ window.__ModuleLoader__.load({
         },
       }
     }
+
+    // ---------------------------------------------------------------- quota store
+
+    /** Refresh rate limit for every trigger: one true fetch per route per minute. */
+    const QUOTA_MIN_INTERVAL_MS = 60000
+    /** Hover dwell before a forced refresh; a glance never fires a request. */
+    const QUOTA_HOVER_DELAY_MS = 1000
+    /** Periodic refresh interval; provider windows are 5h/week scale. */
+    const QUOTA_POLL_INTERVAL_MS = 5 * 60 * 1000
+    /** The exact /api route the host registers for quota reads (test-facing export). */
+    const QUOTA_API_PATH = '/api/dsh-orchestrator/quota'
+    /** The channel-relative RPC method: `connection.rpc.call('/api', <method>)`. */
+    const QUOTA_RPC_METHOD = 'dsh-orchestrator/quota'
+
+    /** Percent → chip level: err at ≥100, warn at ≥80 (same thresholds as the host parser's quotaLevel). */
+    function quotaLevelOf(windows) {
+      let worst = 'ok'
+      for (const window of windows) {
+        if (!window || typeof window.usedPct !== 'number') continue
+        if (window.usedPct >= 100) return 'err'
+        if (window.usedPct >= 80) worst = 'warn'
+      }
+      return worst
+    }
+
+    /** Window label + percent as `5h 30%`; malformed windows are skipped. */
+    function quotaWindowText(window) {
+      const label = window && window.key === '5h' ? '5h' : window && window.key === 'w' ? 'W' : window && window.key === 'm' ? 'M' : ''
+      if (label === '' || typeof window.usedPct !== 'number' || !Number.isFinite(window.usedPct)) return ''
+      const pct = Math.min(100, Math.max(0, Math.round(window.usedPct)))
+      return `${label} ${pct}%`
+    }
+
+    /** The chip text `5h 30% | M 3%`; only present windows render. */
+    function formatQuota(windows) {
+      if (!Array.isArray(windows)) return ''
+      return windows.map(quotaWindowText).filter(text => text !== '').join(' | ')
+    }
+
+    /** Soonest reset countdown across the windows, as `2h 15m` / `3d`; '' when none discloses one. */
+    function quotaResetIn(windows, now = Date.now()) {
+      let soonest
+      for (const window of windows) {
+        if (!window || typeof window.resetsAt !== 'number' || !Number.isFinite(window.resetsAt)) continue
+        // An expired or not-set (0) reset must not swallow another window's countdown.
+        if (window.resetsAt <= now) continue
+        if (soonest === undefined || window.resetsAt < soonest) soonest = window.resetsAt
+      }
+      if (soonest === undefined) return ''
+      let minutes = (soonest - now) / 60000
+      if (minutes < 1) return '<1m'
+      minutes = Math.round(minutes)
+      const days = Math.floor(minutes / 1440)
+      if (days >= 1) return `${days}d`
+      const hours = Math.floor(minutes / 60)
+      minutes -= hours * 60
+      if (hours >= 1) return `${hours}h ${minutes}m`
+      return `${minutes}m`
+    }
+
+    /**
+     * Per-route quota cache shared by every surface. `refresh` is rate-limited
+     * (one attempt per route per minute), skipped while the page is hidden,
+     * gated by `isEnabled` (the quotaEnabled switch — off means zero outbound
+     * calls), and merges concurrent calls; a failed refresh keeps the last
+     * value and marks it stale — the chip dims instead of vanishing. Returns
+     * `null` until a reply carries windows. `force` (hover, role switch,
+     * invalidation) asks the host to skip its 5-minute cache; the host's own
+     * 1-minute throttle still bounds real fetches.
+     */
+    function createQuotaStore(call, now = Date.now, isEnabled = () => true) {
+      let snapshotByRoute = new Map()
+      const listeners = new Set()
+      const lastAttempt = new Map()
+      const inflight = new Set()
+
+      const publish = () => {
+        for (const listener of [...listeners]) {
+          try { listener() } catch (_listenerFailure) { /* a broken subscriber must not stop the dock */ }
+        }
+      }
+
+      const store = {
+        snapshot: (route) => (snapshotByRoute.get(route) ?? null),
+        subscribe: (listener) => {
+          listeners.add(listener)
+          return () => { listeners.delete(listener) }
+        },
+        /** The reply's windows decide; an empty/failed reply without an old value leaves the route `null`. */
+        refresh: async (route, { force = false } = {}) => {
+          if (!isEnabled()) return
+          if (typeof route !== 'string' || route === '') return
+          if (typeof document !== 'undefined' && document.hidden === true) return
+          const at = now()
+          const previousAttempt = lastAttempt.get(route)
+          if (previousAttempt !== undefined && at - previousAttempt < QUOTA_MIN_INTERVAL_MS) return
+          if (inflight.has(route)) return
+          lastAttempt.set(route, at)
+          inflight.add(route)
+          try {
+            const result = await call(route, { force })
+            // `connection.rpc.call` answers the RemoteResult envelope
+            // `{ok, value|error}`; a plain `{windows}` is accepted for tests.
+            const payload = result !== null && typeof result === 'object' && result.ok === true && result.value !== undefined && typeof result.value === 'object'
+              ? result.value
+              : (result !== null && typeof result === 'object' && result.ok === undefined ? result : null)
+            const windows = payload !== null && Array.isArray(payload.windows) ? payload.windows : []
+            const stale = payload !== null && payload.stale === true
+            const previous = snapshotByRoute.get(route)
+            if (windows.length === 0) {
+              if (previous !== undefined) {
+                snapshotByRoute.set(route, { ...previous, stale: true })
+                publish()
+              }
+              return
+            }
+            snapshotByRoute.set(route, { text: formatQuota(windows), windows, stale })
+            publish()
+          } catch (_callFailure) {
+            // The host could not answer (network hiccup, 5xx): keep whatever
+            // the route had and dim it, like an empty reply above.
+            const previous = snapshotByRoute.get(route)
+            if (previous !== undefined && previous.stale !== true) {
+              snapshotByRoute.set(route, { ...previous, stale: true })
+              publish()
+            }
+          } finally {
+            inflight.delete(route)
+          }
+        },
+        /**
+         * Drop freshness for every cached route (Host events that can change
+         * routes/keys). Old snapshots stay visible and are re-pulled right
+         * away, forced: the rate limit is cleared and the host is asked to
+         * skip its cache, so a changed key/baseURL takes effect at once;
+         * the chip updates in place instead of vanishing.
+         */
+        invalidateAll: () => {
+          lastAttempt.clear()
+          for (const route of snapshotByRoute.keys()) void store.refresh(route, { force: true })
+          publish()
+        },
+        /** Periodic tick: refresh routes currently cached (visible, non-stale ones follow their TTL). */
+        tick: () => {
+          if (!isEnabled()) return
+          if (typeof document !== 'undefined' && document.hidden === true) return
+          for (const route of snapshotByRoute.keys()) void store.refresh(route)
+        },
+      }
+      return store
+    }
+
+    /** Module-level quota store; created in `apply` where `pluginCtx` is live. */
+    let quotaStore = null
 
     // ---------------------------------------------------------------- styles
 
@@ -1223,6 +1398,23 @@ window.__ModuleLoader__.load({
             h('div', {},
               h('label', { htmlFor: 'dsh-orchestrator-enabled', style: S.label }, t('enabledTitle')),
               h('p', { style: S.hint }, t(values.enabled ? 'enabledHintOn' : 'enabledHintOff')),
+            ),
+          ),
+          h('div', { style: S.switchRow },
+            h('input', {
+              id: 'dsh-orchestrator-quota',
+              type: 'checkbox',
+              style: S.switch,
+              checked: values.quotaEnabled,
+              disabled: disabled || scopedPath !== null,
+              'data-field': 'quotaEnabled',
+              onChange: event => { edit(current => ({ ...current, quotaEnabled: event.target.checked })) },
+            }),
+            h('div', {},
+              h('label', { htmlFor: 'dsh-orchestrator-quota', style: S.label }, t('quotaTitle')),
+              h('p', { style: S.hint },
+                t(values.quotaEnabled ? 'quotaHintOn' : 'quotaHintOff'),
+                scopedPath !== null ? ` ${t('quotaScopeOnly')}` : ''),
             ),
           ),
           h('div', { style: S.grid },
@@ -2336,6 +2528,11 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
 .dsh-orc-modelWrap:hover .dsh-orc-modelTip,.dsh-orc-modelWrap:focus-visible .dsh-orc-modelTip{opacity:1;transform:translateY(0)}
 .dsh-orc-think{flex:none;display:inline-flex;align-items:center;gap:3px;border-radius:999px;padding:1px 7px;font-size:11px;line-height:16px;font-weight:500;background:var(--orc-chip-bg);border:1px solid transparent;color:var(--dsw-alias-label-secondary);white-space:nowrap}
 .dsh-orc-think[data-level="high"],.dsh-orc-think[data-level="xhigh"]{background:var(--orc-accent-soft);border-color:var(--orc-accent-line);color:var(--orc-accent)}
+.dsh-orc-quota{flex:none;display:inline-flex;align-items:center;gap:3px;border-radius:999px;padding:1px 7px;font-size:11px;line-height:16px;font-weight:500;background:var(--orc-chip-bg);border:1px solid transparent;color:var(--dsw-alias-label-secondary);white-space:nowrap;font-variant-numeric:tabular-nums;cursor:default}
+.dsh-orc-quota .dsh-orc-quotaText{overflow:hidden;text-overflow:ellipsis;max-width:110px}
+.dsh-orc-quota[data-level="warn"]{background:var(--orc-warn-soft);border-color:var(--orc-warn-line);color:var(--orc-warn)}
+.dsh-orc-quota[data-level="err"]{background:color-mix(in srgb,var(--orc-err) 12%,transparent);border-color:color-mix(in srgb,var(--orc-err) 30%,transparent);color:var(--orc-err)}
+.dsh-orc-quota[data-stale="1"]{opacity:.55}
 @media (prefers-reduced-motion:reduce){.dsh-orc-replyChev,.dsh-orc-pulse,.dsh-orc-spinner,.dsh-orc-runDot,.dsh-orc-bar::after,.dsh-orc-modelTip{transition:none;animation:none}}
 `
 
@@ -2558,6 +2755,90 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
         h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2.1, strokeLinecap: 'round', strokeLinejoin: 'round' }, ...paths))
     }
 
+    /** Gauge icon: outer ring plus a progress arc; `pct` (0–100) sets the arc's dash length. */
+    function dockGaugeIcon(pct, size = 11) {
+      const clamped = Math.min(100, Math.max(0, Number.isFinite(pct) ? pct : 0))
+      // Circle r=9 circumference ≈ 56.5; the arc sweeps the used fraction from 12 o'clock.
+      const circumference = 2 * Math.PI * 9
+      return h('span', { className: 'dsh-orc-ico', 'aria-hidden': 'true' },
+        h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2.1, strokeLinecap: 'round' },
+          h('circle', { key: 1, cx: 12, cy: 12, r: 9, opacity: 0.35 }),
+          h('path', {
+            key: 2,
+            d: 'M12 3 a9 9 0 1 1 -0.01 0',
+            strokeDasharray: `${(circumference * clamped) / 100} ${circumference}`,
+          })))
+    }
+
+    /**
+     * The quota chip: current role provider's plan usage as `5h 30% | M 3%`.
+     * Renders nothing when the provider is unsupported, has no key, or the
+     * first fetch failed — `windows.length === 0` never shows a fake 0%.
+     */
+    function QuotaChip(props) {
+      const t = typeof props.t === 'function' ? props.t : (key) => key
+      const provider = typeof props.provider === 'string' ? props.provider : ''
+      // The dock passes nothing; tests inject a store directly because the
+      // fake React never expands child components (hooks never run).
+      const store = props.store !== undefined ? props.store : quotaStore
+      const [quota, setQuota] = useState(() => (store !== null && provider !== '' ? store.snapshot(provider) : null))
+      const hoverTimerRef = useRef(null)
+      const clearHoverTimer = () => {
+        if (hoverTimerRef.current !== null) {
+          clearTimeout(hoverTimerRef.current)
+          hoverTimerRef.current = null
+        }
+      }
+      // Re-sync on every store publish AND on provider switches: the state
+      // must never show the previous provider's quota.
+      useEffect(() => {
+        if (store === null || provider === '') return undefined
+        setQuota(store.snapshot(provider))
+        return store.subscribe(() => { setQuota(store.snapshot(provider)) })
+      }, [store, provider])
+      // First fetch for this provider: the store's rate limit dedupes mounts.
+      useEffect(() => {
+        if (store === null || provider === '') return undefined
+        if (store.snapshot(provider) === null) void store.refresh(provider)
+        return undefined
+      }, [provider])
+      // A pending hover timer must not outlive the chip's provider.
+      useEffect(() => clearHoverTimer, [provider])
+      const windows = quota !== null && Array.isArray(quota.windows) ? quota.windows : []
+      if (windows.length === 0) return null
+      const stale = quota.stale === true
+      const worstPct = windows.reduce((worst, window) => (typeof window.usedPct === 'number' && window.usedPct > worst ? window.usedPct : worst), 0)
+      const windowName = (key) => (key === '5h' ? '5h' : key === 'w' ? t('quotaWinWeek') : t('quotaWinMonth'))
+      // The tooltip names ONE window, so it pairs that window's own reset
+      // time — the soonest countdown across windows would mislabel it.
+      const first = windows[0] ?? {}
+      const firstResetIn = quotaResetIn([first])
+      const tipArgs = { win: windowName(first.key), used: String(Math.round(typeof first.usedPct === 'number' ? first.usedPct : 0)), reset: firstResetIn }
+      const title = stale
+        ? t('quotaTipStale')
+        : firstResetIn === ''
+          ? t('quotaTipNoReset', tipArgs)
+          : t('quotaTip', tipArgs)
+      // Hover ≥1s forces a refresh (the store rate-limits to one per route
+      // per minute), so a glance never fires a request but a deliberate
+      // pause does. The timer lives in a ref so a re-render cannot orphan
+      // it past onMouseLeave.
+      return h('span', {
+        className: 'dsh-orc-quota',
+        'data-level': quotaLevelOf(windows),
+        'data-stale': stale ? '1' : '0',
+        title,
+        onMouseEnter: () => {
+          if (store === null) return
+          clearHoverTimer()
+          hoverTimerRef.current = setTimeout(() => { void store.refresh(provider, { force: true }) }, QUOTA_HOVER_DELAY_MS)
+        },
+        onMouseLeave: clearHoverTimer,
+      },
+      dockGaugeIcon(worstPct),
+      h('span', { className: 'dsh-orc-quotaText' }, quota.text ?? formatQuota(windows)))
+    }
+
     /** Whole-session single-line status dock rendered above the composer. */
     function OrchestratorDock(props) {
       ensureDockCss()
@@ -2565,6 +2846,55 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
       const raw = typeof props.useProjection === 'function' ? props.useProjection('orchestrator') : undefined
       const hasSessionHook = typeof props.useSession === 'function'
       const sessionRunning = hasSessionHook ? props.useSession(s => Boolean(s && s.running)) : undefined
+      // The global quota switch, fail-closed: until the live config form is
+      // ready and says `quotaEnabled: true`, no chip renders and the store
+      // (gated by the same snapshot) sends nothing. The subscription below
+      // re-renders the dock when the switch flips, even while idle.
+      //
+      // Hooks stay above every early return: the dock instance survives
+      // role flips (`/orchestrator on|off` folds the projection to role
+      // null), and a hook count change across renders crashes real React.
+      // The form wrapper is keyed by identity, not cached once: the host
+      // replaces the configForms entry on service remounts, and a stale
+      // wrapper would freeze the switch while the store gate reads the new
+      // one — the two would disagree.
+      const form = pluginCtx === null ? undefined : panelFormOf(pluginCtx)
+      const cachedFormRef = useRef({ form: null, wrapped: null })
+      if (form !== undefined && cachedFormRef.current.form !== form) {
+        cachedFormRef.current = { form, wrapped: form }
+      }
+      const stableForm = cachedFormRef.current.wrapped
+      const [formState, forceDockTick] = useState(() => (stableForm && typeof stableForm.getSnapshot === 'function' ? stableForm.getSnapshot() : undefined))
+      useEffect(() => {
+        if (!stableForm || typeof stableForm.subscribe !== 'function') return undefined
+        return stableForm.subscribe(() => { forceDockTick(stableForm.getSnapshot()) })
+      }, [stableForm])
+      const quotaEnabled = (() => {
+        try {
+          const snapshot = formState
+          if (!snapshot || snapshot.status !== 'ready') return false
+          const value = snapshot.value && typeof snapshot.value === 'object' ? snapshot.value.quotaEnabled : undefined
+          return value === true
+        } catch (_formFailure) {
+          return false
+        }
+      })()
+      // Role switch (planner↔executor, on/off): force a quota refresh for
+      // the route the new role runs on, even when the provider is unchanged
+      // (a key/plan may have been edited meanwhile). Reads the raw
+      // projection fields so the effect sits above the early return, and
+      // the provider comes from the same render as the role. `mounted`
+      // keeps the first render from firing, so off→on (null→planner) still
+      // counts as a switch.
+      const rawRole = raw === undefined || raw === null || raw.role === undefined ? null : (raw.role === 'executor' ? 'executor' : raw.role === 'planner' ? 'planner' : null)
+      const rawProvider = raw && raw.selection && typeof raw.selection.provider === 'string' ? raw.selection.provider : ''
+      const mountedRoleRef = useRef({ mounted: false, role: null })
+      useEffect(() => {
+        const prev = mountedRoleRef.current
+        mountedRoleRef.current = { mounted: true, role: rawRole }
+        if (!prev.mounted || rawRole === null || rawRole === prev.role) return
+        if (quotaStore !== null && rawProvider !== '') void quotaStore.refresh(rawProvider, { force: true })
+      }, [rawRole, rawProvider])
       if (!raw || raw.role === null || raw.role === undefined) return null
 
       const role = raw.role === 'executor' ? 'executor' : 'planner'
@@ -2580,6 +2910,7 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
           : (Number.isInteger(raw.executorSteps) && raw.executorSteps >= 0 ? raw.executorSteps : 0))
       const { model, effort } = selectionPartsOf(raw.selection)
       const thinkText = effort !== '' ? effort : t('dockThinkDefault')
+      const providerOfSelection = raw.selection && typeof raw.selection.provider === 'string' ? raw.selection.provider : ''
 
       const runIndicator = isRunning
         ? h('span', { className: 'dsh-orc-spinner', 'aria-hidden': 'true' },
@@ -2632,7 +2963,14 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
           model !== '' ? h('span', { className: 'dsh-orc-modelTip', role: 'tooltip' }, model) : null),
           h('span', { className: 'dsh-orc-think', 'data-level': effort !== '' ? effort : 'default' },
             dockIcon('think', 10),
-            thinkText))))
+            thinkText),
+          // Quota chip for the current role's provider. `quotaEnabled === false`
+          // suppresses both the chip and every outbound usage request. The
+          // `key` remounts the chip on provider switches so its state never
+          // carries the previous provider's quota.
+          quotaEnabled === true && providerOfSelection !== ''
+            ? h(QuotaChip, { key: providerOfSelection, t, provider: providerOfSelection })
+            : null)))
     }
 
     // ---------------------------------------------------------------- model-menu toggle
@@ -2854,6 +3192,50 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
       catalogStore = createCatalog(loadCatalog)
       void catalogStore.refresh()
 
+      // Quota store: one exact-route call per provider route. A context
+      // without `connection` yields `null` from the call and the chip then
+      // never renders — the degrade path stays silent. `isEnabled` gates
+      // every outbound call on the same fail-closed snapshot the dock reads:
+      // until the config form says `quotaEnabled: true`, nothing is sent.
+      // `connection` is read like the other optional services, not injected:
+      // a mount surface without one must still load the rest of the bundle,
+      // and the chip then never renders (the degrade path stays silent).
+      const quotaCall = async (route, { force = false } = {}) => {
+        const connection = typeof ctx.get === 'function' ? ctx.get('connection') : ctx.connection
+        if (!connection || typeof connection.rpc?.call !== 'function') return { windows: [] }
+        return connection.rpc.call('/api', QUOTA_RPC_METHOD, { route, force })
+      }
+      const quotaSwitchOn = () => {
+        if (pluginCtx === null) return false
+        try {
+          const form = panelFormOf(pluginCtx)
+          const snapshot = form ? form.getSnapshot() : undefined
+          if (!snapshot || snapshot.status !== 'ready') return false
+          return snapshot.value?.quotaEnabled === true
+        } catch (_formFailure) {
+          return false
+        }
+      }
+      quotaStore = createQuotaStore(quotaCall, Date.now, quotaSwitchOn)
+
+      const quotaInvalidate = () => { quotaStore.invalidateAll() }
+      // Periodic refresh while a cached route exists; the timer skips hidden
+      // pages, and visibilitychange catches up on return. `unref` keeps the
+      // timer from holding the process open (unit tests, host shutdown).
+      ctx.effect(() => {
+        if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') {
+          return () => {}
+        }
+        const timer = setInterval(() => { quotaStore.tick() }, QUOTA_POLL_INTERVAL_MS)
+        if (typeof timer === 'object' && timer !== null && typeof timer.unref === 'function') timer.unref()
+        const onVisible = () => { if (document.visibilityState === 'visible') quotaStore.tick() }
+        document.addEventListener('visibilitychange', onVisible)
+        return () => {
+          clearInterval(timer)
+          document.removeEventListener('visibilitychange', onVisible)
+        }
+      }, 'dsh-orchestrator: quota polling')
+
       const workspaceService = () => {
         try { return typeof ctx.get === 'function' ? ctx.get('workspaces') : undefined } catch (_lookupFailure) { return undefined }
       }
@@ -2883,10 +3265,9 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
           scope.effect(() => list.subscribe(() => { workspaceStore.refresh() }), 'dsh-orchestrator: workspace scopes')
         })
       }
-      ctx.effect(() => ctx.remote.$on('llm/adapters-updated', () => { void catalogStore.refresh() }), 'dsh-orchestrator: adapter invalidations')
-      ctx.effect(() => ctx.remote.$on('settings/document-updated', () => { void catalogStore.refresh() }), 'dsh-orchestrator: settings invalidations')
-      ctx.effect(() => ctx.on('connection/reset', () => { void catalogStore.refresh() }), 'dsh-orchestrator: connection reset')
-
+      ctx.effect(() => ctx.remote.$on('llm/adapters-updated', () => { quotaInvalidate(); void catalogStore.refresh() }), 'dsh-orchestrator: adapter invalidations')
+      ctx.effect(() => ctx.remote.$on('settings/document-updated', () => { quotaInvalidate(); void catalogStore.refresh() }), 'dsh-orchestrator: settings invalidations')
+      ctx.effect(() => ctx.on('connection/reset', () => { quotaInvalidate(); void catalogStore.refresh() }), 'dsh-orchestrator: connection reset')
       // The sidebar panel reads the Host mirror through the settings service
       // instead of the Plugins page shell: the same `configForms` entry the row
       // page is handed (see `panelFormOf` below).
@@ -3000,6 +3381,7 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
         activityOf, sessionActivityOf, sessionTodosOf, selectionPartsOf, dockTaskBadgeOf, phaseOf, toolPairs, mutedSummaries, MUTED_LIMIT, MUTED_CHARS,
         effortIds, modelOf, createCatalog, scopedOf, overridesOf, applied, workspaceOps, leafAt, LEAF_PATHS, GLOBAL_SCOPE,
         OrchestratorToggle, toggleTargetOf, comboOptionsOf, COMBO_NAME_RE, FormBody, RoleSection,
+        createQuotaStore, formatQuota, quotaLevelOf, quotaResetIn, QuotaChip, dockGaugeIcon, OrchestratorDock, QUOTA_API_PATH, quotaStoreOf: () => quotaStore,
       },
     }
   },

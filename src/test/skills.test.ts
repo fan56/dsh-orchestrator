@@ -6,6 +6,7 @@ import {
   isSkillName,
   matchMentionedUserOnlySkills,
   normalizeConfiguredSkills,
+  parsePlanProof,
   renderSkillContent,
 } from '../skills.js'
 
@@ -181,4 +182,21 @@ test('extractDependenciesFromInjectedMessages scans only skill-invocation messag
     extractDependenciesFromInjectedMessages([regular, injected]),
     ['grilling', 'domain-modeling'],
   )
+})
+
+test('parsePlanProof: only a standalone `required` in the Proof section triggers', () => {
+  assert.equal(parsePlanProof('# P\n## Proof\nrequired'), 'required')
+  assert.equal(parsePlanProof('# P\n## Proof\nnone'), 'none')
+  assert.equal(parsePlanProof('# P\n## Proof\nrequired\n## Re-plan triggers\n- never'), 'required')
+  assert.equal(parsePlanProof('# P\n## Goal\nnothing here'), 'none')
+  // Template placeholder `<required | none — …>` must NOT trigger.
+  assert.equal(parsePlanProof('# P\n## Proof\n<required | none — required when the change has a runtime surface>'), 'none')
+  assert.equal(parsePlanProof('# P\n## Proof\n<required | none>\n## Re-plan triggers\n- x'), 'none')
+  // Case-insensitive standalone word, but not part of another word.
+  assert.equal(parsePlanProof('# P\n## Proof\nProof is REQUIRED here.'), 'required')
+  assert.equal(parsePlanProof('# P\n## Proof\nnot-required'), 'none')
+  // `## Proof: required` heading variant (single-line form).
+  assert.equal(parsePlanProof('# P\n## Proof: required\n'), 'required')
+  assert.equal(parsePlanProof('# P\n## Proof: none\n'), 'none')
+  assert.equal(parsePlanProof('# P\n## Proof: <required | none>\n'), 'none')
 })

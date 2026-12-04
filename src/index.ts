@@ -13,7 +13,9 @@
  * touch the session's model selection, which also removes the one-step delay
  * an in-`pre-step` selection change used to cost.
  */
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { LlmAdapter, ReasoningEffortId, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type {
@@ -37,18 +39,22 @@ import { baseValues, comboValues, isVirtualModel, resolveValues } from './worksp
 import type { ConfigValues, RouteValues } from './workspace.js'
 import { PHASE_RECORD, PLAN_MAX_CHARS, ROLE_RECORD, SUMMARY_MAX_CHARS } from './types.js'
 import type { Role, RoleEvent, RoleSelection, RoleUnitState } from './types.js'
+import { BUILTIN_SKILLS } from './builtin-skills.js'
+import type { BuiltinSkill } from './builtin-skills.js'
 import { NOTICES, executorSection, plannerSection } from './prompts.js'
 import { executorDenialReason, plannerDenialReason } from './policy.js'
 import { gitInspectTool } from './git-inspect.js'
 import type { AskUserQuestionAnswerItem, AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
 import type {} from '@deepseek-ai/dsh-skill'
 import type {} from '@deepseek-ai/dsh-working-directory'
+import { QuotaService, registerQuotaRpc } from './quota-rpc.js'
 import {
   extractDependenciesFromInjectedMessages,
   extractSkillDependencies,
   injectedSkillNamesIn,
   matchMentionedUserOnlySkills,
   normalizeConfiguredSkills,
+  parsePlanProof,
   renderSkillContent,
   visibleSkillInvocationsIn,
 } from './skills.js'
@@ -69,6 +75,58 @@ import type { ContextFormed } from '@deepseek-ai/dsh-llm'
 export const name = 'dsh-orchestrator'
 export const ROUTE = 'dsh-orchestrator'
 export const HANDOFF = 'orchestrator_handoff'
+
+/** Built-in planner skills injected on the planner's first pass (plan-less). */
+const BUILTIN_PLANNER_SKILLS = ['grill-me', 'grill-with-docs', 'grilling', 'domain-modeling', 'wayfinder'] as const
+/** The proof gate skill, injected for the executor when the plan demands proof. */
+const PROOF_SKILL = 'proof-it-works' as const
+
+/** Package root (works from src/ at dev time and lib/ when installed). */
+const PACKAGE_ROOT = (() => {
+  const dir = dirname(fileURLToPath(import.meta.url))
+  const marker = (base: string): string => join(base, 'package.json')
+  for (const candidate of [dir, join(dir, '..')]) {
+    if (existsSync(marker(candidate))) return candidate
+  }
+  return join(dir, '..')
+})()
+
+/**
+ * Strip a leading YAML frontmatter block (`---` / body / `---`) from a vendored
+ * SKILL.md. `SkillDefinition.content` must be the instruction body after
+ * metadata removal — the same shape the filesystem provider serves — so the
+ * frontmatter (carried for the GitHub/manual install paths) is removed when
+ * the file is registered. Tolerant: input that does not open with a `---`
+ * line, or whose frontmatter block is never closed, is returned unchanged.
+ */
+function stripFrontmatter(raw: string): string {
+  const firstLineEnd = raw.indexOf('\n')
+  if (firstLineEnd < 0 || raw.slice(0, firstLineEnd).replace(/\r$/, '') !== '---') return raw
+  let lineStart = firstLineEnd + 1
+  while (lineStart <= raw.length) {
+    const nextNewline = raw.indexOf('\n', lineStart)
+    const lineEnd = nextNewline < 0 ? raw.length : nextNewline
+    if (raw.slice(lineStart, lineEnd).replace(/\r$/, '') === '---') {
+      return raw.slice(nextNewline < 0 ? raw.length : nextNewline + 1).trim()
+    }
+    if (nextNewline < 0) return raw
+    lineStart = nextNewline + 1
+  }
+  return raw
+}
+
+/** Load a vendored skill's body (frontmatter stripped) from the package's `skills/` tree. */
+function builtinSkillContent(skill: BuiltinSkill): string {
+  return stripFrontmatter(readFileSync(join(PACKAGE_ROOT, skill.contentPath), 'utf8'))
+}
+
+/** One skill injection: the canonical `<skill_content>` block as instructions context. */
+function skillInvocationMessage(skill: { name: string, content: string, provider: string, resourceBase?: unknown }): UserMessage {
+  return createUserMessage({
+    content: [{ type: 'text', text: renderSkillContent(skill as never) }],
+    source: { kind: 'skill-invocation', name: skill.name, form: 'instructions' },
+  })
+}
 
 const HANDOFF_DESCRIPTION
   = 'Planner only. Hand the plan to the executor model, which carries it out from the next step. '
@@ -524,7 +582,7 @@ export default class Orchestrator extends Service {
       if (depthOf(session) !== 0) return decision
       try {
         const nextDecision = this.atStepStart(agent, messages, decision)
-        const withSkills = await this.injectPlannerSkills(agent, messages, nextDecision, signal)
+        const withSkills = await this.injectSkills(agent, messages, nextDecision, signal)
         return this.flushFailure(session, withSkills)
       } catch (error: unknown) {
         this.recordFailure(session, 'pre-step', error)
@@ -766,6 +824,40 @@ export default class Orchestrator extends Service {
 
     ctx.llm.registerAdapter([ROUTE], this.adapter)
 
+    // Register the bundled skills as runtime skills so the loop never depends
+    // on the user's `~/.agents/skills`. `register()` accepts no rank: the
+    // registry orders same-name duplicates by provider registration order, so
+    // user-directory copies registered earlier still win.
+    // `ctx.inject` is asynchronous: when no skills service exists the callback
+    // never fires, so no registration (and no error) happens.
+    ctx.inject(['skills'], (skillsCtx) => {
+      const skills = skillsCtx.get('skills')
+      if (skills === undefined) {
+        skillsCtx.logger.info('dsh-orchestrator: no skills service; bundled skills not registered')
+        return
+      }
+      for (const builtin of BUILTIN_SKILLS) {
+        try {
+          skills.register({
+            name: builtin.name,
+            description: builtin.description,
+            source: name,
+            content: builtinSkillContent(builtin),
+            resourceBase: { kind: 'directory', path: join(PACKAGE_ROOT, dirname(builtin.contentPath)) },
+            // Upstream marks these `disable-model-invocation`; the loop needs
+            // both roles to load them through the `skill` tool.
+            invocation: { modelInvocable: true, userInvocable: true },
+            provider: name,
+          })
+        } catch (error: unknown) {
+          ctx.logger.warn('dsh-orchestrator: registering skill %s failed: %o', builtin.name, error)
+        }
+      }
+      // Positive proof for the boot log: fires only when the loop above ran
+      // to completion, so its absence means registration never happened.
+      skillsCtx.logger.info('dsh-orchestrator: registered %d bundled skills', BUILTIN_SKILLS.length)
+    })
+
     ctx.inject(['commands'], (commandCtx) => {
       commandCtx.commands.register({
         definitionId: '@aiwayds/dsh-orchestrator' as CommandDefinitionId,
@@ -774,6 +866,20 @@ export default class Orchestrator extends Service {
         input: { hint: '[on [combo]|off|status|config]' },
         handler: (invocation) => this.command(invocation.agent, invocation.rawInput.trim(), invocation.signal),
       })
+    })
+
+    // The dock's quota chip reads provider plan usage through one exact /api
+    // route. `connection` is the only injected service; credentials,
+    // launchEnvironment and settings are read lazily inside the service, so a
+    // profile without them just answers empty windows. The route stays
+    // registered while `quotaEnabled` is volatile-hot-switched, but the
+    // service's gate keeps a disabled feature from reading keys or network.
+    ctx.inject(['connection'], (connectionCtx) => {
+      try {
+        registerQuotaRpc(connectionCtx, new QuotaService(connectionCtx, fetch, () => this.config.quotaEnabled.get()))
+      } catch (error: unknown) {
+        ctx.logger.warn('dsh-orchestrator: quota route registration failed: %o', error)
+      }
     })
   }
 
@@ -989,17 +1095,20 @@ export default class Orchestrator extends Service {
 
   /**
    * Proxy-inject user-only (`disable-model-invocation: true`) skills for the
-   * planner when mentioned in user/steering prose or listed in `plannerSkills`.
+   * planner when mentioned in user/steering prose or listed in `plannerSkills`,
+   * plus the proof gate skill when the plan demands proof (planner review and
+   * every executor step).
    */
-  private async injectPlannerSkills(
+  private async injectSkills(
     agent: Agent,
     messages: readonly UserMessage[],
     decision: PreStepDecision,
     signal: AbortSignal,
   ): Promise<PreStepDecision> {
     if (decision.kind !== 'enter' || signal.aborted) return decision
-    const role = this.pendingUserRole.get(agent.session)?.role ?? this.state(agent.session).role
-    if (role !== 'planner') return decision
+    const session = agent.session
+    const role = this.pendingUserRole.get(session)?.role ?? this.state(session).role
+    if (role !== 'planner' && role !== 'executor') return decision
     const hasUser = messages.some(m => m.source.kind === 'user')
     const hasUserOrSteering = hasUser || messages.some(m => (m.source.kind as string) === 'steering')
     if (!hasUserOrSteering) return decision
@@ -1012,7 +1121,7 @@ export default class Orchestrator extends Service {
       if (signal.aborted) return decision
       const lookup = { cwd, signal, scope: agent }
 
-      const visible = visibleSkillInvocationsIn(agent.session)
+      const visible = visibleSkillInvocationsIn(session)
       const alreadyInjected = injectedSkillNamesIn(decision.messages)
       const queue: string[] = []
       const queued = new Set<string>()
@@ -1023,23 +1132,36 @@ export default class Orchestrator extends Service {
         }
       }
 
-      if (hasUser) {
-        for (const name of normalizeConfiguredSkills(this.config.plannerSkills.get())) {
-          if (!visible.has(name)) enqueue(name)
+      const plan = this.state(session).plan
+      const proofRequired = plan !== null && parsePlanProof(plan) === 'required'
+
+      if (role === 'planner') {
+        if (hasUser) {
+          for (const name of normalizeConfiguredSkills(this.config.plannerSkills.get())) {
+            if (!visible.has(name)) enqueue(name)
+          }
+          // The loop's own audit skill set, planner first pass only (plan-less).
+          if (plan === null) {
+            for (const builtin of BUILTIN_PLANNER_SKILLS) enqueue(builtin)
+          }
         }
-      }
-
-      const listed = await skills.list(lookup)
-      if (signal.aborted) return decision
-      const userOnlyNames = listed
-        .filter(s => !s.invocation.modelInvocable && s.invocation.userInvocable)
-        .map(s => s.name)
-      for (const name of matchMentionedUserOnlySkills(messages, userOnlyNames)) {
-        enqueue(name)
-      }
-
-      for (const dep of extractDependenciesFromInjectedMessages(decision.messages)) {
-        if (!visible.has(dep)) enqueue(dep)
+        // Review pass: the planner re-checks the proof gate with the same skill.
+        if (proofRequired) enqueue(PROOF_SKILL)
+        // Mention-based injection of user-only skills (planner only).
+        const listed = await skills.list(lookup)
+        if (signal.aborted) return decision
+        const userOnlyNames = listed
+          .filter(s => !s.invocation.modelInvocable && s.invocation.userInvocable)
+          .map(s => s.name)
+        for (const mentioned of matchMentionedUserOnlySkills(messages, userOnlyNames)) {
+          enqueue(mentioned)
+        }
+        for (const dep of extractDependenciesFromInjectedMessages(decision.messages)) {
+          if (!visible.has(dep)) enqueue(dep)
+        }
+      } else {
+        // Executor: only the proof gate, nothing else.
+        if (proofRequired) enqueue(PROOF_SKILL)
       }
 
       if (queue.length === 0) return decision
@@ -1053,14 +1175,15 @@ export default class Orchestrator extends Service {
         const skill = await skills.get(skillName, lookup)
         if (signal.aborted) return decision
         if (skill === undefined || (!skill.invocation.userInvocable && !skill.invocation.modelInvocable)) continue
-        injections.push(createUserMessage({
-          content: [{ type: 'text', text: renderSkillContent(skill) }],
-          source: { kind: 'skill-invocation', name: skill.name, form: 'instructions' },
-        }))
+        injections.push(skillInvocationMessage(skill))
         alreadyInjected.add(skill.name)
-        for (const dep of extractSkillDependencies(skill)) {
-          if (!visited.has(dep) && !alreadyInjected.has(dep) && !visible.has(dep)) {
-            enqueue(dep)
+        // Dependency chasing stays a planner feature; the executor gets exactly
+        // the proof skill and nothing transitive.
+        if (role === 'planner') {
+          for (const dep of extractSkillDependencies(skill)) {
+            if (!visited.has(dep) && !alreadyInjected.has(dep) && !visible.has(dep)) {
+              enqueue(dep)
+            }
           }
         }
       }
@@ -1068,7 +1191,7 @@ export default class Orchestrator extends Service {
       return { ...decision, messages: [...decision.messages, ...injections] }
     } catch (error: unknown) {
       if (!signal.aborted) {
-        this.ctx.logger.warn('dsh-orchestrator: planner skill injection failed: %o', error)
+        this.ctx.logger.warn('dsh-orchestrator: skill injection failed: %o', error)
       }
       return decision
     }

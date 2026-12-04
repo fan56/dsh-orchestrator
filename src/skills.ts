@@ -16,6 +16,29 @@ export function isSkillName(name: string): boolean {
   return SKILL_NAME.test(name)
 }
 
+/**
+ * Parse a plan's `## Proof` declaration. `required` counts only as a
+ * standalone word inside the section (a template placeholder like
+ * `<required | none — …>` does not trigger); the section runs to the next
+ * `## ` heading or the end of the plan, never just to the line end.
+ */
+export function parsePlanProof(plan: string): 'required' | 'none' {
+  // A template placeholder line (`<required | none — …>`) never triggers, even
+  // though its explanation text contains a standalone `required`.
+  const isPlaceholderLine = (text: string): boolean =>
+    text.split('\n').some(line => /^\s*</.test(line) && /required/im.test(line))
+  // Single-line form first: `## Proof: required` / `## Proof — none`.
+  const inline = /^##\s*Proof\s*[:\u2014-]\s*(.+)$/im.exec(plan)
+  if (inline !== null) return !isPlaceholderLine(inline[1]) && /(?<![\w<-])required(?![\w-])/im.test(inline[1]) ? 'required' : 'none'
+  const heading = /^##\s*Proof\s*$/im.exec(plan)
+  if (heading === undefined || heading === null) return 'none'
+  const rest = plan.slice(heading.index + heading[0].length)
+  const next = /^##\s/im.exec(rest)
+  const section = next === null ? rest : rest.slice(0, next.index)
+  if (isPlaceholderLine(section)) return 'none'
+  return /(?<![\w<-])required(?![\w-])/im.test(section) ? 'required' : 'none'
+}
+
 /** Normalize configured skill names: trim, lowercase, drop invalid entries, deduplicate. */
 export function normalizeConfiguredSkills(raw: readonly string[] | undefined): string[] {
   if (!Array.isArray(raw)) return []
