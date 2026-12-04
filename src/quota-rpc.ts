@@ -12,7 +12,7 @@
  * but bypass the Gateway access check — only the owner principal reaches them.
  *
  * The API key is resolved here, in the host process, and never crosses the
- * wire: the reply carries percentages and reset timestamps only.
+ * wire: the reply carries remaining percentages and reset timestamps only.
  */
 // Type-only side-effect import: dsh-client-connection augments the cordis
 // Context with `ctx.connection`. The runtime schema is imported lazily below,

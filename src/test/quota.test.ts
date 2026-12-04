@@ -99,7 +99,7 @@ test('parseOpencodeUsage: three windows', () => {
   }
   const parsed = parseOpencodeUsage(body)
   assert.equal(parsed.error, undefined)
-  assert.deepEqual(parsed.windows.map(w => [w.key, w.usedPct]), [['5h', 30], ['w', 12], ['m', 3]])
+  assert.deepEqual(parsed.windows.map(w => [w.key, w.remainingPct]), [['5h', 70], ['w', 88], ['m', 97]])
   assert.equal(typeof parsed.windows[0].resetsAt, 'number')
   // Bare epoch seconds normalized to ms.
   assert.equal(parsed.windows[1].resetsAt, 1766000000000)
@@ -115,12 +115,12 @@ test('parseOpencodeUsage: live 2026-12-04 body with usage envelope', () => {
   }
   const parsed = parseQuotaBody('opencode', body)
   assert.equal(parsed.error, undefined)
-  assert.deepEqual(parsed.windows.map(w => [w.key, w.usedPct]), [['5h', 0], ['w', 17], ['m', 78]])
+  assert.deepEqual(parsed.windows.map(w => [w.key, w.remainingPct]), [['5h', 100], ['w', 83], ['m', 22]])
 })
 
 test('parseOpencodeUsage: missing and malformed windows are skipped', () => {
   const parsed = parseOpencodeUsage({ rolling: { percent: 'x' }, weekly: null, monthly: { percent: 55 } })
-  assert.deepEqual(parsed.windows.map(w => [w.key, w.usedPct]), [['m', 55]])
+  assert.deepEqual(parsed.windows.map(w => [w.key, w.remainingPct]), [['m', 45]])
   assert.equal(parseOpencodeUsage([]).error, 'body is not an object')
   assert.equal(parseOpencodeUsage({}).error, 'no usable usage windows')
   assert.equal(parseOpencodeUsage(null).error, 'body is not an object')
@@ -138,7 +138,7 @@ test('parseZaiLimit: 5h + weekly + monthly', () => {
   }
   const parsed = parseZaiLimit(body)
   assert.equal(parsed.error, undefined)
-  assert.deepEqual(parsed.windows.map(w => [w.key, w.usedPct]), [['5h', 30], ['w', 12], ['m', 3]])
+  assert.deepEqual(parsed.windows.map(w => [w.key, w.remainingPct]), [['5h', 70], ['w', 88], ['m', 97]])
 })
 
 test('parseZaiLimit: live 2026-12-04 body with data envelope', () => {
@@ -156,7 +156,7 @@ test('parseZaiLimit: live 2026-12-04 body with data envelope', () => {
   }
   const parsed = parseQuotaBody('zai', body)
   assert.equal(parsed.error, undefined)
-  assert.deepEqual(parsed.windows.map(w => [w.key, w.usedPct]), [['5h', 29], ['w', 91]])
+  assert.deepEqual(parsed.windows.map(w => [w.key, w.remainingPct]), [['5h', 71], ['w', 9]])
   assert.deepEqual(parsed.windows.map(w => w.resetsAt), [1796352846273, 1796353403983])
 })
 
@@ -193,7 +193,7 @@ test('parseZaiLimit: window length guards against shorter quotas', () => {
       { kind: 'TOKENS_LIMIT', unit: 3, number: 5, percent: 30 },
     ],
   })
-  assert.deepEqual(parsed.windows.map(w => [w.key, w.usedPct]), [['5h', 30]])
+  assert.deepEqual(parsed.windows.map(w => [w.key, w.remainingPct]), [['5h', 70]])
 })
 
 // ---------------------------------------------------------------- minimax
@@ -211,8 +211,8 @@ test('parseMinimaxRemains: inversion and status filter', () => {
     }],
   })
   assert.equal(parsed.error, undefined)
-  // month status 3 hidden; others inverted remaining → used.
-  assert.deepEqual(parsed.windows.map(w => [w.key, w.usedPct]), [['5h', 30], ['w', 3]])
+  // month status 3 hidden; minimax values are already remaining (no inversion).
+  assert.deepEqual(parsed.windows.map(w => [w.key, w.remainingPct]), [['5h', 70], ['w', 97]])
 })
 
 test('parseMinimaxRemains: plan not found', () => {
@@ -251,7 +251,7 @@ test('parseMinimaxRemains: plan not found only in the top-level message', () => 
     }],
   })
   assert.equal(parsed.error, undefined)
-  assert.deepEqual(parsed.windows.map(w => [w.key, w.usedPct]), [['5h', 30]])
+  assert.deepEqual(parsed.windows.map(w => [w.key, w.remainingPct]), [['5h', 70]])
   // Top-level error fields still hide the chip.
   assert.equal(parseMinimaxRemains({ message: 'plan not found', detail: [] }).error, 'plan not found')
   assert.equal(parseMinimaxRemains({ error: 'Plan Not Found' }).error, 'plan not found')
@@ -275,24 +275,25 @@ test('parseQuotaBody dispatches by provider', () => {
   assert.equal(parseQuotaBody('minimax', {}).error, 'body has no detail array')
 })
 
-test('formatQuota renders existing windows only', () => {
-  assert.equal(formatQuota([{ key: '5h', usedPct: 30 }, { key: 'm', usedPct: 3 }]), '5h 30% | M 3%')
-  assert.equal(formatQuota([{ key: '5h', usedPct: 30 }, { key: 'w', usedPct: 3 }]), '5h 30% | W 3%')
+test('formatQuota renders existing windows only (percent remaining)', () => {
+  assert.equal(formatQuota([{ key: '5h', remainingPct: 70 }, { key: 'm', remainingPct: 97 }]), '5h 70% | M 97%')
+  assert.equal(formatQuota([{ key: '5h', remainingPct: 70 }, { key: 'w', remainingPct: 97 }]), '5h 70% | W 97%')
   assert.equal(formatQuota([]), '')
 })
 
-test('quotaLevel thresholds', () => {
-  assert.equal(quotaLevel([{ key: '5h', usedPct: 30 }]), 'ok')
-  assert.equal(quotaLevel([{ key: '5h', usedPct: 80 }]), 'warn')
-  assert.equal(quotaLevel([{ key: '5h', usedPct: 99 }]), 'warn')
-  assert.equal(quotaLevel([{ key: '5h', usedPct: 100 }]), 'err')
-  assert.equal(quotaLevel([{ key: '5h', usedPct: 20 }, { key: 'm', usedPct: 85 }]), 'warn')
+test('quotaLevel thresholds (remaining: <=0 err, <=20 warn, else ok)', () => {
+  assert.equal(quotaLevel([{ key: '5h', remainingPct: 70 }]), 'ok')
+  assert.equal(quotaLevel([{ key: '5h', remainingPct: 21 }]), 'ok')
+  assert.equal(quotaLevel([{ key: '5h', remainingPct: 20 }]), 'warn')
+  assert.equal(quotaLevel([{ key: '5h', remainingPct: 1 }]), 'warn')
+  assert.equal(quotaLevel([{ key: '5h', remainingPct: 0 }]), 'err')
+  assert.equal(quotaLevel([{ key: '5h', remainingPct: 70 }, { key: 'm', remainingPct: 15 }]), 'warn')
 })
 
-test('clampPct range-checks the raw value before rounding', () => {
-  // Exposed through the parsers: 99.6% used is exhaustion, 100.4% is junk.
-  assert.deepEqual(parseOpencodeUsage({ rolling: { percent: 99.6 } }).windows.map(w => w.usedPct), [100])
-  assert.deepEqual(parseOpencodeUsage({ rolling: { percent: 99.4 } }).windows.map(w => w.usedPct), [99])
+test('remainingFromUsed range-checks the raw value before inverting', () => {
+  // Exposed through the parsers: 99.6% used is exhaustion (0% left), 100.4% is junk.
+  assert.deepEqual(parseOpencodeUsage({ rolling: { percent: 99.6 } }).windows.map(w => w.remainingPct), [0])
+  assert.deepEqual(parseOpencodeUsage({ rolling: { percent: 99.4 } }).windows.map(w => w.remainingPct), [1])
   assert.equal(parseOpencodeUsage({ rolling: { percent: 100.4 } }).error, 'no usable usage windows')
   assert.equal(parseOpencodeUsage({ rolling: { percent: -0.4 } }).error, 'no usable usage windows')
 })
@@ -300,4 +301,16 @@ test('clampPct range-checks the raw value before rounding', () => {
 test('epochOf rejects the not-set sentinel', () => {
   const parsed = parseOpencodeUsage({ rolling: { percent: 30, resetsAt: 0 } })
   assert.equal(parsed.windows[0].resetsAt, undefined)
+})
+
+test('opencode three-window remaining text fits the widened chip cap', () => {
+  // Regression: opencode is the only provider with three windows. The chip
+  // used to clamp `.dsh-orc-quotaText` at 110px, clipping `5h 100% | W 83% | M 22%`.
+  const parsed = parseOpencodeUsage({
+    rolling: { percent: 0 }, weekly: { percent: 17 }, monthly: { percent: 78 },
+  })
+  const text = formatQuota(parsed.windows)
+  assert.equal(text, '5h 100% | W 83% | M 22%')
+  // 11px tabular-numeric: ~6.2px/char; keep a generous margin under 230px.
+  assert.ok(text.length * 6.2 < 230, `text "${text}" would exceed a 230px cap`)
 })

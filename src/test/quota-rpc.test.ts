@@ -208,16 +208,16 @@ test('force skips the cache TTL but not the throttle or the inflight merge', asy
   answer = { limits: [{ kind: 'TOKENS_LIMIT', unit: 3, number: 5, percent: 80 }] }
   const cached = await service.quotaFor('zai-coding-cn')
   assert.equal(calls.length, 1, 'plain call inside the TTL must answer the cache')
-  assert.equal(cached.windows[0]?.usedPct, 30, 'the cached value, not the new one')
+  assert.equal(cached.windows[0]?.remainingPct, 70, 'the cached value, not the new one')
   const forced = await service.quotaFor('zai-coding-cn', { force: true })
   assert.equal(calls.length, 1, 'a forced call inside the 1-minute throttle answers the cache')
-  assert.equal(forced.windows[0]?.usedPct, 30)
+  assert.equal(forced.windows[0]?.remainingPct, 70)
   assert.equal(forced.stale, undefined, 'a fresh cached value must not be dimmed by the throttle')
   // Past the throttle (test hook), the forced call really fetches.
   service.expireCacheForTest('zai-coding-cn')
   const fresh = await service.quotaFor('zai-coding-cn', { force: true })
   assert.equal(calls.length, 2, 'a forced call past the throttle must really fetch')
-  assert.equal(fresh.windows[0]?.usedPct, 80)
+  assert.equal(fresh.windows[0]?.remainingPct, 20, '80% used = 20% remaining')
   // Concurrent forced calls still merge into one fetch.
   service.expireCacheForTest('zai-coding-cn')
   const [a, b] = await Promise.all([
@@ -303,10 +303,10 @@ test('a valid request returns a server-response envelope with windows only', asy
   assert.equal(response.status, 200)
   const text = await response.text()
   assert.doesNotMatch(text, /fake-key/)
-  const json = JSON.parse(text) as { type: string, rpcId: string, result: { ok: boolean; value: { windows: Array<{ key: string; usedPct: number }> } } }
+  const json = JSON.parse(text) as { type: string, rpcId: string, result: { ok: boolean; value: { windows: Array<{ key: string; remainingPct: number }> } } }
   assert.equal(json.type, 'server-response')
   assert.equal(json.result.ok, true)
-  assert.deepEqual(json.result.value.windows.map(w => [w.key, w.usedPct]), [['5h', 30]])
+  assert.deepEqual(json.result.value.windows.map(w => [w.key, w.remainingPct]), [['5h', 70]])
   // An optional boolean force rides through to the service and still works.
   const forced = await post(handler, envelope({ route: 'zai-coding-cn', force: true }))
   assert.equal((await forced.json()).result.ok, true)

@@ -237,8 +237,8 @@ window.__ModuleLoader__.load({
         dockThinkDefault: '默认',
         dockSessionActivityTitle: '当前会话汇总',
         dockSessionActivityTotal: '工具 {commands} · 失败 {failures} · 步骤 {steps} · 思考块 {blocks}',
-        quotaTip: '{win} 窗口 {used}% 已用 · {reset}后重置',
-        quotaTipNoReset: '{win} 窗口 {used}% 已用',
+        quotaTip: '{win} 窗口剩余 {remaining}% · {reset}后重置',
+        quotaTipNoReset: '{win} 窗口剩余 {remaining}%',
         quotaTipStale: '上次刷新失败，显示缓存值',
         quotaWinWeek: '周',
         quotaWinMonth: '月',
@@ -416,8 +416,8 @@ window.__ModuleLoader__.load({
         dockThinkDefault: 'default',
         dockSessionActivityTitle: 'Session totals',
         dockSessionActivityTotal: '{commands} tools · {failures} failed · {steps} steps · {blocks} thinking blocks',
-        quotaTip: '{win} window {used}% used · resets in {reset}',
-        quotaTipNoReset: '{win} window {used}% used',
+        quotaTip: '{win} window {remaining}% left · resets in {reset}',
+        quotaTipNoReset: '{win} window {remaining}% left',
         quotaTipStale: 'Last refresh failed; showing the cached value',
         quotaWinWeek: 'week',
         quotaWinMonth: 'month',
@@ -760,26 +760,26 @@ window.__ModuleLoader__.load({
     /** The channel-relative RPC method: `connection.rpc.call('/api', <method>)`. */
     const QUOTA_RPC_METHOD = 'dsh-orchestrator/quota'
 
-    /** Percent → chip level: err at ≥100, warn at ≥80 (same thresholds as the host parser's quotaLevel). */
+    /** Percent remaining → chip level: err at ≤0, warn at ≤20 (same thresholds as the host parser's quotaLevel). */
     function quotaLevelOf(windows) {
       let worst = 'ok'
       for (const window of windows) {
-        if (!window || typeof window.usedPct !== 'number') continue
-        if (window.usedPct >= 100) return 'err'
-        if (window.usedPct >= 80) worst = 'warn'
+        if (!window || typeof window.remainingPct !== 'number') continue
+        if (window.remainingPct <= 0) return 'err'
+        if (window.remainingPct <= 20) worst = 'warn'
       }
       return worst
     }
 
-    /** Window label + percent as `5h 30%`; malformed windows are skipped. */
+    /** Window label + percent remaining as `5h 70%`; malformed windows are skipped. */
     function quotaWindowText(window) {
       const label = window && window.key === '5h' ? '5h' : window && window.key === 'w' ? 'W' : window && window.key === 'm' ? 'M' : ''
-      if (label === '' || typeof window.usedPct !== 'number' || !Number.isFinite(window.usedPct)) return ''
-      const pct = Math.min(100, Math.max(0, Math.round(window.usedPct)))
+      if (label === '' || typeof window.remainingPct !== 'number' || !Number.isFinite(window.remainingPct)) return ''
+      const pct = Math.min(100, Math.max(0, Math.round(window.remainingPct)))
       return `${label} ${pct}%`
     }
 
-    /** The chip text `5h 30% | M 3%`; only present windows render. */
+    /** The chip text `5h 70% | W 9%`; only present windows render. */
     function formatQuota(windows) {
       if (!Array.isArray(windows)) return ''
       return windows.map(quotaWindowText).filter(text => text !== '').join(' | ')
@@ -2529,7 +2529,10 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
 .dsh-orc-think{flex:none;display:inline-flex;align-items:center;gap:3px;border-radius:999px;padding:1px 7px;font-size:11px;line-height:16px;font-weight:500;background:var(--orc-chip-bg);border:1px solid transparent;color:var(--dsw-alias-label-secondary);white-space:nowrap}
 .dsh-orc-think[data-level="high"],.dsh-orc-think[data-level="xhigh"]{background:var(--orc-accent-soft);border-color:var(--orc-accent-line);color:var(--orc-accent)}
 .dsh-orc-quota{flex:none;display:inline-flex;align-items:center;gap:3px;border-radius:999px;padding:1px 7px;font-size:11px;line-height:16px;font-weight:500;background:var(--orc-chip-bg);border:1px solid transparent;color:var(--dsw-alias-label-secondary);white-space:nowrap;font-variant-numeric:tabular-nums;cursor:default}
-.dsh-orc-quota .dsh-orc-quotaText{overflow:hidden;text-overflow:ellipsis;max-width:110px}
+/* Three windows (opencode: 5h 100% | W 83% | M 22%) need ~130px at 11px
+   tabular numerals; the old 110px cap clipped them. 230px leaves headroom
+   while the ellipsis still guards against a malformed long string. */
+.dsh-orc-quota .dsh-orc-quotaText{overflow:hidden;text-overflow:ellipsis;max-width:230px}
 .dsh-orc-quota[data-level="warn"]{background:var(--orc-warn-soft);border-color:var(--orc-warn-line);color:var(--orc-warn)}
 .dsh-orc-quota[data-level="err"]{background:color-mix(in srgb,var(--orc-err) 12%,transparent);border-color:color-mix(in srgb,var(--orc-err) 30%,transparent);color:var(--orc-err)}
 .dsh-orc-quota[data-stale="1"]{opacity:.55}
@@ -2755,10 +2758,10 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
         h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2.1, strokeLinecap: 'round', strokeLinejoin: 'round' }, ...paths))
     }
 
-    /** Gauge icon: outer ring plus a progress arc; `pct` (0–100) sets the arc's dash length. */
+    /** Gauge icon: outer ring plus a progress arc; `pct` (0–100, remaining) sets the arc's dash length. */
     function dockGaugeIcon(pct, size = 11) {
       const clamped = Math.min(100, Math.max(0, Number.isFinite(pct) ? pct : 0))
-      // Circle r=9 circumference ≈ 56.5; the arc sweeps the used fraction from 12 o'clock.
+      // Circle r=9 circumference ≈ 56.5; the arc sweeps the remaining fraction from 12 o'clock.
       const circumference = 2 * Math.PI * 9
       return h('span', { className: 'dsh-orc-ico', 'aria-hidden': 'true' },
         h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2.1, strokeLinecap: 'round' },
@@ -2771,7 +2774,7 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
     }
 
     /**
-     * The quota chip: current role provider's plan usage as `5h 30% | M 3%`.
+     * The quota chip: current role provider's remaining plan as `5h 70% | W 9%`.
      * Renders nothing when the provider is unsupported, has no key, or the
      * first fetch failed — `windows.length === 0` never shows a fake 0%.
      */
@@ -2807,13 +2810,17 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
       const windows = quota !== null && Array.isArray(quota.windows) ? quota.windows : []
       if (windows.length === 0) return null
       const stale = quota.stale === true
-      const worstPct = windows.reduce((worst, window) => (typeof window.usedPct === 'number' && window.usedPct > worst ? window.usedPct : worst), 0)
+      const worstPct = windows.reduce((worst, window) => {
+        if (typeof window.remainingPct !== 'number') return worst
+        // The gauge arc is shortest for the most depleted window.
+        return worst === null || window.remainingPct < worst ? window.remainingPct : worst
+      }, null)
       const windowName = (key) => (key === '5h' ? '5h' : key === 'w' ? t('quotaWinWeek') : t('quotaWinMonth'))
       // The tooltip names ONE window, so it pairs that window's own reset
       // time — the soonest countdown across windows would mislabel it.
       const first = windows[0] ?? {}
       const firstResetIn = quotaResetIn([first])
-      const tipArgs = { win: windowName(first.key), used: String(Math.round(typeof first.usedPct === 'number' ? first.usedPct : 0)), reset: firstResetIn }
+      const tipArgs = { win: windowName(first.key), remaining: String(Math.round(typeof first.remainingPct === 'number' ? first.remainingPct : 0)), reset: firstResetIn }
       const title = stale
         ? t('quotaTipStale')
         : firstResetIn === ''
@@ -2835,7 +2842,7 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
         },
         onMouseLeave: clearHoverTimer,
       },
-      dockGaugeIcon(worstPct),
+      dockGaugeIcon(worstPct ?? 0),
       h('span', { className: 'dsh-orc-quotaText' }, quota.text ?? formatQuota(windows)))
     }
 
