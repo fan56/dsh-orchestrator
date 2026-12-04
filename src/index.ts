@@ -417,6 +417,8 @@ export default class Orchestrator extends Service {
   /** Serves every request of the virtual route; owns the session → role table. */
   private readonly adapter: OrchestratorAdapter
   private handle: ProjectionHandle<RoleUnitState> | undefined
+  /** False until the boot restore has settled; no snapshot writes before then. */
+  private restoreSettled = false
   /** `/orchestrator on` issued during an open turn: activate at the next accepted pre-step. */
   private readonly pendingActivate = new WeakSet<Session>()
   /** `/orchestrator off` issued during an open turn: deactivate at the next accepted pre-step. */
@@ -531,7 +533,18 @@ export default class Orchestrator extends Service {
     if (!existsSync(new URL('../src', import.meta.url)) && existsSync(new URL('../node_modules/@deepseek-ai', import.meta.url))) {
       ctx.logger.warn('dsh-orchestrator: nested node_modules/@deepseek-ai detected inside installed plugin; this can cause dual-closure Session errors in Desktop')
     }
-    await this.restoreSnapshot()
+    // Restore must run after this fiber is ACTIVE: within [Service.init] the
+    // fiber is LOADING and `settings.mutate` refuses the write (and boot-time
+    // activation holds an HMR transaction). `appReady.onReady` fires from the
+    // launcher only after the root fiber is ACTIVE and the loader is ready —
+    // after the boot HMR transaction has closed. Fall back to a macrotask for
+    // non-dsh contexts (bare cordis / tests) where no appReady is provided.
+    const ready = ctx.get('appReady') as { onReady(listener: () => void): () => void } | undefined
+    if (ready !== undefined) {
+      ctx.effect(() => ready.onReady(() => { void this.restoreSnapshot() }))
+    } else {
+      setTimeout(() => { void this.restoreSnapshot() }, 0)
+    }
     this.watchConfigForSnapshot()
     this.handle = await ctx.sessionProjections.register(roleProjectionDefinition)
 
@@ -900,11 +913,15 @@ export default class Orchestrator extends Service {
    * or parsed is ignored; nothing ever overwrites an existing configuration.
    */
   private async restoreSnapshot(): Promise<void> {
-    const result = await restoreConfigSnapshot(this.ctx, this.config)
-    if (result.error !== undefined) {
-      this.ctx.logger.warn('dsh-orchestrator: config snapshot restore failed: %s', result.error)
-    } else if (result.path !== undefined) {
-      this.ctx.logger.info('dsh-orchestrator: restored config snapshot from %s', result.path)
+    try {
+      const result = await restoreConfigSnapshot(this.ctx, this.config)
+      if (result.error !== undefined) {
+        this.ctx.logger.warn('dsh-orchestrator: config snapshot restore failed: %s', result.error)
+      } else if (result.path !== undefined) {
+        this.ctx.logger.info('dsh-orchestrator: restored config snapshot from %s', result.path)
+      }
+    } finally {
+      this.restoreSettled = true
     }
   }
 
@@ -914,6 +931,9 @@ export default class Orchestrator extends Service {
     if (path === undefined) return
     const state: SaveState = { fingerprint: '' }
     const save = () => {
+      // No writes before the boot restore settles; a boot-time document-updated
+      // event must not clobber the snapshot we are about to restore from.
+      if (!this.restoreSettled) return
       try {
         saveSnapshotIfChanged(path, this.config, state)
       } catch (error: unknown) {

@@ -71,7 +71,7 @@ export async function restoreConfigSnapshot(ctx: SnapshotContext, config: Orches
   const settings = ctx.get('settings')
   if (settings === undefined) return {}
   try {
-    await settings.mutate(CONFIG_NAMESPACE, opsFromSnapshot(snapshot))
+    await settings.mutate(CONFIG_NAMESPACE, opsFromSnapshot(snapshot, config))
     return { path }
   } catch (error: unknown) {
     return { error: error instanceof Error ? error.message : String(error) }
@@ -127,8 +127,13 @@ export function isUnconfigured(config: OrchestratorConfig): boolean {
   return noRoute(config.planner) && noRoute(config.executor) && noCombos
 }
 
-/** Convert a snapshot to path-addressed settings ops for one `settings.mutate` call. */
-export function opsFromSnapshot(snapshot: ConfigSnapshot): Array<{ op: 'set', path: string[], value: unknown }> {
+/**
+ * Convert a snapshot to path-addressed settings ops for one `settings.mutate` call.
+ * `workspaces` is only restored when the live config has no workspace overrides:
+ * a user who cleared the global route but kept a workspace override must not
+ * have that override replaced by an older snapshot.
+ */
+export function opsFromSnapshot(snapshot: ConfigSnapshot, config: OrchestratorConfig): Array<{ op: 'set', path: string[], value: unknown }> {
   const ops: Array<{ op: 'set', path: string[], value: unknown }> = []
   const set = (path: string[], value: unknown) => ops.push({ op: 'set', path, value })
   for (const role of ['planner', 'executor'] as const) {
@@ -136,8 +141,13 @@ export function opsFromSnapshot(snapshot: ConfigSnapshot): Array<{ op: 'set', pa
     for (const field of ['provider', 'model', 'effort'] as const) set([role, field], r[field])
   }
   set(['combos'], snapshot.combos ?? {})
-  for (const field of ['executorStepCap', 'toolFailThreshold', 'maxReviewRounds', 'workspaceScoped', 'workspaces', 'plannerSkills'] as const) {
-    set([field], snapshot[field])
+  const fields = ['executorStepCap', 'toolFailThreshold', 'maxReviewRounds', 'workspaceScoped', 'plannerSkills'] as const
+  for (const field of fields) set([field], snapshot[field])
+  const currentWorkspaces = config.workspaces.get()
+  if (isRecord(currentWorkspaces) && Object.keys(currentWorkspaces).length > 0) {
+    // Leave non-empty workspace overrides untouched.
+  } else {
+    set(['workspaces'], snapshot.workspaces ?? {})
   }
   return ops
 }
@@ -176,6 +186,10 @@ export function saveSnapshotIfChanged(
   config: OrchestratorConfig,
   state: SaveState,
 ): boolean {
+  // An empty config must never overwrite a real snapshot: at boot the host
+  // emits a document-updated event before restore, while this.config is still
+  // empty. Writing then would clobber the saved routes before we read them.
+  if (isUnconfigured(config)) return false
   const fingerprint = snapshotFingerprint(snapshotFromConfig(config))
   if (fingerprint === state.fingerprint) return false
   writeSnapshot(path, snapshotFromConfig(config))

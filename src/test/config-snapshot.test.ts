@@ -97,7 +97,7 @@ test('snapshotFromConfig captures only model fields', () => {
 })
 
 test('opsFromSnapshot addresses every model field', () => {
-  const ops = opsFromSnapshot(GOOD_SNAPSHOT)
+  const ops = opsFromSnapshot(GOOD_SNAPSHOT, Config({}))
   const paths = ops.map(op => op.path.join('.'))
   for (const field of [
     'planner.provider', 'planner.model', 'planner.effort',
@@ -106,6 +106,14 @@ test('opsFromSnapshot addresses every model field', () => {
     'workspaceScoped', 'workspaces', 'plannerSkills',
   ]) assert.ok(paths.includes(field), `missing op for ${field}`)
   assert.equal(ops.length, paths.length)
+})
+
+test('opsFromSnapshot skips workspaces when the live config already has overrides', () => {
+  const configured = Config({ workspaces: { '/some/cwd': { planner: { provider: 'keep', model: 'm', effort: '' }, executor: { provider: '', model: '', effort: '' } } } })
+  const ops = opsFromSnapshot(GOOD_SNAPSHOT, configured)
+  const paths = ops.map(op => op.path.join('.'))
+  assert.equal(paths.includes('workspaces'), false, 'non-empty workspaces must never be overwritten by a restore')
+  assert.ok(paths.includes('planner.provider'), 'other model fields are still restored')
 })
 
 test('writeSnapshot then readSnapshot round-trips', withProfile((dir) => {
@@ -139,6 +147,36 @@ test('restore: configured patch + snapshot => ZERO writes (reverse case)', withP
   assert.deepEqual(result, {})
   assert.equal(calls.length, 0, 'a configured patch must never be overwritten')
 }))
+
+test('restore: a refusal returns {error} without throwing; a later call succeeds', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-orc-snap-'))
+  try {
+    writeSnapshot(snapshotPathOf(dir), GOOD_SNAPSHOT)
+    let call = 0
+    const ctx: SnapshotContext = {
+      get(name: string): any {
+        if (name === 'profileContext') return { dir, name: 'test' }
+        if (name === 'settings') return { mutate: async () => {
+          call++
+          if (call === 1) throw new Error('Configuration plugin is no longer active')
+        } }
+        return undefined
+      },
+      logger: {},
+    }
+    // A boot-time refusal must be returned, never thrown into [Service.init].
+    const first = await restoreConfigSnapshot(ctx, Config({}))
+    assert.match(first.error ?? '', /no longer active/)
+    assert.equal(first.path, undefined)
+    // A later call (after the fiber is ACTIVE) succeeds on the same context.
+    const second = await restoreConfigSnapshot(ctx, Config({}))
+    assert.equal(second.path, snapshotPathOf(dir))
+    assert.equal(second.error, undefined)
+    assert.equal(call, 2)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
 
 test('restore: no snapshot => ZERO writes', withProfile(async (_dir, ctx, calls) => {
   const result = await restoreConfigSnapshot(ctx, Config({}))
@@ -186,6 +224,16 @@ test('document update persists the live config, and an unchanged update is de-du
   assert.equal(snap?.executor.model, 'hy4-flash')
   // A second update with no change must NOT rewrite (de-dup).
   assert.equal(saveSnapshotIfChanged(path, config, state), false)
+}))
+
+test('document update with an empty config NEVER overwrites a saved snapshot', withProfile((dir) => {
+  const path = snapshotPathOf(dir)
+  writeSnapshot(path, GOOD_SNAPSHOT)
+  const before = readFileSync(path, 'utf8')
+  const state: SaveState = { fingerprint: '' } // not seeded — simulates a fresh boot
+  // Host emits a document-updated event before restore, while config is empty.
+  assert.equal(saveSnapshotIfChanged(path, Config({}), state), false)
+  assert.equal(readFileSync(path, 'utf8'), before, 'an empty config must not clobber the snapshot')
 }))
 
 test('the snapshot is written inside the profile directory root', withProfile((dir) => {
