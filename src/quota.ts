@@ -150,15 +150,18 @@ function epochOf(value: unknown): number | undefined {
 // ---------------------------------------------------------------- opencode go
 
 /**
- * opencode go usage: `{ rolling: {status, percent, resetsAt}, weekly: ..., monthly: ... }`.
- * `status: 'ok' | 'rate_limited' | ...`; every window is *percent used*.
- * 403 (no Go subscription) is handled by the caller, not here.
+ * opencode go usage: `{ rolling: {...}, weekly: ..., monthly: ... }` optionally
+ * wrapped in a `usage` envelope (live 2026-12-04 response). Each window is
+ * `{status, percent, resetsAt}`, all *percent used*.
+ * `status: 'ok' | 'rate_limited' | ...`; 403 (no Go subscription) is handled
+ * by the caller, not here.
  */
 export function parseOpencodeUsage(body: unknown): QuotaParse {
   if (body === null || typeof body !== 'object' || Array.isArray(body)) {
     return { windows: [], error: 'body is not an object' }
   }
-  const source = body as Record<string, unknown>
+  const top = body as Record<string, unknown>
+  const source = (top.usage !== null && typeof top.usage === 'object' && !Array.isArray(top.usage) ? top.usage : top) as Record<string, unknown>
   const slots: ReadonlyArray<readonly [QuotaWindow['key'], string]> = [
     ['5h', 'rolling'],
     ['w', 'weekly'],
@@ -181,34 +184,38 @@ export function parseOpencodeUsage(body: unknown): QuotaParse {
 // ---------------------------------------------------------------- zai
 
 /**
- * zai usage limit: `{ limits: [{ kind: 'TOKENS_LIMIT'|'CREDIT_LIMIT'|'TIME_LIMIT',
- * unit: 3|6, number: N, percent|usagePercent|percentUsed, resetTime }] }`.
- * `unit=3, number=5` = 5h window; `unit=6, number=1` = weekly; `TIME_LIMIT` =
- * monthly MCP. Percent fields are *used*. The pro-protocol bodies carry no
- * monthly row at all — only present windows are emitted.
+ * zai usage limit: `{ limits: [...] }`, optionally wrapped in a `{ data: ... }`
+ * envelope (live 2026-12-04 response). Rows carry `kind|type` and a percent in
+ * `percent|usagePercent|percentUsed|usedPercent|percentage`, reset in
+ * `resetTime|resetAt|resetsAt|nextResetTime`. Percent fields are *used*.
+ * `unit=3, number=5` = 5h; `unit=6, number=1` = weekly; `TIME_LIMIT` = monthly
+ * MCP. Pro-protocol bodies carry no monthly row — only present windows show.
  */
 export function parseZaiLimit(body: unknown): QuotaParse {
   if (body === null || typeof body !== 'object' || Array.isArray(body)) {
     return { windows: [], error: 'body is not an object' }
   }
-  const limits = (body as Record<string, unknown>).limits
+  const top = body as Record<string, unknown>
+  const source = (top.data !== null && typeof top.data === 'object' && !Array.isArray(top.data)
+    ? top.data : top) as Record<string, unknown>
+  const limits = source.limits
   if (!Array.isArray(limits)) return { windows: [], error: 'body has no limits array' }
   const windows: QuotaWindow[] = []
   for (const raw of limits) {
     if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) continue
     const limit = raw as Record<string, unknown>
-    const usedPct = clampPct(limit.percent ?? limit.usagePercent ?? limit.percentUsed ?? limit.usedPercent)
+    const usedPct = clampPct(limit.percent ?? limit.usagePercent ?? limit.percentUsed ?? limit.usedPercent ?? limit.percentage)
     if (usedPct === undefined) continue
     let key: QuotaWindow['key']
-    // The monthly row is identified by kind alone; the rolling rows by unit
-    // plus the window length, so a `unit: 3, number: 1` (1h) quota never
-    // displaces the real 5h window.
-    if (limit.kind === 'TIME_LIMIT') key = 'm'
+    // The monthly row is identified by kind/type alone; rolling rows by unit
+    // plus window length, so a `unit: 3, number: 1` (1h) quota never displaces
+    // the real 5h window.
+    if (limit.kind === 'TIME_LIMIT' || limit.type === 'TIME_LIMIT') key = 'm'
     else if (limit.unit === 6 && (limit.number === undefined || limit.number === 1)) key = 'w'
     else if (limit.unit === 3 && (limit.number === undefined || limit.number === 5)) key = '5h'
     else continue
     if (windows.some(existing => existing.key === key)) continue
-    const resetsAt = epochOf(limit.resetTime ?? limit.resetAt ?? limit.resetsAt)
+    const resetsAt = epochOf(limit.resetTime ?? limit.resetAt ?? limit.resetsAt ?? limit.nextResetTime)
     windows.push({ key, usedPct, ...(resetsAt === undefined ? {} : { resetsAt }) })
   }
   if (windows.length === 0) return { windows: [], error: 'no usable limit rows' }

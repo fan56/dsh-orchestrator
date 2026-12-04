@@ -105,6 +105,19 @@ test('parseOpencodeUsage: three windows', () => {
   assert.equal(parsed.windows[1].resetsAt, 1766000000000)
 })
 
+test('parseOpencodeUsage: live 2026-12-04 body with usage envelope', () => {
+  const body = {
+    usage: {
+      rolling: { status: 'ok', percent: 0, resetsAt: '2026-12-04T03:48:14.000Z' },
+      weekly: { status: 'ok', percent: 17, resetsAt: '2026-12-07T00:00:00.000Z' },
+      monthly: { status: 'ok', percent: 78, resetsAt: '2026-12-09T04:40:10.000Z' },
+    },
+  }
+  const parsed = parseQuotaBody('opencode', body)
+  assert.equal(parsed.error, undefined)
+  assert.deepEqual(parsed.windows.map(w => [w.key, w.usedPct]), [['5h', 0], ['w', 17], ['m', 78]])
+})
+
 test('parseOpencodeUsage: missing and malformed windows are skipped', () => {
   const parsed = parseOpencodeUsage({ rolling: { percent: 'x' }, weekly: null, monthly: { percent: 55 } })
   assert.deepEqual(parsed.windows.map(w => [w.key, w.usedPct]), [['m', 55]])
@@ -126,6 +139,25 @@ test('parseZaiLimit: 5h + weekly + monthly', () => {
   const parsed = parseZaiLimit(body)
   assert.equal(parsed.error, undefined)
   assert.deepEqual(parsed.windows.map(w => [w.key, w.usedPct]), [['5h', 30], ['w', 12], ['m', 3]])
+})
+
+test('parseZaiLimit: live 2026-12-04 body with data envelope', () => {
+  const body = {
+    code: 200,
+    msg: '操作成功',
+    data: {
+      limits: [
+        { type: 'CREDIT_LIMIT', unit: 3, number: 5, percentage: 29, nextResetTime: 1796352846273 },
+        { type: 'CREDIT_LIMIT', unit: 6, number: 1, percentage: 91, nextResetTime: 1796353403983 },
+      ],
+      level: 'pro',
+    },
+    success: true,
+  }
+  const parsed = parseQuotaBody('zai', body)
+  assert.equal(parsed.error, undefined)
+  assert.deepEqual(parsed.windows.map(w => [w.key, w.usedPct]), [['5h', 29], ['w', 91]])
+  assert.deepEqual(parsed.windows.map(w => w.resetsAt), [1796352846273, 1796353403983])
 })
 
 test('parseZaiLimit: pro protocol without monthly row', () => {
