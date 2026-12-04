@@ -49,6 +49,15 @@ import type {} from '@deepseek-ai/dsh-skill'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import { QuotaService, registerQuotaRpc } from './quota-rpc.js'
 import {
+  CONFIG_NAMESPACE,
+  readSnapshot,
+  restoreConfigSnapshot,
+  saveSnapshotIfChanged,
+  snapshotFingerprint,
+  snapshotPath,
+  type SaveState,
+} from './config-snapshot.js'
+import {
   extractDependenciesFromInjectedMessages,
   extractSkillDependencies,
   injectedSkillNamesIn,
@@ -522,6 +531,8 @@ export default class Orchestrator extends Service {
     if (!existsSync(new URL('../src', import.meta.url)) && existsSync(new URL('../node_modules/@deepseek-ai', import.meta.url))) {
       ctx.logger.warn('dsh-orchestrator: nested node_modules/@deepseek-ai detected inside installed plugin; this can cause dual-closure Session errors in Desktop')
     }
+    await this.restoreSnapshot()
+    this.watchConfigForSnapshot()
     this.handle = await ctx.sessionProjections.register(roleProjectionDefinition)
 
     ctx.on('agent/created', ({ agent }) => {
@@ -881,6 +892,46 @@ export default class Orchestrator extends Service {
         ctx.logger.warn('dsh-orchestrator: quota route registration failed: %o', error)
       }
     })
+  }
+
+  /**
+   * Restore the plugin-owned model-config snapshot on boot, but only when the
+   * live patch is completely unconfigured. A snapshot that cannot be located
+   * or parsed is ignored; nothing ever overwrites an existing configuration.
+   */
+  private async restoreSnapshot(): Promise<void> {
+    const result = await restoreConfigSnapshot(this.ctx, this.config)
+    if (result.error !== undefined) {
+      this.ctx.logger.warn('dsh-orchestrator: config snapshot restore failed: %s', result.error)
+    } else if (result.path !== undefined) {
+      this.ctx.logger.info('dsh-orchestrator: restored config snapshot from %s', result.path)
+    }
+  }
+
+  /** Persist model config on every settings change; identical content is not rewritten. */
+  private watchConfigForSnapshot(): void {
+    const path = snapshotPath(this.ctx)
+    if (path === undefined) return
+    const state: SaveState = { fingerprint: '' }
+    const save = () => {
+      try {
+        saveSnapshotIfChanged(path, this.config, state)
+      } catch (error: unknown) {
+        this.ctx.logger.warn('dsh-orchestrator: config snapshot save failed: %o', error)
+      }
+    }
+    // Seed the fingerprint from what is on disk so a boot that restores from a
+    // snapshot does not immediately rewrite the same bytes.
+    try {
+      const onDisk = readSnapshot(path)
+      if (onDisk !== undefined) state.fingerprint = snapshotFingerprint(onDisk)
+    } catch { /* no snapshot yet */ }
+    // `settings/document-updated` is emitted by dsh-settings; its type
+    // augmentation is optional here, so use a narrow structural listener.
+    ;(this.ctx.on as (name: string, listener: (ns: string, revision: number) => void) => void)(
+      'settings/document-updated', (ns: string) => {
+        if (ns === CONFIG_NAMESPACE) save()
+      })
   }
 
   /**
