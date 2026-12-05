@@ -8,6 +8,9 @@ importers:
 
   .:
     dependencies:
+      '@aiwayds/dsh-jev-core':
+        specifier: ^0.2.0
+        version: 0.2.0
       zod:
         specifier: 4.6.6
         version: 4.6.6
@@ -20,6 +23,10 @@ importers:
         version: 5.9.3
 
 packages:
+
+  '@aiwayds/dsh-jev-core@0.2.0':
+    resolution: {integrity: sha512-cLSOeE0r8Iii9zr9DlfeRBc7xwG03qoLNtQpAd4SuvcyfzvFX4lwG0UyAk15Gfvu9/wob3nrsSd7CiN+dlHVuw==}
+    engines: {node: '>=22'}
 
   '@types/node@26.6.11':
     resolution: {integrity: sha512-uUyQ2XLEz+EXh34lmS3GhKrkqn/8FU7KUiKRpk347At2bmnMVWss45yz8b4FG/tUtmV1tV/+TVkITItPROyeeQ==}
@@ -36,6 +43,8 @@ packages:
     resolution: {integrity: sha512-4UmzQUF5fxvfcYHlbjBmejU+w+hbDnWFx4aS8kBx7nPBHcO2SqPbpAG8snbdg+Xse4pRefR98hgjFgIMCI/UhA==}
 
 snapshots:
+
+  '@aiwayds/dsh-jev-core@0.2.0': {}
 
   '@types/node@26.6.11':
     dependencies:

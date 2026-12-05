@@ -56,6 +56,12 @@ export interface PlannerView {
    * Defaults to false so callers that predate goals keep the old wording.
    */
   goalActive?: boolean
+  /**
+   * The decision layer's read of the executor's report (hint mode). Advisory
+   * only: the planner still decides, and the absence of this field is the
+   * pre-decision-layer behaviour verbatim.
+   */
+  reviewHint?: string
 }
 
 export function plannerSection(view: PlannerView): string {
@@ -113,6 +119,7 @@ export function plannerSection(view: PlannerView): string {
         ? [`If the plan declared proof: required, the executor's report must cite evidence files under the proof root ($DSH_PROOF_HOME, default ~/.dsh/proof/<repo>/); with no rounds left, report missing evidence as the open issue.`]
         : [`If the plan declared proof: required, check the executor's report cites evidence files under the proof root ($DSH_PROOF_HOME, default ~/.dsh/proof/<repo>/); no evidence → send back.`]),
       'On a "progress review" or "tool failures" notice, make the same decision.',
+      ...(view.reviewHint === undefined ? [] : ['', '### Decision layer', view.reviewHint]),
       '',
       '## Current plan',
       view.planTruncated ? '(truncated to the length limit — the tail is missing)' : '',

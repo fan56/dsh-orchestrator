@@ -113,6 +113,14 @@ dsh plugin --profile <web|desktop> add @aiwayds/dsh-orchestrator
 - `research` 和 `prototype` **永不**注入：两者都要求派生后台 agent，而 planner 不能派。`wayfinder` 里对它们的引用只作说明保留。
 - 通过 `plannerSkills` 配置或按名称提及的**用户**技能仍经 skills 服务注入。名字与内置重名时，解析到**包内**副本。
 
+## 0.7.0 变更
+
+- **决策层（可选，默认关）。** 三个调用点可以问一个*决策模型*（Jev 或 Gemini Decisions）要一个快速、有界的判断：分类用户这一轮的输入、在 planner 复核前预筛 executor 的报告、建议这个任务是否需要 session goal。每个调用点独立开关；全关时插件零出站调用，行为与 0.6.0 完全一致。
+- **两个后端，钉死版本。** `native` 直连 TypeSafe（`jev-1.13.0`）；`go` 走 OpenCode Go 网关（`jev-1.14`，或 `gemini-decision-1`）。模型 id 是钉死的版本号，永不用别名。`decisionModel: ''` 表示用后端自己的默认。
+- **构造上就是 fail-open。** 缺 key、超时、HTTP 错误、或严格校验器拒绝的响应，全都归为「没有判断」，循环维持 0.7.0 之前的行为。决策层绝不向一轮对话里抛错。
+- **`gate` 模式是有意开启且有边界的。** `hint` 模式下审查结论只是 planner 提示词里的一段建议文字。`gate` 模式下高置信度的 `accept` 直接结束复核轮——但在 armed goal 活跃时除外，那时续跑权归宿主的 `goal-round-driver`，结论降级回提示。
+- **设置页新增 Decision tab**（loop / decision），编辑全部 9 个 `decision*` 键；它们是全局配置（没有 per-workspace 覆盖）。`/orchestrator status` 多一行 `decision:`，显示生效的后端、模型、各开关状态与调用计数。
+
 ## 0.6.0 变更
 
 - **续跑只由一个角色负责。** 会话有活跃 goal 时，本插件自己的静默停止 guard 让位：dsh 的 `goal-round-driver` 在 agent 空闲时用 `agent.followup()` 接管续跑，本插件再用 `agent.steer()` 推同一轮就是重复推动。没有 goal、或 goal 处于 paused / blocked / complete、或 goal 虽是 active 但已被 `disarm()` 时，guard 照旧顶住。`disarm()` 并不罕见：driver 在任何 `agent/error`（含每一次 LLM 报错或限流）、`max-tokens` 收尾、goal round 尚未入场就被 abort、以及 driver 卸载时都会撤销授权。这种情况下只有 `update_goal resume` 能重新武装，在那之前是 guard 在维持循环。依据见 `docs/notes/goal-driver-handoff.md`。

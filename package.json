@@ -1,6 +1,6 @@
 {
   "name": "@aiwayds/dsh-orchestrator",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "DSH plugin: agy-style planner → executor → review loop as loop-layer role switching, activated from the model picker or /orchestrator on.",
   "type": "module",
   "main": "./lib/index.js",
@@ -38,6 +38,7 @@
   },
   "files": [
     "lib",
+    "!lib/test",
     "client",
     "locale/*.json",
     "skills",
@@ -55,6 +56,7 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.4",
+    "@deepseek-ai/cosmokit": "^1.9.0",
     "@deepseek-ai/dsh-agent": "^0.2.2-rc.5",
     "@deepseek-ai/dsh-commands": "^0.2.2-rc.5",
     "@deepseek-ai/dsh-llm": "^0.2.2-rc.5",
@@ -62,10 +64,10 @@
     "@deepseek-ai/dsh-session-projection": "^0.2.2-rc.5",
     "@deepseek-ai/dsh-system-prompt": "^0.2.2-rc.5",
     "@deepseek-ai/dsh-tools": "^0.2.2-rc.5",
-    "@deepseek-ai/schemastery": "^3.18.4",
-    "@deepseek-ai/cosmokit": "^1.9.0"
+    "@deepseek-ai/schemastery": "^3.18.4"
   },
   "dependencies": {
+    "@aiwayds/dsh-jev-core": "^0.2.0",
     "zod": "4.6.6"
   },
   "peerDependenciesMeta": {

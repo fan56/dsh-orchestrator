@@ -50,6 +50,14 @@ import type { AskUserQuestionAnswerItem, AskUserQuestionItem } from '@deepseek-a
 import type {} from '@deepseek-ai/dsh-skill'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import { QuotaService, registerQuotaRpc } from './quota-rpc.js'
+import { resolveBackend } from './decision/backends.js'
+import type { DecisionBackend } from './decision/backends.js'
+import { isDecisionConfigured } from './decision/key.js'
+import type { DecisionKeyDeps } from './decision/key.js'
+import { decisionRouteLabels, decisionStatusText, DECISION_KEY_MISS_TTL_MS } from './decision/status.js'
+import { decisionCaller } from './decision/caller.js'
+import type { DecisionCaller } from './decision/caller.js'
+import { resolveDecisionKey } from './decision/key.js'
 import {
   CONFIG_NAMESPACE,
   readSnapshot,
@@ -206,6 +214,67 @@ function withNotice(decision: PreStepDecision, text: string): PreStepDecision {
 function limit(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return min
   return Math.min(max, Math.max(min, Math.trunc(value)))
+}
+
+/**
+ * The newest user-authored message in this step's batch, with the text the
+ * classifier judges. `steering` and `goal` are deliberately excluded: a steer
+ * belongs to the executor's current step, and a goal continuation is not a new
+ * user ask — classifying either would reclassify a turn that already ran.
+ */
+function lastUserMessage(messages: readonly UserMessage[]): { id: string | undefined, text: string } | undefined {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]
+    if (message === undefined || message.source.kind !== 'user') continue
+    const text = message.content
+      .filter((part): part is { type: 'text', text: string } => part.type === 'text')
+      .map(part => part.text)
+      .join('\n')
+      .trim()
+    if (text === '') continue
+    // `UserMessage` has no seq (dsh-llm `MessageBase` carries `id` only), so
+    // dedupe must key on the stable id. A monotonic counter would be wrong
+    // here anyway: the host can present the same message more than once.
+    return { id: message.id as string | undefined, text }
+  }
+  return undefined
+}
+
+/**
+ * The step's own signal plus a per-call deadline, whichever fires first.
+ * A non-positive budget returns the caller's signal untouched rather than
+ * inventing an already-fired timeout.
+ */
+function combinedSignal(signal: AbortSignal, ms: number): AbortSignal {
+  if (!(ms > 0)) return signal
+  return AbortSignal.any([signal, AbortSignal.timeout(ms)])
+}
+
+/** Longest user text handed to the goal call site. */
+const GOAL_CONTEXT_MAX_CHARS = 2000
+
+/** The decision deadline, clamped so a bad config value cannot park a step. */
+function timeoutMsOf(value: number): number {
+  return limit(value, 100, 60_000)
+}
+
+/**
+ * The executor phase's own report text.
+ *
+ * `state.lastStepText` is NOT the executor's report: the projection only fills
+ * it while the role is `planner` (projection.ts:821), so it stays empty through
+ * the whole executor phase. Every assistant message does land in the phase
+ * card's `replies` regardless of role (projection.ts:812-819), and each role
+ * record opens a fresh card, so this card's replies are the executor phase's
+ * messages. The report is the last non-empty one.
+ */
+function executorReportOf(state: RoleUnitState): string {
+  const replies = state.activeCard?.replies ?? []
+  for (let index = replies.length - 1; index >= 0; index -= 1) {
+    const text = replies[index]?.text ?? ''
+    if (text.trim() !== '') return text
+  }
+  return ''
 }
 
 function depthOf(session: Session): number {
@@ -509,6 +578,44 @@ export default class Orchestrator extends Service {
     /** Virtual model id of the combination this transition belongs to. */
     combo?: string
   }>()
+  /**
+   * Cached `isDecisionConfigured` per backend name. Each probe may fork a
+   * `security` process, so `/orchestrator status` must not re-run it every
+   * time; a missing key is cached too (with a short TTL) so a locked keychain
+   * costs one probe per window instead of one per status call.
+   */
+  private readonly decisionKeyCache = new Map<string, { ok: boolean, at: number }>()
+  /** The decision layer's runtime facade, built once and reused by every call site. */
+  private decisionCallerInstance: DecisionCaller | undefined
+  /** Which override combination the cached caller was built with (see `caller()`). */
+  private decisionCallerStamp: string | undefined
+  /**
+   * Session → the id of the user message already classified. A user turn can be
+   * presented to `agent/pre-step` more than once (resume, re-entry); the same
+   * message must not be billed and injected twice.
+   */
+  private readonly classifiedId = new WeakMap<Session, string>()
+  /**
+   * Session → the id of the user message the goal site already asked about.
+   * Same hazard as `classifiedId`: the host can present one step more than once
+   * (resume, re-entry), and the goal question is billed per call, so a
+   * re-presented first pass must not pay twice.
+   */
+  private readonly goalAskedId = new WeakMap<Session, string>()
+  /** The review hint waiting for the next planner prompt, per session. */
+  private readonly reviewHint = new WeakMap<Session, string>()
+  /**
+   * Transport override for the decision layer. Undefined in production (the
+   * host's global fetch, which honours the host proxy policy); tests assign a
+   * fake so no assertion ever reaches a network.
+   */
+  protected decisionFetchImpl: typeof fetch | undefined
+  /**
+   * Key override for the decision layer. Undefined in production (the env →
+   * credentials-ref → keychain chain resolves it); tests assign a value so no
+   * assertion touches a real keychain or credentials service.
+   */
+  protected decisionApiKeyOverride: string | undefined
 
   constructor(ctx: Context, config: OrchestratorConfig = Config({})) {
     super(ctx, 'orchestrator')
@@ -572,6 +679,255 @@ export default class Orchestrator extends Service {
     return resolveValues(this.config, session.header.cwd)
   }
 
+  /**
+   * The decision line `/orchestrator status` appends. The key probe runs only
+   * while the master switch is on, and its answer is cached per backend so two
+   * status calls in a row cost one `security` fork at most.
+   */
+  private async decisionStatus(): Promise<string> {
+    const enabled = this.config.decisionEnabled.get() === true
+    if (!enabled) return decisionStatusText({ enabled, backend: '', model: '', classify: false, review: false, goal: false, keyOk: false })
+    // A bad config must not take the whole `/orchestrator status` report down:
+    // the operator asking for status is usually asking *because* something is
+    // wrong, and a throw here would hide every other line too. See
+    // `decisionRouteLabels` for the `✗` wording.
+    const route = decisionRouteLabels(this.config.decisionBackend.get(), this.config.decisionModel.get())
+    if (route.error !== undefined) {
+      this.ctx.logger.warn(`dsh-orchestrator: decision config rejected: ${route.error}`)
+    }
+    const keyOk = route.backend === undefined ? false : await this.decisionKeyOk(route.backend)
+    const stats = this.caller().getStats()
+    return decisionStatusText({
+      enabled,
+      backend: route.backendLabel,
+      model: route.modelLabel,
+      classify: this.config.decisionClassify.get() === true,
+      review: this.config.decisionReview.get() === true,
+      goal: this.config.decisionGoal.get() === true,
+      keyOk,
+      calls: stats.calls,
+      failures: stats.failures,
+      skipped: stats.skipped,
+    })
+  }
+
+  /** Cached key probe. A miss is cached for 60s so a locked keychain is not re-forked per status call. */
+  private async decisionKeyOk(backend: DecisionBackend): Promise<boolean> {
+    const now = Date.now()
+    const cached = this.decisionKeyCache.get(backend.name)
+    if (cached !== undefined && (cached.ok || now - cached.at < DECISION_KEY_MISS_TTL_MS)) return cached.ok
+    const ok = await isDecisionConfigured(backend, this.decisionKeyDeps())
+    this.decisionKeyCache.set(backend.name, { ok, at: now })
+    return ok
+  }
+
+  /**
+   * Key sources for the decision layer. The credentials service is optional
+   * (absent outside a dsh profile), so it is resolved lazily and a missing
+   * service simply drops that leg from the chain.
+   */
+  private decisionKeyDeps(): DecisionKeyDeps {
+    return {
+      env: process.env,
+      credentialResolver: (ref: string) => this.resolveCredentialRef(ref),
+    }
+  }
+
+  /** Resolve one dsh credentials-service ref to its value; '' when no service or no entry. */
+  private async resolveCredentialRef(ref: string): Promise<string | undefined> {
+    const credentials = this.ctx.get('credentials') as
+      | { resolve?: (name: string) => Promise<{ value?: string } | undefined> }
+      | undefined
+    const resolve = credentials?.resolve?.bind(credentials)
+    if (resolve === undefined) return undefined
+    try {
+      const resolved = await resolve(ref)
+      const value = resolved?.value
+      return typeof value === 'string' && value !== '' ? value : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * The decision caller for this plugin instance (built lazily: it reads volatile config per call).
+   *
+   * Rebuilt when a test override changes, so assigning `decisionFetchImpl` or
+   * `decisionApiKeyOverride` after the first call takes effect instead of
+   * silently reusing a caller wired to the old deps.
+   */
+  private caller(): DecisionCaller {
+    const stamp = `${this.decisionFetchImpl === undefined ? '-' : '+'}${this.decisionApiKeyOverride === undefined ? '-' : '+'}`
+    if (this.decisionCallerInstance === undefined || this.decisionCallerStamp !== stamp) {
+      this.decisionCallerStamp = stamp
+      this.decisionCallerInstance = decisionCaller({
+        config: this.config,
+        keyDeps: this.decisionKeyDeps(),
+        // Reuse the cached probe so a call and the status line never disagree.
+        keyOk: backend => this.decisionKeyOkCached(backend),
+        apiKey: async (backendName) => {
+          if (this.decisionApiKeyOverride !== undefined) return this.decisionApiKeyOverride
+          const backend = resolveBackend(backendName)
+          return resolveDecisionKey(backend, this.decisionKeyDeps())
+        },
+        ...(this.decisionFetchImpl === undefined ? {} : { fetchImpl: this.decisionFetchImpl }),
+      })
+    }
+    return this.decisionCallerInstance
+  }
+
+  /** `decisionKeyOk` by backend *name*, for the caller's cache-shaped hook. */
+  private async decisionKeyOkCached(backendName: string): Promise<boolean> {
+    let backend: DecisionBackend
+    try {
+      backend = resolveBackend(backendName)
+    } catch {
+      return false
+    }
+    return this.decisionKeyOk(backend)
+  }
+
+  /**
+   * Classify the incoming user turn, if the call site is armed.
+   *
+   * One classification per user message: `seq` comes from the newest message
+   * the host handed us, and a re-entered pre-step for the same message must
+   * neither re-bill the model nor inject a second notice. Any failure — off,
+   * no key, timeout, HTTP — returns `decision` unchanged, which is exactly the
+   * behaviour the plugin had before the layer existed.
+   */
+  private async classifyInput(
+    session: Session,
+    messages: readonly UserMessage[],
+    decision: PreStepDecision,
+    signal: AbortSignal,
+  ): Promise<PreStepDecision> {
+    if (this.config.decisionEnabled.get() !== true || this.config.decisionClassify.get() !== true) return decision
+    // An aborted step will not run, so a verdict bought for it would be spent
+    // and thrown away. Check before the dedupe marker so the message stays
+    // eligible if the host presents it again with a live signal.
+    if (signal.aborted) return decision
+    const last = lastUserMessage(messages)
+    if (last === undefined) return decision
+    // One classification per message identity. A message without an id cannot
+    // be proven new, so it is skipped rather than re-billed on every pre-step
+    // the host presents it in.
+    if (last.id === undefined || this.classifiedId.get(session) === last.id) return decision
+    this.classifiedId.set(session, last.id)
+    const timeout = this.config.decisionTimeoutMs.get()
+    const result = await this.caller().classify(
+      last.text,
+      combinedSignal(signal, timeoutMsOf(timeout)),
+    )
+    const noticeText = this.caller().classifyNotice(result)
+    return noticeText === undefined ? decision : withNotice(decision, noticeText)
+  }
+
+  /**
+   * Screen the executor's report with the decision layer.
+   *
+   * Returns `{ gated: true }` only when the gate may close the round, which
+   * requires ALL of: the master switch and the review site on; an executor
+   * hand-back with a plan (`state.role === 'executor'`, `plan !== null`); the
+   * `gate` mode; a verdict of `accept`; and confidence at or above the
+   * threshold. Anything else returns `{ gated: false }`, and the caller's
+   * control flow is byte-identical to the pre-decision-layer behaviour.
+   *
+   * In `hint` mode an ok verdict is stashed for the next planner prompt instead
+   * (the planner's own text is NOT the report, so this is the only point in the
+   * turn where a verdict about the report can be formed).
+   */
+  /**
+   * The review site's synchronous precondition — whether a screening call is
+   * even possible for this state. Kept separate from `screenReview` so the
+   * turn-stopping listener can skip the `await` entirely when the layer is off:
+   * an `async` listener that awaits unconditionally would resume in a microtask
+   * even with nothing to do, which changes the timing existing callers rely on.
+   */
+  private reviewSiteArmed(state: RoleUnitState): boolean {
+    if (this.config.decisionEnabled.get() !== true || this.config.decisionReview.get() !== true) return false
+    if (state.role !== 'executor' || state.plan === null) return false
+    return executorReportOf(state).trim() !== ''
+  }
+
+  private async screenReview(
+    session: Session,
+    agent: Agent,
+    state: RoleUnitState,
+    signal: AbortSignal,
+  ): Promise<{ gated: boolean, confidence: number | undefined, report: string }> {
+    const report = executorReportOf(state)
+    const idle = { gated: false, confidence: undefined, report }
+    const caller = this.caller()
+    const result = await caller.review(
+      report,
+      state.plan,
+      combinedSignal(signal, timeoutMsOf(this.config.decisionTimeoutMs.get())),
+    )
+    if (result.kind !== 'ok') return idle
+    const confidence = result.confidence
+    const verdictAnswer = result.answers['verdict']
+    const verdict = verdictAnswer?.kind === 'choice' ? verdictAnswer.value : undefined
+    if (this.config.decisionReviewMode.get() === 'hint') {
+      const hint = caller.reviewHint(result)
+      if (hint !== undefined) this.reviewHint.set(session, hint)
+      return { gated: false, confidence, report }
+    }
+    const threshold = this.config.decisionReviewThreshold.get()
+    if (verdict !== 'accept' || confidence === undefined || confidence < threshold) {
+      return { gated: false, confidence, report }
+    }
+    // An armed, active goal belongs to the host's `goal-round-driver`: writing
+    // `done` here would clear `activeCard` while leaving `role` and `plan` in
+    // place, so the next goal round would run as a read-only planner until
+    // `maxGoalRounds`. The verdict degrades to a hint instead; the goal round's
+    // own planner review decides completion. (The planner branch below guards
+    // the same hazard with `driverOwnsContinuation`.)
+    const goal = this.goalViewOf(agent)
+    if (goal?.phase === 'active' && goal.activation === 'armed') {
+      const hint = caller.reviewHint(result)
+      if (hint !== undefined) this.reviewHint.set(session, hint)
+      return { gated: false, confidence, report }
+    }
+    return { gated: true, confidence, report }
+  }
+
+  /**
+   * Pre-warm the goal hint for a first-pass planner turn.
+   *
+   * The host assembles the system prompt *before* `agent/pre-step`, so a hint
+   * produced here cannot ride the prompt section — it is injected into the
+   * step's messages instead (see the `withNotice` call in the pre-step
+   * handler). Only a first pass (`plan === null`) asks: a review round is
+   * judging an existing plan, and the "does this need a goal" question was
+   * already answered when that plan was written. Nothing here creates or
+   * updates a goal — a goal needs the user's confirmation, and `create_goal` is
+   * the planner's call alone.
+   */
+  private async warmGoalHint(
+    session: Session,
+    messages: readonly UserMessage[],
+    signal: AbortSignal,
+  ): Promise<string | undefined> {
+    if (this.config.decisionEnabled.get() !== true || this.config.decisionGoal.get() !== true) return undefined
+    if (this.state(session).plan !== null) return undefined
+    // An aborted step is a step that will not run: paying for a verdict it can
+    // never use is pure spend.
+    if (signal.aborted) return undefined
+    const last = lastUserMessage(messages)
+    if (last === undefined) return undefined
+    // One question per message identity; a re-presented first pass must not
+    // re-bill. Set BEFORE the call for the same reason as `classifyInput`: a
+    // host that re-enters this step would otherwise pay twice.
+    if (last.id === undefined || this.goalAskedId.get(session) === last.id) return undefined
+    this.goalAskedId.set(session, last.id)
+    const result = await this.caller().goal(
+      last.text.slice(0, GOAL_CONTEXT_MAX_CHARS),
+      combinedSignal(signal, timeoutMsOf(this.config.decisionTimeoutMs.get())),
+    )
+    return this.caller().goalHint(result)
+  }
+
   /** The role routes a resolved configuration points at; recorded with every transition. */
   private routesOf(values: ConfigValues): SessionRoutes {
     const planner = routeOf(values.planner)
@@ -623,6 +979,11 @@ export default class Orchestrator extends Service {
         // A restarted active session has no `comboOfSession` yet: read the
         // combination from the live selection so a named combo keeps its limits.
         const current = context.agent.model?.current()
+        // Both hints are read exactly once per assembled prompt, whichever
+        // branch renders it. A user turn is the first pass that most needs the
+        // goal hint, so the deferred-transition branch must consume it too.
+        const reviewHint = this.reviewHint.get(session)
+        this.reviewHint.delete(session)
         const pending = this.pendingUserRole.get(session)
         if (pending !== undefined) {
           return plannerSection({
@@ -631,6 +992,7 @@ export default class Orchestrator extends Service {
             maxReviewRounds: this.values(session, undefined, current).maxReviewRounds,
             interrupted: pending.prev === 'executor',
             planTruncated: false,
+            ...(reviewHint === undefined ? {} : { reviewHint }),
           })
         }
         const state = this.state(session)
@@ -642,6 +1004,7 @@ export default class Orchestrator extends Service {
             interrupted: state.reason === 'user' && state.prev === 'executor',
             planTruncated: state.planTruncated === true,
             goalActive: this.goalViewOf(context.agent)?.phase === 'active',
+            ...(reviewHint === undefined ? {} : { reviewHint }),
           })
         }
         if (state.role === 'executor' && state.plan !== null) {
@@ -660,7 +1023,17 @@ export default class Orchestrator extends Service {
       const session = agent.session
       if (depthOf(session) !== 0) return decision
       try {
-        const nextDecision = this.atStepStart(agent, messages, decision)
+        // Classification runs before atStepStart so the notice is in the
+        // decision the step actually enters with. It is advisory: an off,
+        // failed, or timed-out call returns the decision untouched.
+        const classified = await this.classifyInput(session, messages, decision, signal)
+        // Both hints ride notices, not the system-prompt section: the host
+        // assembles the prompt BEFORE `pre-step` runs, so anything written to a
+        // WeakMap here could never appear in this step's prompt. A notice is
+        // part of the step's own message list, so ordering does not matter.
+        const goalHint = await this.warmGoalHint(session, messages, signal)
+        const hinted = goalHint === undefined ? classified : withNotice(classified, goalHint)
+        const nextDecision = this.atStepStart(agent, messages, hinted)
         const withSkills = await this.injectSkills(agent, messages, nextDecision, signal)
         return this.flushFailure(session, withSkills)
       } catch (error: unknown) {
@@ -710,7 +1083,7 @@ export default class Orchestrator extends Service {
       })
     })
 
-    ctx.on('agent/turn-stopping', ({ agent, signal }) => {
+    ctx.on('agent/turn-stopping', async ({ agent, signal }) => {
       const session = agent.session
       if (depthOf(session) !== 0) return
       try {
@@ -770,8 +1143,31 @@ export default class Orchestrator extends Service {
         if (state.role === 'executor') {
           const planner = routeOf(values.planner)
           if (planner === undefined) return
+          // The decision layer screens the executor's report HERE, at the moment
+          // it hands back — `state.lastStepText` is the executor's report, which
+          // is the only text a review verdict can legitimately be about. (Inside
+          // the planner branch it would be the planner's own prose, which the
+          // planner is about to review itself.)
+          //
+          // `hint` mode stashes an advisory line for the planner prompt and
+          // changes nothing else. `gate` mode closes the round on a confident
+          // accept, which is the pre-existing completion path, so the two stop
+          // guards later in this listener — which only run on a planner round —
+          // are never reached and cannot conflict with the verdict.
+          // `await` sits INSIDE the true branch on purpose: with the layer off
+          // this listener must stay synchronous end to end (sole reason it is
+          // `async` at all is the armed path below).
+          const screening = this.reviewSiteArmed(state)
+            ? await this.screenReview(session, agent, state, signal)
+            : { gated: false, confidence: undefined, report: '' }
           this.transition(session, 'planner', 'review', { selection: planner })
           this.adapter.setRole(session, 'planner', this.routesOf(values))
+          if (screening.gated) {
+            const base = formatSummary(screening.report)
+            const summary = `[decision gate: accept ${screening.confidence?.toFixed(2) ?? 'n/a'}]${base === undefined ? '' : `\n${base}`}`
+            this.transition(session, 'planner', 'done', { summary })
+            return
+          }
           agent.steer(notice(NOTICES.review))
           return
         }
@@ -1192,9 +1588,11 @@ export default class Orchestrator extends Service {
   private flushPendingUserRole(session: Session): void {
     const pending = this.pendingUserRole.get(session)
     if (pending === undefined) return
-    // A new user turn is a fresh intent: the per-turn stop guards re-arm.
+    // A new user turn is a fresh intent: the per-turn stop guards re-arm, and
+    // any decision hint bound to the previous round is stale.
     this.autoResumedOnce.delete(session)
     this.resumedForQuestions.delete(session)
+    this.reviewHint.delete(session)
     this.pendingUserRole.delete(session)
     const state = this.state(session)
     if (state.role === 'planner' && state.activeCard !== null) {
@@ -1513,6 +1911,7 @@ export default class Orchestrator extends Service {
   private off(session: Session): void {
     this.autoResumedOnce.delete(session)
     this.resumedForQuestions.delete(session)
+    this.reviewHint.delete(session)
     this.pendingOff.delete(session)
     this.pendingActivate.delete(session)
     this.pendingCombo.delete(session)
@@ -1594,7 +1993,8 @@ export default class Orchestrator extends Service {
         const combo = this.comboOfSession.get(session)
           ?? (current?.provider === ROUTE && isVirtualModel(current.model) ? current.model : DEFAULT_COMBO)
         const round = state.plan === null ? '' : `, review round ${state.reviewRound}/${this.values(session, undefined, current).maxReviewRounds}`
-        return { kind: 'success', text: `Orchestrator: ${state.role} (${state.reason}${round}), ${state.executorSteps} executor steps, ${state.consecutiveFailures} consecutive failures, combo: ${combo}.` }
+        const text = `Orchestrator: ${state.role} (${state.reason}${round}), ${state.executorSteps} executor steps, ${state.consecutiveFailures} consecutive failures, combo: ${combo}.`
+        return { kind: 'success', text: `${text}\n${await this.decisionStatus()}` }
       }
       if (verb === 'on') {
         const cleaned = input.trim().replace(/^\/?\s*orchestrator\b/i, '').trim()
