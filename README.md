@@ -113,6 +113,14 @@ Injection rules:
 - `research` and `prototype` are **never** injected: both tell the reader to dispatch a background agent, and the planner cannot. `wayfinder`'s references to them stay in the text as documentation only.
 - User skills configured via `plannerSkills` or mentioned by name still inject through the skills service as before. A name that collides with a bundled one resolves to the **package** copy.
 
+## What changed in 0.7.0
+
+- **A decision layer (optional, off by default).** Three call sites can ask a *decision model* — Jev or Gemini Decisions — for a fast, bounded judgement: classify the incoming user turn, pre-screen the executor's report before the planner reviews it, and suggest whether a task needs a session goal. Each site has its own switch; with all of them off the plugin makes zero outbound calls and behaves exactly as 0.6.0 did.
+- **Two backends, pinned models.** `native` talks to TypeSafe directly (`jev-1.13.0`); `go` goes through the OpenCode Go gateway (`jev-1.14`, or `gemini-decision-1`). Model ids are pinned version strings, never aliases. `decisionModel: ''` means the backend's own default.
+- **Fail-open by construction.** A missing key, a timeout, an HTTP error, or a response the strict validator rejects all resolve to "no judgement"; the loop keeps its pre-0.7.0 behaviour. The layer never throws into a turn.
+- **`gate` mode is opt-in and bounded.** In `hint` mode a review verdict is advisory text in the planner's prompt. In `gate` mode a confident `accept` closes the review round directly — except while an armed goal is active, where the host's `goal-round-driver` owns continuation and the verdict degrades back to a hint.
+- **A Decision tab** on the settings page (loop / decision) edits all nine `decision*` keys; they are global (no per-workspace override). `/orchestrator status` gains a `decision:` line with the resolved backend, model, switch states and per-session call counters.
+
 ## What changed in 0.6.0
 
 - **Exactly one owner continues the loop.** When the session has an active goal, this plugin's silent-stop guard now stands down: the host's `goal-round-driver` continues on `agent/status → idle` with `agent.followup()`, and steering the same round here too drove it twice. Without a goal — or with it paused / blocked / complete, or active but `disarm()`ed — the guard keeps its 0.5.2 job. `disarm()` is not rare: the driver drops activation on any `agent/error` (including every LLM provider error or rate limit), on a `max-tokens` turn end, on an abort before the round is admitted, and when the driver unloads. In those cases only `update_goal resume` re-arms it, and until then the guard is the one keeping the loop alive. Evidence: `docs/notes/goal-driver-handoff.md`.

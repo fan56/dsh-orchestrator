@@ -61,8 +61,22 @@ window.__ModuleLoader__.load({
       executorStepCap: { min: 5, max: 500, fallback: 30, label: 'stepCapShort' },
       toolFailThreshold: { min: 1, max: 20, fallback: 2, label: 'failShort' },
       maxReviewRounds: { min: 1, max: 20, fallback: 10, label: 'roundsShort' },
+      // `decisionReviewThreshold` is deliberately absent: it is a 0-1 ratio, not
+      // an integer, so it gets its own input and its own check.
+      decisionTimeoutMs: { min: 100, max: 60000, fallback: 3000, label: 'decisionTimeoutShort' },
     }
     const ROLES = ['planner', 'executor']
+    /**
+     * The decision backends the page may offer. `zen` is declared on the host
+     * but reserved (resolving it throws), so it is deliberately absent here.
+     */
+    const DECISION_BACKENDS = ['native', 'go']
+    /** Every decision-layer key the page owns; one list so diffOps cannot drift. */
+    const DECISION_KEYS = [
+      'decisionEnabled', 'decisionClassify', 'decisionReview', 'decisionGoal',
+      'decisionBackend', 'decisionModel', 'decisionTimeoutMs',
+      'decisionReviewMode', 'decisionReviewThreshold',
+    ]
     const ROUTE_FIELDS = ['provider', 'model', 'effort']
     /** The one shape every named combo must satisfy (default route keeps its own name). */
     const COMBO_NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/
@@ -237,6 +251,39 @@ window.__ModuleLoader__.load({
         quotaTipStale: '上次刷新失败，显示缓存值',
         quotaWinWeek: '周',
         quotaWinMonth: '月',
+        tabLoop: '循环',
+        tabDecision: '决策层',
+        decisionIntro: '决策模型（Jev / Gemini Decisions）在循环的关键点给出快速判断；每处独立开关，默认全关，失败时自动回退到原有路径。',
+        decisionScopeOnly: '决策层是全局配置，工作区作用域下不可编辑。',
+        decisionEnabledTitle: '启用决策层',
+        decisionEnabledHint: '总开关；关闭时零决策调用。',
+        decisionSitesTitle: '调用点',
+        decisionSitesHint: '每个调用点单独开关，可以只开一个来观察效果。',
+        decisionClassifyTitle: '输入分类',
+        decisionClassifyHint: '判断用户这一轮是需求、变更、状态询问还是取消，作为 planner 分类的输入。',
+        decisionReviewTitle: '审核判定',
+        decisionReviewHint: '在 planner 复核前预筛 executor 的报告（接受 / 打回 / 需要用户）。',
+        decisionGoalTitle: 'goal 判定',
+        decisionGoalHint: '首轮建议这个任务是否需要 session goal。',
+        decisionBackendTitle: '后端',
+        decisionBackendLabel: '决策后端',
+        decisionBackendHint: 'native 是 TypeSafe 官方直连；go 走 OpenCode Go 网关（含 Jev 与 Gemini Decisions）。',
+        decisionBackendNative: 'native（TypeSafe 官方）',
+        decisionBackendGo: 'go（OpenCode Go）',
+        decisionModelLabel: '模型 id',
+        decisionModelHint: '钉死版本号；留空则用该后端的默认模型。',
+        decisionModelPlaceholder: '留空 = 后端默认',
+        decisionTimeoutLabel: '单次超时（毫秒）',
+        decisionTimeoutHint: '一次决策调用的总预算；超时按失败处理，循环继续。',
+        decisionTimeoutShort: '决策超时',
+        decisionReviewTitle2: '审核',
+        decisionReviewModeLabel: '审核模式',
+        decisionReviewModeHint: 'hint 只把判断注入提示词，planner 仍自己决定；gate 在置信度够高时直接结束本轮审核。',
+        decisionReviewModeHintOption: 'hint（仅提示）',
+        decisionReviewModeGateOption: 'gate（可跳过复核）',
+        decisionThresholdLabel: 'gate 置信度阈值',
+        decisionThresholdHint: '0–1；只有置信度达到阈值且判定为接受时才跳过复核。',
+        errThreshold: '必须是 0 到 1 之间的小数',
         'toggle.label': '启用 Orchestrator',
         'toggle.description': 'planner → executor → review 循环；模型行会变为 Orchestrator。',
         'toggle.failed': '开启失败：{message}',
@@ -411,6 +458,39 @@ window.__ModuleLoader__.load({
         quotaTipStale: 'Last refresh failed; showing the cached value',
         quotaWinWeek: 'week',
         quotaWinMonth: 'month',
+        tabLoop: 'Loop',
+        tabDecision: 'Decision',
+        decisionIntro: 'A decision model (Jev / Gemini Decisions) answers fast, bounded questions at key points in the loop. Every call site has its own switch, all default off, and any failure falls back to the existing path.',
+        decisionScopeOnly: 'The decision layer is global configuration; it cannot be edited under a workspace scope.',
+        decisionEnabledTitle: 'Enable the decision layer',
+        decisionEnabledHint: 'Master switch; off means zero decision calls.',
+        decisionSitesTitle: 'Call sites',
+        decisionSitesHint: 'Each call site has its own switch, so one can be evaluated alone.',
+        decisionClassifyTitle: 'Input classification',
+        decisionClassifyHint: 'Labels the user turn as a request, a change, a status question or a cancellation, as input to the planner\'s own classification.',
+        decisionReviewTitle: 'Review screening',
+        decisionReviewHint: 'Screens the executor report before the planner reviews it (accept / send back / needs the user).',
+        decisionGoalTitle: 'Goal judgement',
+        decisionGoalHint: 'On a first pass, suggests whether the task needs a session goal.',
+        decisionBackendTitle: 'Backend',
+        decisionBackendLabel: 'Decision backend',
+        decisionBackendHint: 'native talks to TypeSafe directly; go goes through the OpenCode Go gateway (Jev and Gemini Decisions).',
+        decisionBackendNative: 'native (TypeSafe)',
+        decisionBackendGo: 'go (OpenCode Go)',
+        decisionModelLabel: 'Model id',
+        decisionModelHint: 'Pin the versioned id; leave empty for the backend\'s own default.',
+        decisionModelPlaceholder: 'empty = backend default',
+        decisionTimeoutLabel: 'Per-call timeout (ms)',
+        decisionTimeoutHint: 'Total budget for one decision call; a timeout counts as a failure and the loop continues.',
+        decisionTimeoutShort: 'decision timeout',
+        decisionReviewTitle2: 'Review',
+        decisionReviewModeLabel: 'Review mode',
+        decisionReviewModeHint: 'hint injects the verdict into the prompt and the planner still decides; gate closes the review round when confidence is high enough.',
+        decisionReviewModeHintOption: 'hint (advisory)',
+        decisionReviewModeGateOption: 'gate (may skip review)',
+        decisionThresholdLabel: 'Gate confidence threshold',
+        decisionThresholdHint: '0-1; the gate applies only on an accept at or above this confidence.',
+        errThreshold: 'must be a decimal between 0 and 1',
         'toggle.label': 'Enable Orchestrator',
         'toggle.description': 'Planner → executor → review loop; the model badge becomes Orchestrator.',
         'toggle.failed': 'Could not enable: {message}',
@@ -433,6 +513,35 @@ window.__ModuleLoader__.load({
       if (Number.isInteger(raw)) return raw
       if (typeof raw === 'number' && Number.isFinite(raw)) return raw
       return LIMITS[key].fallback
+    }
+
+    /** A boolean leaf: only a literal `true` counts (schema default: false). */
+    function boolOf(values, key) {
+      return !!(values !== null && typeof values === 'object' && values[key] === true)
+    }
+
+    /** A string leaf, or '' when the wire omits it or sends a non-string. */
+    function textOf(values, key) {
+      const raw = values !== null && typeof values === 'object' ? values[key] : undefined
+      return typeof raw === 'string' ? raw : ''
+    }
+
+    /** The decision backend; `zen` is declared on the host but reserved, so it is not selectable here. */
+    function backendOf(values) {
+      const raw = textOf(values, 'decisionBackend')
+      return raw === 'go' ? 'go' : 'native'
+    }
+
+    /** The review mode; anything unrecognized falls back to the schema default. */
+    function reviewModeOf(values) {
+      return textOf(values, 'decisionReviewMode') === 'gate' ? 'gate' : 'hint'
+    }
+
+    /** The review confidence threshold: a finite 0-1 ratio, else the schema default. */
+    function thresholdOf(values) {
+      const raw = values !== null && typeof values === 'object' ? values.decisionReviewThreshold : undefined
+      if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 && raw <= 1) return raw
+      return 0.7
     }
 
     /** Whether the plugin applies per-workspace overrides (schema default: on). */
@@ -485,6 +594,15 @@ window.__ModuleLoader__.load({
         toolFailThreshold: countOf(values, 'toolFailThreshold'),
         maxReviewRounds: countOf(values, 'maxReviewRounds'),
         quotaEnabled: !!(values !== null && typeof values === 'object' && values.quotaEnabled === true),
+        decisionEnabled: boolOf(values, 'decisionEnabled'),
+        decisionClassify: boolOf(values, 'decisionClassify'),
+        decisionReview: boolOf(values, 'decisionReview'),
+        decisionGoal: boolOf(values, 'decisionGoal'),
+        decisionBackend: backendOf(values),
+        decisionModel: textOf(values, 'decisionModel'),
+        decisionTimeoutMs: countOf(values, 'decisionTimeoutMs'),
+        decisionReviewMode: reviewModeOf(values),
+        decisionReviewThreshold: thresholdOf(values),
       }
     }
 
@@ -537,6 +655,10 @@ window.__ModuleLoader__.load({
           errors.push(`${t(limit.label)}: ${t('errRange', { min: limit.min, max: limit.max })}`)
         }
       }
+      const threshold = values.decisionReviewThreshold
+      if (typeof threshold !== 'number' || !Number.isFinite(threshold) || threshold < 0 || threshold > 1) {
+        errors.push(`${t('decisionThresholdLabel')}: ${t('errThreshold')}`)
+      }
       return errors
     }
 
@@ -546,6 +668,9 @@ window.__ModuleLoader__.load({
       for (const error of errors) {
         for (const key of Object.keys(LIMITS)) {
           if (error.startsWith(`${t(LIMITS[key].label)}:`)) out[key] = error.split(': ').slice(1).join(': ')
+        }
+        if (error.startsWith(`${t('decisionThresholdLabel')}:`)) {
+          out.decisionReviewThreshold = error.split(': ').slice(1).join(': ')
         }
       }
       return out
@@ -576,6 +701,13 @@ window.__ModuleLoader__.load({
         if (!Object.hasOwn(after, name)) ops.push({ op: 'unset', path: ['combos', name] })
       }
       for (const key of Object.keys(LIMITS)) put([key], next[key], accepted[key])
+      // `decisionTimeoutMs` lives in LIMITS too (it is an integer field with a
+      // range), so the LIMITS pass above already wrote it — re-writing it here
+      // would send the same path twice.
+      for (const key of DECISION_KEYS) {
+        if (Object.hasOwn(LIMITS, key)) continue
+        put([key], next[key], accepted[key])
+      }
       return ops
     }
 
@@ -1106,6 +1238,9 @@ window.__ModuleLoader__.load({
       const [notice, setNotice] = useState(null)
       const [scope, setScope] = useState(() => readScopeChoice() || GLOBAL_SCOPE)
       const [comboTab, setComboTab] = useState('orchestrator')
+      // The page has two top-level tabs; `loop` is the historical body and the
+      // default, so an existing user opens exactly the page they expect.
+      const [pageTab, setPageTab] = useState('loop')
       const [newComboName, setNewComboName] = useState('')
       const [workspaceRows, setWorkspaceRows] = useState(() => (workspaceStore !== null ? workspaceStore.snapshot() : []))
       // The last successfully written values (keyed by effective scope), the
@@ -1328,7 +1463,127 @@ window.__ModuleLoader__.load({
         onClick: () => { selectScope(path) },
       }, label)
 
-      return h('div', { style: S.page, 'data-orchestrator-config': '' },
+      // Decision-layer settings are global (no workspace override), so the whole
+      // tab is disabled while a workspace scope is selected.
+      const decisionDisabled = disabled || scopedPath !== null
+      const decisionCheck = (key, label, hint) => h('div', { style: S.switchRow },
+        h('input', {
+          id: `dsh-orchestrator-${key}`,
+          type: 'checkbox',
+          style: S.switch,
+          checked: values[key] === true,
+          disabled: decisionDisabled,
+          'data-field': key,
+          onChange: event => { change(current => ({ ...current, [key]: event.target.checked })) },
+        }),
+        h('div', {},
+          h('label', { htmlFor: `dsh-orchestrator-${key}`, style: S.label }, t(label)),
+          h('p', { style: S.hint }, t(hint)),
+        ),
+      )
+      const decisionBody = h('div', { 'data-role': 'decision' },
+        h('p', { style: S.intro }, t('decisionIntro')),
+        !writable ? h('p', { style: S.hint }, t('readOnly')) : null,
+        scopedPath !== null ? h('p', { style: S.hint }, t('decisionScopeOnly')) : null,
+        h('section', { style: S.section, 'data-role': 'decision-master' },
+          decisionCheck('decisionEnabled', 'decisionEnabledTitle', 'decisionEnabledHint'),
+        ),
+        h('section', { style: S.section, 'data-role': 'decision-sites' },
+          h('div', { style: S.sectionHead }, h('h4', { style: S.sectionTitle }, t('decisionSitesTitle'))),
+          h('p', { style: S.hint }, t('decisionSitesHint')),
+          decisionCheck('decisionClassify', 'decisionClassifyTitle', 'decisionClassifyHint'),
+          decisionCheck('decisionReview', 'decisionReviewTitle', 'decisionReviewHint'),
+          decisionCheck('decisionGoal', 'decisionGoalTitle', 'decisionGoalHint'),
+        ),
+        h('section', { style: S.section, 'data-role': 'decision-backend' },
+          h('div', { style: S.sectionHead }, h('h4', { style: S.sectionTitle }, t('decisionBackendTitle'))),
+          h('div', { style: S.grid },
+            h(Field, { label: t('decisionBackendLabel'), hint: t('decisionBackendHint'), field: 'decisionBackend' },
+              h('select', {
+                style: S.control,
+                value: values.decisionBackend,
+                disabled: decisionDisabled,
+                'aria-label': t('decisionBackendLabel'),
+                'data-field': 'decisionBackend',
+                onChange: event => { change(current => ({ ...current, decisionBackend: event.target.value })) },
+              },
+              h('option', { value: 'native' }, t('decisionBackendNative')),
+              h('option', { value: 'go' }, t('decisionBackendGo'))),
+            ),
+            h(Field, { label: t('decisionModelLabel'), hint: t('decisionModelHint'), field: 'decisionModel' },
+              h('input', {
+                style: S.control,
+                type: 'text',
+                value: values.decisionModel,
+                disabled: decisionDisabled,
+                placeholder: t('decisionModelPlaceholder'),
+                'aria-label': t('decisionModelLabel'),
+                'data-field': 'decisionModel',
+                onChange: event => { change(current => ({ ...current, decisionModel: event.target.value })) },
+              }),
+            ),
+            h(Field, { label: t('decisionTimeoutLabel'), hint: t('decisionTimeoutHint'), field: 'decisionTimeoutMs' },
+              h('input', {
+                style: S.control,
+                type: 'number',
+                min: LIMITS.decisionTimeoutMs.min,
+                max: LIMITS.decisionTimeoutMs.max,
+                step: 100,
+                value: values.decisionTimeoutMs,
+                disabled: decisionDisabled,
+                'aria-label': t('decisionTimeoutLabel'),
+                'data-field': 'decisionTimeoutMs',
+                onChange: event => { onCount('decisionTimeoutMs', event.target.value) },
+              }),
+              fieldErrors.decisionTimeoutMs ? h('span', { style: S.error, 'data-error': 'decisionTimeoutMs' }, fieldErrors.decisionTimeoutMs) : null,
+            ),
+          ),
+        ),
+        h('section', { style: S.section, 'data-role': 'decision-review' },
+          h('div', { style: S.sectionHead }, h('h4', { style: S.sectionTitle }, t('decisionReviewTitle2'))),
+          h('div', { style: S.grid },
+            h(Field, { label: t('decisionReviewModeLabel'), hint: t('decisionReviewModeHint'), field: 'decisionReviewMode' },
+              h('select', {
+                style: S.control,
+                value: values.decisionReviewMode,
+                disabled: decisionDisabled,
+                'aria-label': t('decisionReviewModeLabel'),
+                'data-field': 'decisionReviewMode',
+                onChange: event => { change(current => ({ ...current, decisionReviewMode: event.target.value })) },
+              },
+              h('option', { value: 'hint' }, t('decisionReviewModeHintOption')),
+              h('option', { value: 'gate' }, t('decisionReviewModeGateOption'))),
+            ),
+            h(Field, { label: t('decisionThresholdLabel'), hint: t('decisionThresholdHint'), field: 'decisionReviewThreshold' },
+              h('input', {
+                style: S.control,
+                type: 'number',
+                min: 0,
+                max: 1,
+                step: 0.05,
+                value: values.decisionReviewThreshold,
+                disabled: decisionDisabled,
+                'aria-label': t('decisionThresholdLabel'),
+                'data-field': 'decisionReviewThreshold',
+                onChange: event => {
+                  const raw = event.target.value
+                  const next = raw === '' ? '' : Number(raw)
+                  // An out-of-range ratio stays in the draft so the field shows
+                  // what was typed; it is simply not written until it is valid.
+                  change(current => ({ ...current, decisionReviewThreshold: next }), { debounce: true })
+                  if (next === '' || !Number.isFinite(next) || next < 0 || next > 1) {
+                    setFieldErrors({ decisionReviewThreshold: t('errThreshold') })
+                  }
+                },
+              }),
+              fieldErrors.decisionReviewThreshold
+                ? h('span', { style: S.error, 'data-error': 'decisionReviewThreshold' }, fieldErrors.decisionReviewThreshold)
+                : null,
+            ),
+          ),
+        ),
+      )
+      const loopBody = h('div', { 'data-role': 'loop' },
         h('p', { style: S.intro }, t('intro')),
         !writable ? h('p', { style: S.hint }, t('readOnly')) : null,
         h('section', { style: S.section, 'data-scope-bar': '' },
@@ -1511,6 +1766,23 @@ window.__ModuleLoader__.load({
             ),
           ),
         ),
+      )
+      return h('div', { style: S.page, 'data-orchestrator-config': '' },
+        h('div', { style: S.scopeGroup, 'data-tab-bar': '' },
+          h('button', {
+            type: 'button',
+            style: pageTab === 'loop' ? Object.assign({}, S.button, S.scopeActive) : S.button,
+            'data-tab': 'loop',
+            onClick: () => { setPageTab('loop') },
+          }, t('tabLoop')),
+          h('button', {
+            type: 'button',
+            style: pageTab === 'decision' ? Object.assign({}, S.button, S.scopeActive) : S.button,
+            'data-tab': 'decision',
+            onClick: () => { setPageTab('decision') },
+          }, t('tabDecision')),
+        ),
+        pageTab === 'decision' ? decisionBody : loopBody,
         h('div', { style: S.footer, 'data-footer': 'save' },
           h('p', { style: notice && notice.kind === 'error' ? S.error : notice && notice.kind === 'saved' ? S.saved : S.status, role: 'status' },
             notice
@@ -3431,6 +3703,7 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
         activityOf, sessionActivityOf, sessionTodosOf, selectionPartsOf, dockTaskBadgeOf, phaseOf, toolPairs, mutedSummaries, MUTED_LIMIT, MUTED_CHARS,
         effortIds, modelOf, createCatalog, scopedOf, overridesOf, applied, workspaceOps, leafAt, LEAF_PATHS, GLOBAL_SCOPE,
         OrchestratorToggle, toggleTargetOf, comboOptionsOf, COMBO_NAME_RE, FormBody, RoleSection,
+        DECISION_BACKENDS, DECISION_KEYS,
         createQuotaStore, formatQuota, quotaLevelOf, quotaResetIn, QuotaChip, dockGaugeIcon, OrchestratorDock, QUOTA_API_PATH, quotaStoreOf: () => quotaStore,
       },
     }

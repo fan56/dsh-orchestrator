@@ -29,6 +29,10 @@
  */
 import z from '@deepseek-ai/schemastery'
 import type { Volatile } from '@deepseek-ai/cordis'
+import type { DecisionBackendName } from './decision/backends.js'
+
+/** How the decision layer's review verdict is used. */
+export type DecisionReviewMode = 'hint' | 'gate'
 
 /** One route: provider/model plus an optional reasoning effort ('' = model default). */
 export interface RouteConfig {
@@ -85,6 +89,33 @@ export interface Config {
   plannerSkills: Volatile<string[]>
   /** Dock quota chip master switch; off = the chip never renders and the host never queries usage endpoints. */
   quotaEnabled: Volatile<boolean>
+  /**
+   * Decision-model layer (Jev / Gemini Decisions). The master switch is off by
+   * default: while off the plugin makes ZERO decision calls, exactly like
+   * `quotaEnabled`. Each call site below has its own switch so a site can be
+   * turned on and evaluated alone.
+   */
+  decisionEnabled: Volatile<boolean>
+  /** Call site: classify the incoming user message (replaces the planner's self-labelled marker). */
+  decisionClassify: Volatile<boolean>
+  /** Call site: pre-screen the executor's report before the planner reviews it. */
+  decisionReview: Volatile<boolean>
+  /** Call site: judge goal lifecycle (needs a goal / complete / blocked). */
+  decisionGoal: Volatile<boolean>
+  /** Which decision backend serves the call ('zen' is reserved and rejected at resolve time). */
+  decisionBackend: Volatile<DecisionBackendName>
+  /** Pinned model id; '' = the backend's own default at call time. */
+  decisionModel: Volatile<string>
+  /** Per-call total deadline. */
+  decisionTimeoutMs: Volatile<number>
+  /**
+   * How the review call site uses its verdict: `hint` injects it as review
+   * context and the planner still decides; `gate` lets a confident verdict
+   * skip the planner's review round.
+   */
+  decisionReviewMode: Volatile<DecisionReviewMode>
+  /** Confidence at or above which a `gate` verdict is acted on; below it the planner reviews. */
+  decisionReviewThreshold: Volatile<number>
 }
 
 /** A partial route inside a workspace override: every key optional, no defaults. */
@@ -134,4 +165,26 @@ export const Config = z.object({
   workspaces: z.dict(WorkspaceOverrideConfig).default({}).volatile(),
   plannerSkills: z.array(z.string()).default([]).volatile(),
   quotaEnabled: z.boolean().default(false).volatile(),
+  decisionEnabled: z.boolean().default(false).volatile(),
+  decisionClassify: z.boolean().default(false).volatile(),
+  decisionReview: z.boolean().default(false).volatile(),
+  decisionGoal: z.boolean().default(false).volatile(),
+  // `zen` is deliberately absent: it is declared in the backend table but
+  // reserved, so it cannot be selected until that release lands.
+  decisionBackend: z.union([z.const('native'), z.const('go')]).default('native').volatile(),
+  // A closed set, not a free string. Two things go wrong with an arbitrary id:
+  // `gemini-decision-1` rides the Go gateway (its wire shape and `x-goog-api-key`
+  // header are gateway-specific), so pairing it with `native` would ship the
+  // TypeSafe key to `api.typesafe.ai` under two headers and fail open forever;
+  // and a floating alias (`jev-latest`) silently changes the model under a
+  // deployed config. The empty default means "use the backend's pinned default".
+  decisionModel: z.union([
+    z.const(''),
+    z.const('jev-1.13.0'),
+    z.const('jev-1.14'),
+    z.const('gemini-decision-1'),
+  ]).default('').volatile(),
+  decisionTimeoutMs: z.number().default(3000).volatile(),
+  decisionReviewMode: z.union([z.const('hint'), z.const('gate')]).default('hint').volatile(),
+  decisionReviewThreshold: z.number().default(0.7).volatile(),
 })

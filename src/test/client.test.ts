@@ -98,6 +98,8 @@ interface Mod {
     dockGaugeIcon: (pct: number, size?: number) => unknown
     OrchestratorDock: (props: Record<string, unknown>) => unknown
     QUOTA_API_PATH: string
+    DECISION_BACKENDS: readonly string[]
+    DECISION_KEYS: readonly string[]
   }
 }
 
@@ -121,6 +123,15 @@ interface Draft {
   toolFailThreshold: number
   maxReviewRounds: number
   quotaEnabled?: boolean
+  decisionEnabled?: boolean
+  decisionClassify?: boolean
+  decisionReview?: boolean
+  decisionGoal?: boolean
+  decisionBackend?: 'native' | 'go'
+  decisionModel?: string
+  decisionTimeoutMs?: number
+  decisionReviewMode?: 'hint' | 'gate'
+  decisionReviewThreshold?: number
 }
 type Translate = (key: string, params?: Record<string, unknown>) => string
 
@@ -317,6 +328,15 @@ const draft = (over: Partial<Draft> = {}): Draft => ({
   toolFailThreshold: 2,
   maxReviewRounds: 10,
   quotaEnabled: true,
+  decisionEnabled: false,
+  decisionClassify: false,
+  decisionReview: false,
+  decisionGoal: false,
+  decisionBackend: 'native',
+  decisionModel: '',
+  decisionTimeoutMs: 3000,
+  decisionReviewMode: 'hint',
+  decisionReviewThreshold: 0.7,
   ...over,
 })
 
@@ -381,7 +401,44 @@ describe('draft normalization', () => {
       toolFailThreshold: 2,
       maxReviewRounds: 10,
       quotaEnabled: false,
+      decisionEnabled: false,
+      decisionClassify: false,
+      decisionReview: false,
+      decisionGoal: false,
+      decisionBackend: 'native',
+      decisionModel: '',
+      decisionTimeoutMs: 3000,
+      decisionReviewMode: 'hint',
+      decisionReviewThreshold: 0.7,
     })
+  })
+
+  it('normalizes the decision keys, falling back on anything unusable', () => {
+    const defaults = __test.normalize({})
+    assert.equal(defaults.decisionBackend, 'native')
+    assert.equal(defaults.decisionReviewMode, 'hint')
+    assert.equal(defaults.decisionReviewThreshold, 0.7)
+    assert.equal(defaults.decisionTimeoutMs, 3000)
+    // A reserved backend is not selectable on the wire either.
+    assert.equal(__test.normalize({ decisionBackend: 'zen' }).decisionBackend, 'native')
+    assert.equal(__test.normalize({ decisionReviewMode: 'other' }).decisionReviewMode, 'hint')
+    assert.equal(__test.normalize({ decisionReviewThreshold: 5 }).decisionReviewThreshold, 0.7)
+    assert.equal(__test.normalize({ decisionModel: 42 }).decisionModel, '')
+    const set = __test.normalize({
+      decisionEnabled: true,
+      decisionClassify: true,
+      decisionBackend: 'go',
+      decisionModel: 'gemini-decision-1',
+      decisionTimeoutMs: 5000,
+      decisionReviewMode: 'gate',
+      decisionReviewThreshold: 0.9,
+    })
+    assert.equal(set.decisionEnabled, true)
+    assert.equal(set.decisionBackend, 'go')
+    assert.equal(set.decisionModel, 'gemini-decision-1')
+    assert.equal(set.decisionTimeoutMs, 5000)
+    assert.equal(set.decisionReviewMode, 'gate')
+    assert.equal(set.decisionReviewThreshold, 0.9)
   })
 
   it('defaults quotaEnabled to false and keeps an explicit true', () => {
@@ -448,6 +505,37 @@ describe('diffOps', () => {
     ])
     assert.deepEqual(__test.diffOps(added, draft()), [
       { op: 'unset', path: ['combos', 'glm'] },
+    ])
+  })
+
+  it('writes every decision key to its own path', () => {
+    const base = draft()
+    assert.deepEqual(__test.diffOps(base, draft({ decisionEnabled: true })), [
+      { op: 'set', path: ['decisionEnabled'], value: true },
+    ])
+    assert.deepEqual(__test.diffOps(base, draft({ decisionClassify: true })), [
+      { op: 'set', path: ['decisionClassify'], value: true },
+    ])
+    assert.deepEqual(__test.diffOps(base, draft({ decisionReview: true })), [
+      { op: 'set', path: ['decisionReview'], value: true },
+    ])
+    assert.deepEqual(__test.diffOps(base, draft({ decisionGoal: true })), [
+      { op: 'set', path: ['decisionGoal'], value: true },
+    ])
+    assert.deepEqual(__test.diffOps(base, draft({ decisionBackend: 'go' })), [
+      { op: 'set', path: ['decisionBackend'], value: 'go' },
+    ])
+    assert.deepEqual(__test.diffOps(base, draft({ decisionModel: 'jev-1.14' })), [
+      { op: 'set', path: ['decisionModel'], value: 'jev-1.14' },
+    ])
+    assert.deepEqual(__test.diffOps(base, draft({ decisionTimeoutMs: 5000 })), [
+      { op: 'set', path: ['decisionTimeoutMs'], value: 5000 },
+    ])
+    assert.deepEqual(__test.diffOps(base, draft({ decisionReviewMode: 'gate' })), [
+      { op: 'set', path: ['decisionReviewMode'], value: 'gate' },
+    ])
+    assert.deepEqual(__test.diffOps(base, draft({ decisionReviewThreshold: 0.85 })), [
+      { op: 'set', path: ['decisionReviewThreshold'], value: 0.85 },
     ])
   })
 })
@@ -1009,6 +1097,53 @@ describe('named combination editing in the config page and model-menu select', (
     }, null)
     // `same` is excluded (planner === executor); the ready default stays first.
     assert.deepEqual(options?.map(o => o.model), ['orchestrator', 'orchestrator-ok'])
+  })
+
+  it('the page opens on the loop tab and switching to decision swaps the body', () => {
+    const { render, byProp } = renderPage({ combos: {} })
+    const initial = render()
+    assert.ok(byProp(initial, 'data-tab').some(p => p['data-tab'] === 'loop'))
+    assert.ok(byProp(initial, 'data-tab').some(p => p['data-tab'] === 'decision'))
+    assert.ok(byProp(initial, 'data-role').some(p => p['data-role'] === 'loop'), 'the loop body renders by default')
+    assert.equal(byProp(initial, 'data-role').filter(p => p['data-role'] === 'decision').length, 0)
+
+    const decisionTab = byProp(initial, 'data-tab').find(p => p['data-tab'] === 'decision')
+    ;(decisionTab?.['onClick'] as () => void)()
+    const switched = render()
+    assert.ok(byProp(switched, 'data-role').some(p => p['data-role'] === 'decision'), 'the decision body renders')
+    assert.equal(byProp(switched, 'data-role').filter(p => p['data-role'] === 'loop').length, 0, 'the loop body is gone')
+  })
+
+  it('the decision tab exposes every field, and the backend offers only native and go', () => {
+    const { render, byProp } = renderPage({ combos: {} })
+    const initial = render()
+    ;(byProp(initial, 'data-tab').find((p: Record<string, unknown>) => p['data-tab'] === 'decision')?.['onClick'] as () => void)()
+    const page = render()
+    const fields = byProp(page, 'data-field').map((p: Record<string, unknown>) => p['data-field'])
+    for (const key of [
+      'decisionEnabled', 'decisionClassify', 'decisionReview', 'decisionGoal',
+      'decisionBackend', 'decisionModel', 'decisionTimeoutMs',
+      'decisionReviewMode', 'decisionReviewThreshold',
+    ]) {
+      assert.ok(fields.includes(key), `${key} is rendered`)
+    }
+    // The fake createElement does not preserve a node's children, so the
+    // options cannot be read off the tree. Assert the select is rendered and
+    // that the exported list the page maps over is exactly the two shipping
+    // backends ('zen' is reserved on the host and must never be offered).
+    const backend = byProp(page, 'data-field').find((p: Record<string, unknown>) => p['data-field'] === 'decisionBackend') as
+      | Record<string, unknown>
+      | undefined
+    assert.ok(backend, 'the backend select is rendered')
+    assert.equal(backend['value'], 'native', 'native is the default')
+    assert.deepEqual([...__test.DECISION_BACKENDS].sort(), ['go', 'native'], 'zen is reserved and not offered')
+    assert.deepEqual(
+      [...__test.DECISION_KEYS].sort(),
+      [
+        'decisionBackend', 'decisionClassify', 'decisionEnabled', 'decisionGoal', 'decisionModel',
+        'decisionReview', 'decisionReviewMode', 'decisionReviewThreshold', 'decisionTimeoutMs',
+      ],
+    )
   })
 })
 
@@ -2670,6 +2805,23 @@ describe('per-workspace layer', () => {
     const ops = __test.diffOps(base, draft({ executorStepCap: 5 }))
     assert.deepEqual(ops, [{ op: 'set', path: ['executorStepCap'], value: 5 }])
   })
+
+
+  it('rejects an out-of-range decision timeout and an out-of-range ratio', () => {
+    assert.deepEqual(__test.validate(draft({ decisionTimeoutMs: 50 }), t), [
+      'decisionTimeoutShort: errRange',
+    ])
+    assert.deepEqual(__test.validate(draft({ decisionReviewThreshold: 1.5 }), t), [
+      'decisionThresholdLabel: errThreshold',
+    ])
+    assert.deepEqual(__test.validate(draft({ decisionReviewThreshold: -0.1 }), t), [
+      'decisionThresholdLabel: errThreshold',
+    ])
+    assert.deepEqual(__test.validate(draft({ decisionTimeoutMs: 3000, decisionReviewThreshold: 0.7 }), t), [])
+  })
+
+
+
 })
 
 describe('orchestrator dock helpers', () => {
