@@ -1,0 +1,45 @@
+# Changelog notes
+
+Release notes that used to live in the README. For everything before 0.5.2, see the git history and the GitHub releases.
+
+发布说明曾放在 README 里，现在搬到这里。0.5.2 之前的版本见 git 历史与 GitHub Releases。每个版本的中文原文紧跟在英文之后。
+
+## What changed in 0.7.0
+
+- **A decision layer (optional, off by default).** Three call sites can ask a *decision model* — Jev or Gemini Decisions — for a fast, bounded judgement: classify the incoming user turn, pre-screen the executor's report before the planner reviews it, and suggest whether a task needs a session goal. Each site has its own switch; with all of them off the plugin makes zero outbound calls and behaves exactly as 0.6.0 did.
+- **Two backends, pinned models.** `native` talks to TypeSafe directly (`jev-1.13.0`); `go` goes through the OpenCode Go gateway (`jev-1.14`, or `gemini-decision-1`). Model ids are pinned version strings, never aliases. `decisionModel: ''` means the backend's own default.
+- **Fail-open by construction.** A missing key, a timeout, an HTTP error, or a response the strict validator rejects all resolve to "no judgement"; the loop keeps its pre-0.7.0 behaviour. The layer never throws into a turn.
+- **`gate` mode is opt-in and bounded.** In `hint` mode a review verdict is advisory text in the planner's prompt. In `gate` mode a confident `accept` closes the review round directly — except while an armed goal is active, where the host's `goal-round-driver` owns continuation and the verdict degrades back to a hint.
+- **A Decision tab** on the settings page (loop / decision) edits all nine `decision*` keys; they are global (no per-workspace override). `/orchestrator status` gains a `decision:` line with the resolved backend, model, switch states and per-session call counters.
+
+## 0.7.0 变更（中文）
+
+- **决策层（可选，默认关）。** 三个调用点可以问一个*决策模型*（Jev 或 Gemini Decisions）要一个快速、有界的判断：分类用户这一轮的输入、在 planner 复核前预筛 executor 的报告、建议这个任务是否需要 session goal。每个调用点独立开关；全关时插件零出站调用，行为与 0.6.0 完全一致。
+- **两个后端，钉死版本。** `native` 直连 TypeSafe（`jev-1.13.0`）；`go` 走 OpenCode Go 网关（`jev-1.14`，或 `gemini-decision-1`）。模型 id 是钉死的版本号，永不用别名。`decisionModel: ''` 表示用后端自己的默认。
+- **构造上就是 fail-open。** 缺 key、超时、HTTP 错误、或严格校验器拒绝的响应，全都归为「没有判断」，循环维持 0.7.0 之前的行为。决策层绝不向一轮对话里抛错。
+- **`gate` 模式是有意开启且有边界的。** `hint` 模式下审查结论只是 planner 提示词里的一段建议文字。`gate` 模式下高置信度的 `accept` 直接结束复核轮——但在 armed goal 活跃时除外，那时续跑权归宿主的 `goal-round-driver`，结论降级回提示。
+- **设置页新增 Decision tab**（loop / decision），编辑全部 9 个 `decision*` 键；它们是全局配置（没有 per-workspace 覆盖）。`/orchestrator status` 多一行 `decision:`，显示生效的后端、模型、各开关状态与调用计数。
+
+## What changed in 0.6.0
+
+- **Exactly one owner continues the loop.** When the session has an active goal, this plugin's silent-stop guard now stands down: the host's `goal-round-driver` continues on `agent/status → idle` with `agent.followup()`, and steering the same round here too drove it twice. Without a goal — or with it paused / blocked / complete, or active but `disarm()`ed — the guard keeps its 0.5.2 job. `disarm()` is not rare: the driver drops activation on any `agent/error` (including every LLM provider error or rate limit), on a `max-tokens` turn end, on an abort before the round is admitted, and when the driver unloads. In those cases only `update_goal resume` re-arms it, and until then the guard is the one keeping the loop alive. Evidence: `docs/notes/goal-driver-handoff.md`.
+- **Send-backs default to 10, capped at 20.** `maxReviewRounds` goes 5 → 10 and its bounds 1..10 → 1..20; `/orchestrator config` offers `1 / 5 / 10 / 20` with 10 marked default. The separate "questions written into the reply body" guard is unchanged — it still sends back once per round.
+
+## 0.6.0 变更（中文）
+
+- **续跑只由一个角色负责。** 会话有活跃 goal 时，本插件自己的静默停止 guard 让位：dsh 的 `goal-round-driver` 在 agent 空闲时用 `agent.followup()` 接管续跑，本插件再用 `agent.steer()` 推同一轮就是重复推动。没有 goal、或 goal 处于 paused / blocked / complete、或 goal 虽是 active 但已被 `disarm()` 时，guard 照旧顶住。`disarm()` 并不罕见：driver 在任何 `agent/error`（含每一次 LLM 报错或限流）、`max-tokens` 收尾、goal round 尚未入场就被 abort、以及 driver 卸载时都会撤销授权。这种情况下只有 `update_goal resume` 能重新武装，在那之前是 guard 在维持循环。依据见 `docs/notes/goal-driver-handoff.md`。
+- **打回轮次默认 10、硬上限 20。** `maxReviewRounds` 默认值 5 → 10，上下限 1..10 → 1..20；`/orchestrator config` 的向导选项为 `1 / 5 / 10 / 20`，10 标为默认。这一点不改变「提问写正文」那条 guard——它仍然每轮只打回一次。
+
+## What changed in 0.5.2
+
+- **A silent stop no longer ends the loop.** In a review round, a reply with no tool call is the loop's only "end of round" signal, so a planner that concluded "review passed, continue" used to close the round with the plan unfinished. The loop now resumes the executor **once** when the reply states neither a delivery nor a completed plan, with the planner prompted to hand back rather than stop silently.
+- **Questions must go through `ask_user_question`.** Questions written into the reply body (`❓ **Q1** …`) are detected and the planner is sent back once to re-ask them through the tool. The bundled skills say so explicitly instead of only describing a prose format.
+- **Session goal.** The planner can `get_goal` / `create_goal` / `update_goal`; the executor cannot. When the task spans several handoffs the planner agrees the objective and its observable done condition with the user through `ask_user_question`, then creates the goal. While a goal is active the round cannot be closed — it must be marked complete first.
+- **The bundled skills are invisible.** They are no longer registered as runtime skills, so they do not appear in `/skill` or in any picker. See [internals.md](internals.md).
+
+## 0.5.2 变更（中文）
+
+- **纯文本收尾不再终结循环。** review 轮里「没有工具调用的回复」是循环唯一的「本轮结束」信号，所以 planner 一旦判断「审查通过，继续」就收尾，计划会带着未完成的工作被关掉。现在只要回复既没有交付语义、计划也没全部完成，循环就会**续跑一次** executor，并提示 planner 该 handoff 而不是静默停止。
+- **提问必须走 `ask_user_question`。** 正文里的 `❓ **Q1** …` 会被检测到，planner 被打回一次、要求改用工具重新提问。包内技能也明确写了这条，不再只描述一种正文格式。
+- **session goal。** planner 可 `get_goal` / `create_goal` / `update_goal`，executor 不可。任务跨多次 handoff 时，planner 先用 `ask_user_question` 与用户确认目标与可观测的完成条件，再创建 goal。goal 处于 active 时不能收尾，必须先标记 complete。
+- **内置技能对用户不可见。** 不再注册为 runtime skills，因此不出现在 `/skill` 或任何选择器中。详见 [internals.md](internals.md)。
