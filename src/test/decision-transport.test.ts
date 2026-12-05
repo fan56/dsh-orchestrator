@@ -147,6 +147,16 @@ test('gemini: a 4xx surfaces as JevHttpError with the exact status', async () =>
 })
 
 test('gemini: a timeout surfaces as JevTimeoutError', async () => {
+  // `AbortSignal.timeout()` uses an **unref'd** timer: it does not keep the
+  // event loop alive. A fetch stub that settles only from that signal's
+  // `abort` event therefore never settles on a machine whose event loop has
+  // nothing else pending — Node reports "Promise resolution is still pending
+  // but the event loop has already resolved" and cancels the test. That is
+  // exactly what CI (ubuntu, no other live handles) did while the developer
+  // machine passed.
+  //
+  // The stub owns a ref'd timer instead, so the rejection is guaranteed to be
+  // delivered no matter what else is (not) running.
   await assert.rejects(
     askGeminiDecisions({
       backend: resolveBackend('go'),
@@ -156,11 +166,17 @@ test('gemini: a timeout surfaces as JevTimeoutError', async () => {
       apiKey: 'k',
       timeoutMs: 5,
       fetchImpl: ((_url: string, init?: RequestInit) => new Promise((_resolve, reject) => {
-        init?.signal?.addEventListener('abort', () => {
+        const settle = (): void => {
           const error = new Error('aborted')
           error.name = 'TimeoutError'
           reject(error)
-        })
+        }
+        // Mirror the transport: abort when the signal fires...
+        init?.signal?.addEventListener('abort', settle, { once: true })
+        // ...but also from a timer this stub holds, whose handle is ref'd by
+        // default. Whichever comes first wins; the second `reject` is a no-op.
+        const keepAlive = setTimeout(settle, 25)
+        init?.signal?.addEventListener('abort', () => clearTimeout(keepAlive), { once: true })
       })) as unknown as typeof fetch,
     }),
     (error: unknown) => (error as { code?: string }).code === 'timeout',
