@@ -1,4 +1,4 @@
-import { test } from 'node:test'
+import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { ROUTE } from '../index.js'
 import type Orchestrator from '../index.js'
@@ -25,10 +25,30 @@ const GOAL_NOT_NEEDED = {
   },
 }
 
+/**
+ * The env var the `native` backend reads its key from (`backends.ts`).
+ *
+ * Arming only `decisionApiKeyOverride` is not enough: `caller.ts` consults the
+ * `keyOk` gate *before* the key, and `keyOk` falls through to
+ * `isDecisionConfigured()` (env → credential ref → macOS keychain). A developer
+ * machine with a `typesafe.ai` keychain item therefore passed while CI, with no
+ * keychain, skipped every call as `no-key`. Answering the env leg makes the gate
+ * machine-independent.
+ */
+const KEY_ENV = 'TYPESAFE_API_KEY'
+const savedKeyEnv = process.env[KEY_ENV]
+after(() => {
+  if (savedKeyEnv === undefined) delete process.env[KEY_ENV]
+  else process.env[KEY_ENV] = savedKeyEnv
+})
+
 function arm(env: { orchestrator: Orchestrator }, fetchImpl: typeof fetch, apiKey = 'test-key') {
   const target = env.orchestrator as unknown as { decisionFetchImpl?: typeof fetch, decisionApiKeyOverride?: string }
   target.decisionFetchImpl = fetchImpl
   target.decisionApiKeyOverride = apiKey
+  // `''` is the "no key at all" case: it must not inherit a usable env var.
+  if (apiKey === '') delete process.env[KEY_ENV]
+  else process.env[KEY_ENV] = 'test-key'
 }
 
 /**

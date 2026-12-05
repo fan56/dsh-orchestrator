@@ -1,4 +1,4 @@
-import { test } from 'node:test'
+import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { ROUTE } from '../index.js'
 import type Orchestrator from '../index.js'
@@ -22,6 +22,27 @@ const CLASSIFY_OK = {
   },
 }
 
+/**
+ * The env var the `native` backend reads its key from (`backends.ts`).
+ *
+ * These tests used to arm only `decisionApiKeyOverride`, which is consulted
+ * *after* the `keyOk` gate (`caller.ts`: `keyOk` first, then `apiKey`). `keyOk`
+ * falls through to `isDecisionConfigured()`, whose chain is env → credential ref
+ * → macOS keychain. Locally the developer's keychain holds a `typesafe.ai`
+ * item, so `keyOk` was true and the tests passed; on CI (no keychain) it was
+ * false, every call was skipped as `no-key`, and 12 tests failed.
+ *
+ * Setting the env var makes the first leg of that chain answer, so the gate no
+ * longer depends on whose machine runs the suite.
+ */
+const KEY_ENV = 'TYPESAFE_API_KEY'
+const savedKeyEnv = process.env[KEY_ENV]
+const restoreKeyEnv = (): void => {
+  if (savedKeyEnv === undefined) delete process.env[KEY_ENV]
+  else process.env[KEY_ENV] = savedKeyEnv
+}
+after(restoreKeyEnv)
+
 /** Wire the test overrides onto the mounted orchestrator. */
 function armDecision(env: { orchestrator: Orchestrator }, fetchImpl: typeof fetch, apiKey: string | undefined = 'test-key') {
   const target = env.orchestrator as unknown as {
@@ -30,6 +51,10 @@ function armDecision(env: { orchestrator: Orchestrator }, fetchImpl: typeof fetc
   }
   target.decisionFetchImpl = fetchImpl
   target.decisionApiKeyOverride = apiKey
+  // `''` is the "no key at all" case the caller must reject before fetching, so
+  // it must not inherit a usable env var.
+  if (apiKey === '') delete process.env[KEY_ENV]
+  else process.env[KEY_ENV] = 'test-key'
 }
 
 /**
