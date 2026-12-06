@@ -99,6 +99,8 @@ export async function mountRealSessionOrchestrator(
     agents,
     tools,
     commands,
+    /** The orchestrator fiber itself, so a test can dispose/remount ONLY the loop (a restart). */
+    orcFiber,
     /** Render `orchestrator:role` exactly as `systemPrompt.assemble()` would. */
     roleSectionText: (agent: unknown) => sections.get('orchestrator:role')?.text({ agent }) ?? '',
     setOpenTurn: (seq: number | null) => { openTurnStartSeq = seq },
