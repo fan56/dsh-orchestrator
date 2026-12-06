@@ -1,6 +1,6 @@
 {
   "name": "@aiwayds/dsh-orchestrator",
-  "version": "0.7.2-rc.1",
+  "version": "0.7.2",
   "description": "DSH plugin: agy-style planner → executor → review loop as loop-layer role switching, activated from the model picker or /orchestrator on.",
   "type": "module",
   "main": "./lib/index.js",
