@@ -81,6 +81,39 @@ test('the planner receives the full topics-memory surface but not malformed payl
   assert.equal(plannerDenialReason('working_directory', {}), undefined)
 })
 
+test('working_directory cd follows the session sandbox and the user approval', async () => {
+  const { plannerDenialReason } = await import('../policy.js')
+  // No cd: unchanged in every mode.
+  for (const mode of ['read-only', 'workspace-write', 'danger-full-access'] as const) {
+    assert.equal(plannerDenialReason('working_directory', {}, { sandboxMode: mode }), undefined, `${mode} no-cd`)
+    assert.equal(plannerDenialReason('working_directory', { cd: null }, { sandboxMode: mode }), undefined, `${mode} cd null`)
+  }
+  // danger-full-access: cd allowed without approval.
+  assert.equal(plannerDenialReason('working_directory', { cd: '/tmp' }, { sandboxMode: 'danger-full-access' }), undefined)
+  // Restricted modes: denied, and the message routes through ask_user_question.
+  for (const mode of ['read-only', 'workspace-write'] as const) {
+    const reason = plannerDenialReason('working_directory', { cd: '/tmp' }, { sandboxMode: mode })
+    assert.ok(reason !== undefined, `${mode} must deny`)
+    assert.match(reason as string, /ask_user_question/)
+    assert.match(reason as string, /cd-approval/)
+    assert.match(reason as string, new RegExp(mode))
+  }
+  // Missing context (historical 2-argument call) stays denied.
+  const legacy = plannerDenialReason('working_directory', { cd: '/tmp' })
+  assert.ok(legacy !== undefined)
+  assert.match(legacy as string, /ask_user_question/)
+  // An approval authorizes exactly its own target — nothing else.
+  assert.equal(
+    plannerDenialReason('working_directory', { cd: '/tmp' }, { sandboxMode: 'workspace-write', cdApproved: '/tmp' }),
+    undefined,
+    'the approved target passes',
+  )
+  assert.ok(
+    plannerDenialReason('working_directory', { cd: '/etc' }, { sandboxMode: 'workspace-write', cdApproved: '/tmp' }) !== undefined,
+    'a different target stays denied',
+  )
+})
+
 test('an unknown tool defaults to denied with the allowlist rule', async () => {
   const { plannerDenialReason } = await import('../policy.js')
   const reason = plannerDenialReason('some_future_tool')

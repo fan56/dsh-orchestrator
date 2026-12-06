@@ -14,8 +14,21 @@
  * state here would double-count.
  */
 
+/**
+ * Read-only facts the check needs about the calling session. Assembled in
+ * `index.ts` (the only stateful layer) and passed in by value: the check stays
+ * pure, and omitting the context keeps every historical two-argument call on
+ * the conservative path (denied).
+ */
+export interface PlannerToolContext {
+  /** Session sandbox mode, resolved from the host's sandboxPolicy service. */
+  sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access'
+  /** The exact `cd` target the user already approved through ask_user_question. */
+  cdApproved?: string
+}
+
 /** A pure per-call check: a denial detail, or undefined to allow. */
-export type PlannerToolCheck = (args: unknown) => string | undefined
+export type PlannerToolCheck = (args: unknown, context?: PlannerToolContext) => string | undefined
 
 /** Record arguments without trusting their shape (the tool validates its own schema). */
 function arg(args: unknown, key: string): unknown {
@@ -31,9 +44,16 @@ const MAX_TRIGGERS = 12
 const OBSERVE_KINDS = new Set(['decision', 'finding', 'constraint', 'question'])
 const SAVE_STATUSES = new Set(['draft', 'stable', 'deprecated'])
 
-const workingDirectory: PlannerToolCheck = (args) => {
-  if (arg(args, 'cd') === undefined || arg(args, 'cd') === null) return undefined
-  return 'changing the working directory is part of the work; ask the executor, or keep the current one'
+const workingDirectory: PlannerToolCheck = (args, context) => {
+  const cd = arg(args, 'cd')
+  if (cd === undefined || cd === null) return undefined
+  if (context?.sandboxMode === 'danger-full-access') return undefined
+  if (typeof cd === 'string' && context?.cdApproved === cd) return undefined
+  const mode = context?.sandboxMode ?? 'unknown'
+  return `the session sandbox is ${mode}, and switching the working directory commits a lasting working-directory/change (session state — part of the work). `
+    + `Ask first with ask_user_question: one question, id "cd-approval", the question text naming the exact target path, options "允许切换 / 拒绝"; `
+    + `then retry working_directory with the SAME cd target, or hand the change to the executor. `
+    + `A skipped question (empty selected) is not permission.`
 }
 
 const topicObserve: PlannerToolCheck = (args) => {
@@ -161,7 +181,7 @@ const WHY_OF = new Map<string, string>(
  * allowlist (from this table), so repeating ~50 names on every denial only
  * spends tokens and buries the reason.
  */
-export function plannerDenialReason(name: string, args?: unknown): string | undefined {
+export function plannerDenialReason(name: string, args?: unknown, context?: PlannerToolContext): string | undefined {
   const check = PLANNER_ALLOWED.get(name)
   if (check === undefined && !PLANNER_ALLOWED.has(name)) {
     const why = WHY_OF.get(name) ?? 'is not on the planner allowlist'
@@ -169,7 +189,7 @@ export function plannerDenialReason(name: string, args?: unknown): string | unde
       + 'Read anything (files, git with git_inspect, web, session log, long-term memory), record memory with topic_save / topic_observe, '
       + 'then hand the work to the executor with orchestrator_handoff(plan).'
   }
-  const detail = check?.(args)
+  const detail = check?.(args, context)
   if (detail === undefined) return undefined
   return `The planner role cannot call "${name}" that way: ${detail}. `
     + 'Adjust the call, or hand the work to the executor with orchestrator_handoff(plan).'

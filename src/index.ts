@@ -45,6 +45,7 @@ import { allTodosCompleted, hasInlineQuestions, looksDelivered } from './guards.
 import type {} from '@deepseek-ai/dsh-goal'
 import type { GoalActivation, GoalPhase } from '@deepseek-ai/dsh-goal'
 import { executorDenialReason, plannerDenialReason } from './policy.js'
+import type { PlannerToolContext } from './policy.js'
 import { gitInspectTool } from './git-inspect.js'
 import type { AskUserQuestionAnswerItem, AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
 import type {} from '@deepseek-ai/dsh-skill'
@@ -283,6 +284,55 @@ function executorReportOf(state: RoleUnitState): string {
 
 function depthOf(session: Session): number {
   return session.header.delegationDepth ?? 0
+}
+
+/** The `cd` argument of a working_directory call, or undefined. */
+function cdTargetOf(args: unknown): string | undefined {
+  if (typeof args !== 'object' || args === null) return undefined
+  const cd = (args as Record<string, unknown>)['cd']
+  return typeof cd === 'string' ? cd : undefined
+}
+
+/**
+ * Whether an ask_user_question call carries the prescribed "cd-approval"
+ * question at all (regardless of the answer).
+ */
+function askHasCdApproval(args: unknown): boolean {
+  if (typeof args !== 'object' || args === null) return false
+  const questions = (args as Record<string, unknown>)['questions']
+  if (!Array.isArray(questions)) return false
+  return questions.some(q =>
+    typeof q === 'object' && q !== null && (q as Record<string, unknown>)['id'] === 'cd-approval')
+}
+
+/**
+ * Whether an ask_user_question call (its `arguments`, carrying the questions)
+ * plus its canonical result (carrying `answers`) grants an explicit affirmative
+ * for the pending `cd` target. Strict by design: a skipped question (empty
+ * `selected`, no `custom`) is NOT permission; only an answer whose question id
+ * is `cd-approval`, whose question text names the exact target, and whose
+ * `selected` names the affirmative option counts.
+ */
+function askGrantsCd(args: unknown, value: unknown, target: string): boolean {
+  if (typeof args !== 'object' || args === null) return false
+  const questions = (args as Record<string, unknown>)['questions']
+  if (!Array.isArray(questions)) return false
+  const question = questions.find(q =>
+    typeof q === 'object' && q !== null && (q as Record<string, unknown>)['id'] === 'cd-approval')
+  if (question === undefined) return false
+  const text = (question as Record<string, unknown>)['question']
+  if (typeof text !== 'string' || !text.includes(target)) return false
+  if (typeof value !== 'object' || value === null) return false
+  const answers = (value as Record<string, unknown>)['answers']
+  if (!Array.isArray(answers)) return false
+  for (const item of answers) {
+    if (typeof item !== 'object' || item === null) continue
+    const rec = item as Record<string, unknown>
+    if (rec['id'] !== 'cd-approval') continue
+    const selected = rec['selected']
+    return Array.isArray(selected) && selected.some(s => typeof s === 'string' && s.includes('允许切换'))
+  }
+  return false
 }
 
 /**
@@ -618,6 +668,11 @@ export default class Orchestrator extends Service {
   private readonly telemetryPending = new WeakMap<Session, Partial<Record<'classify' | 'review' | 'goal', TelemetryPending>>>()
   /** Tool names observed in the current planner step, per session. Weak, no leaks. */
   private readonly plannerTools = new WeakMap<Session, PlannerToolScope>()
+  /** The exact `cd` target the user approved through ask_user_question (per session). */
+  private readonly cdApproved = new WeakMap<Session, string>()
+  /** The `cd` target awaiting the user's approval, matched by the ask question text. */
+  private readonly pendingCdPath = new WeakMap<Session, string>()
+
   /**
    * Transport override for the decision layer. Undefined in production (the
    * host's global fetch, which honours the host proxy policy); tests assign a
@@ -1407,6 +1462,18 @@ export default class Orchestrator extends Service {
       // asking the user directly would bypass the planner's dialogue boundary.
       if (role === 'executor') return executorDenialReason(exec.name)
       if (role !== 'planner') return undefined
+      if (exec.name === 'working_directory') {
+        const context = this.plannerCdContext(agent.session)
+        const reason = plannerDenialReason(exec.name, exec.arguments, context)
+        if (reason !== undefined) {
+          // Remember the target so a later ask_user_question approval (seen on
+          // `tools/result`) can authorize this exact path. Idempotent: the deny
+          // path runs twice per call (pre-execute listener + monotonic guard).
+          const cd = cdTargetOf(exec.arguments)
+          if (cd !== undefined) this.pendingCdPath.set(agent.session, cd)
+        }
+        return reason
+      }
       return plannerDenialReason(exec.name, exec.arguments)
     }
     ctx.on('tools/pre-execute', async (exec, next) => {
@@ -1428,6 +1495,32 @@ export default class Orchestrator extends Service {
     // Monotonic second layer: `tools/pre-execute` is a waterfall, so an earlier
     // listener that answers without calling next() would hide the rule.
     ctx.tools.guard(exec => roleDenial(exec))
+
+    // CD approval: when a planner's ask_user_question carries the prescribed
+    // "cd-approval" question and the user explicitly picks the affirmative
+    // option, remember that exact target so the retried working_directory call
+    // passes. A non-affirmative answer (skip, 拒绝) drops the pending target so
+    // a later unrelated answer can never mis-approve it. Emit event,
+    // best-effort and self-contained.
+    ctx.on('tools/result', (exec, result) => {
+      try {
+        const session = exec.agent?.session
+        if (session === undefined || depthOf(session) !== 0) return
+        const role = this.stepRole.get(session) ?? this.state(session).role
+        if (role !== 'planner' || exec.name !== 'ask_user_question') return
+        const pending = this.pendingCdPath.get(session)
+        if (pending === undefined) return
+        const value = (result as { value?: unknown }).value
+        if (askGrantsCd(exec.arguments, value, pending)) {
+          this.cdApproved.set(session, pending)
+          this.pendingCdPath.delete(session)
+        } else if (askHasCdApproval(exec.arguments)) {
+          // The user answered the cd-approval question but not affirmatively:
+          // the decision is made — drop the pending target.
+          this.pendingCdPath.delete(session)
+        }
+      } catch { /* telemetry-grade; never affects the tool outcome */ }
+    })
 
     ctx.tools.register(defineTool({
       name: HANDOFF,
@@ -1718,6 +1811,27 @@ export default class Orchestrator extends Service {
   }
 
   /** Append a role transition; counters reset with the event. */
+  /**
+   * The planner's working_directory context: the session's sandbox mode from
+   * the host's sandboxPolicy service (a host service, not a peer dep — reached
+   * through a narrow structured lookup, no new dependency), plus any `cd`
+   * target the user already approved. Missing service = restricted.
+   */
+  private plannerCdContext(session: Session): PlannerToolContext {
+    let mode: PlannerToolContext['sandboxMode']
+    try {
+      const service = (this.ctx as unknown as {
+        get(name: string): { resolve?: (req: unknown) => { mode?: unknown } } | undefined
+      }).get('sandboxPolicy')
+      const resolved = service?.resolve?.({ session })?.mode
+      if (resolved === 'read-only' || resolved === 'workspace-write' || resolved === 'danger-full-access') {
+        mode = resolved
+      }
+    } catch { /* a missing or failing service degrades to restricted */ }
+    const cdApproved = this.cdApproved.get(session)
+    return { ...(mode === undefined ? {} : { sandboxMode: mode }), ...(cdApproved === undefined ? {} : { cdApproved }) }
+  }
+
   private transition(session: Session, role: Role | null, reason: RoleEvent['reason'], patch: Parameters<typeof roleEvent>[3] = {}): RoleEvent {
     const event = roleEvent(this.state(session), role, reason, patch)
     appendPluginRecord(session, ROLE_RECORD, event)

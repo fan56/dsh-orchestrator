@@ -32,6 +32,7 @@ export async function mountRealSessionOrchestrator(
   services: {
     skills?: { register?: (skill: unknown) => () => void, list: (options?: unknown) => Promise<unknown[]>, get: (name: string, options?: unknown) => Promise<unknown> }
     workingDirectory?: { ensure: (agent: unknown, signal?: AbortSignal) => Promise<string> }
+    sandboxPolicy?: { resolve: (request?: unknown) => { mode: 'read-only' | 'workspace-write' | 'danger-full-access' } }
   } = {},
 ) {
   const ctx = new Context()
@@ -78,6 +79,7 @@ export async function mountRealSessionOrchestrator(
   } as never)
   if (services.skills !== undefined) ctx.provide('skills', services.skills as never)
   if (services.workingDirectory !== undefined) ctx.provide('workingDirectory', services.workingDirectory as never)
+  if (services.sandboxPolicy !== undefined) ctx.provide('sandboxPolicy', services.sandboxPolicy as never)
 
   const orcFiber = ctx.plugin(Orchestrator, makeRawConfig({
     planner: { provider: 'zai', model: 'glm-5.4', effort: '' },
