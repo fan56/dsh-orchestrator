@@ -31,7 +31,7 @@ export async function mountRealSessionOrchestrator(
   overrides: Record<string, unknown> = {},
   services: {
     skills?: { register?: (skill: unknown) => () => void, list: (options?: unknown) => Promise<unknown[]>, get: (name: string, options?: unknown) => Promise<unknown> }
-    workingDirectory?: { ensure: (agent: unknown, signal?: AbortSignal) => Promise<string> }
+    workingDirectory?: { ensure?: (agent: unknown, signal?: AbortSignal) => Promise<string>, get?: (session: unknown) => string }
     sandboxPolicy?: { resolve: (request?: unknown) => { mode: 'read-only' | 'workspace-write' | 'danger-full-access' } }
   } = {},
 ) {

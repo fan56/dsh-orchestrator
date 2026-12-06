@@ -46,6 +46,7 @@ import type {} from '@deepseek-ai/dsh-goal'
 import type { GoalActivation, GoalPhase } from '@deepseek-ai/dsh-goal'
 import { executorDenialReason, plannerDenialReason } from './policy.js'
 import type { PlannerToolContext } from './policy.js'
+import { planFileName, plannerStoreDir, reviewFileName, writePlannerArtifact } from './planner-store.js'
 import { gitInspectTool } from './git-inspect.js'
 import type { AskUserQuestionAnswerItem, AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
 import type {} from '@deepseek-ai/dsh-skill'
@@ -1438,6 +1439,9 @@ export default class Orchestrator extends Service {
           // — the client shows it as the final card instead of folding a
           // one-shot answer into the Planner card.
           const summary = formatSummary(state.lastStepText)
+          // The accepted round's review conclusion, kept beside the plan it
+          // judged. Direct answers (no plan) have no round to conclude.
+          if (state.plan !== null && summary !== undefined) this.persistReviewStore(session, state.reviewRound, summary)
           this.transition(session, 'planner', 'done', {
             ...(state.plan === null ? { direct: true as const } : {}),
             ...(summary === undefined ? {} : { summary }),
@@ -1590,6 +1594,9 @@ export default class Orchestrator extends Service {
         } catch (error: unknown) {
           throw new Error(this.recordFailure(agent.session, 'handoff', error), { cause: error })
         }
+        // After the transition committed: the record mirrors what the executor
+        // actually received, and a failed write never fails the handoff.
+        this.persistHandoffStore(agent.session, event)
         return { reviewRound: event.reviewRound, truncated }
       },
     }), {
@@ -1830,6 +1837,62 @@ export default class Orchestrator extends Service {
     } catch { /* a missing or failing service degrades to restricted */ }
     const cdApproved = this.cdApproved.get(session)
     return { ...(mode === undefined ? {} : { sandboxMode: mode }), ...(cdApproved === undefined ? {} : { cdApproved }) }
+  }
+
+  /**
+   * The session's committed working directory — the base the planner's on-disk
+   * record is written under. Resolved the same way the loop's `cd` rules are:
+   * the host's workingDirectory service, whose `get` reads the committed
+   * projection without I/O, so a planner-approved `cd` is honoured. A missing
+   * service or a session without a cwd yields undefined and the artifact is
+   * simply not written — there is no workspace to anchor it to.
+   */
+  private plannerStoreCwd(session: Session): string | undefined {
+    try {
+      const wd = this.ctx.get('workingDirectory') as { get?: (session: Session) => string } | undefined
+      const cwd = wd?.get?.(session)
+      if (typeof cwd === 'string' && cwd !== '') return cwd
+    } catch { /* a missing or failing service degrades to the session header */ }
+    const cwd = session.header.cwd
+    return typeof cwd === 'string' && cwd !== '' ? cwd : undefined
+  }
+
+  /** One best-effort artifact write; a filesystem failure is a warn, never a throw. */
+  private writePlannerFile(dir: string, file: string, content: string): void {
+    if (!writePlannerArtifact(dir, file, content)) {
+      this.ctx.logger.warn('dsh-orchestrator: planner store write failed: %s/%s', dir, file)
+    }
+  }
+
+  /**
+   * Persist a handoff's artifacts under `<cwd>/.orchestrator/planner/<session>/`:
+   * the plan exactly as handed off (`plan-<round>.md`) and, on a send-back, the
+   * review conclusion that produced it (`review-<round>.md`, the round the
+   * notes judged). Best-effort and fail-open: the handoff itself never notices.
+   */
+  private persistHandoffStore(session: Session, event: RoleEvent): void {
+    try {
+      const cwd = this.plannerStoreCwd(session)
+      if (cwd === undefined) return
+      const dir = plannerStoreDir(cwd, String(session.header.id))
+      this.writePlannerFile(dir, planFileName(event.reviewRound), event.plan ?? '')
+      if (event.reviewRound > 0 && event.notes !== null) {
+        this.writePlannerFile(dir, reviewFileName(event.reviewRound - 1), event.notes)
+      }
+    } catch (error: unknown) {
+      this.ctx.logger.warn('dsh-orchestrator: planner store write failed: %o', error)
+    }
+  }
+
+  /** Persist the planner's closing review conclusion as `review-<round>.md`. */
+  private persistReviewStore(session: Session, round: number, summary: string): void {
+    try {
+      const cwd = this.plannerStoreCwd(session)
+      if (cwd === undefined) return
+      this.writePlannerFile(plannerStoreDir(cwd, String(session.header.id)), reviewFileName(round), summary)
+    } catch (error: unknown) {
+      this.ctx.logger.warn('dsh-orchestrator: planner store write failed: %o', error)
+    }
   }
 
   private transition(session: Session, role: Role | null, reason: RoleEvent['reason'], patch: Parameters<typeof roleEvent>[3] = {}): RoleEvent {
