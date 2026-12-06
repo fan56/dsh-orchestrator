@@ -64,6 +64,7 @@ window.__ModuleLoader__.load({
       // `decisionReviewThreshold` is deliberately absent: it is a 0-1 ratio, not
       // an integer, so it gets its own input and its own check.
       decisionTimeoutMs: { min: 100, max: 60000, fallback: 3000, label: 'decisionTimeoutShort' },
+      decisionLogRetentionDays: { min: 1, max: 30, fallback: 7, label: 'decisionRetentionShort' },
     }
     const ROLES = ['planner', 'executor']
     /**
@@ -75,7 +76,7 @@ window.__ModuleLoader__.load({
     const DECISION_KEYS = [
       'decisionEnabled', 'decisionClassify', 'decisionReview', 'decisionGoal',
       'decisionBackend', 'decisionModel', 'decisionTimeoutMs',
-      'decisionReviewMode', 'decisionReviewThreshold',
+      'decisionReviewMode', 'decisionReviewThreshold', 'decisionLogRetentionDays',
     ]
     const ROUTE_FIELDS = ['provider', 'model', 'effort']
     /** The one shape every named combo must satisfy (default route keeps its own name). */
@@ -276,6 +277,18 @@ window.__ModuleLoader__.load({
         decisionTimeoutLabel: '单次超时（毫秒）',
         decisionTimeoutHint: '一次决策调用的总预算；超时按失败处理，循环继续。',
         decisionTimeoutShort: '决策超时',
+        decisionRetentionLabel: '埋点保留天数',
+        decisionRetentionHint: '本机决策记录保留 1–30 天，默认 7 天；只存标签、置信度和耗时，不存消息原文。',
+        decisionRetentionShort: '保留天数',
+        decisionStatsTitle: '决策埋点统计',
+        decisionStatsHint: '统计来自本机 decisions.jsonl；calls = 调用次数，p50/p95 = 单次耗时分位数，一致率只算已比对事件。',
+        decisionStatsEmpty: '暂无数据',
+        decisionStatsDisabled: '决策层未开启',
+        decisionStatsSite: '调用点',
+        decisionStatsCalls: '次数',
+        decisionStatsP50: 'p50',
+        decisionStatsP95: 'p95',
+        decisionStatsAgreed: '一致率',
         decisionReviewTitle2: '审核',
         decisionReviewModeLabel: '审核模式',
         decisionReviewModeHint: 'hint 只把判断注入提示词，planner 仍自己决定；gate 在置信度够高时直接结束本轮审核。',
@@ -483,6 +496,18 @@ window.__ModuleLoader__.load({
         decisionTimeoutLabel: 'Per-call timeout (ms)',
         decisionTimeoutHint: 'Total budget for one decision call; a timeout counts as a failure and the loop continues.',
         decisionTimeoutShort: 'decision timeout',
+        decisionRetentionLabel: 'Telemetry retention (days)',
+        decisionRetentionHint: 'Keep local decision events for 1–30 days (default 7). Labels, confidence and timing only — no message text.',
+        decisionRetentionShort: 'retention days',
+        decisionStatsTitle: 'Decision telemetry',
+        decisionStatsHint: 'Read from the local decisions.jsonl. calls = invocations, p50/p95 = per-call latency percentiles, agreement counts compared events only.',
+        decisionStatsEmpty: 'No data yet',
+        decisionStatsDisabled: 'Decision layer is off',
+        decisionStatsSite: 'Site',
+        decisionStatsCalls: 'Calls',
+        decisionStatsP50: 'p50',
+        decisionStatsP95: 'p95',
+        decisionStatsAgreed: 'Agreement',
         decisionReviewTitle2: 'Review',
         decisionReviewModeLabel: 'Review mode',
         decisionReviewModeHint: 'hint injects the verdict into the prompt and the planner still decides; gate closes the review round when confidence is high enough.',
@@ -603,6 +628,7 @@ window.__ModuleLoader__.load({
         decisionTimeoutMs: countOf(values, 'decisionTimeoutMs'),
         decisionReviewMode: reviewModeOf(values),
         decisionReviewThreshold: thresholdOf(values),
+        decisionLogRetentionDays: countOf(values, 'decisionLogRetentionDays'),
       }
     }
 
@@ -902,6 +928,9 @@ window.__ModuleLoader__.load({
     const QUOTA_API_PATH = '/api/dsh-orchestrator/quota'
     /** The channel-relative RPC method: `connection.rpc.call('/api', <method>)`. */
     const QUOTA_RPC_METHOD = 'dsh-orchestrator/quota'
+    /** The exact /api route and RPC method for the read-only decision stats table. */
+    const DECISION_STATS_API_PATH = '/api/dsh-orchestrator/decision-stats'
+    const DECISION_STATS_RPC_METHOD = 'dsh-orchestrator/decision-stats'
 
     /**
      * Percent remaining → chip level, worst window wins: `err` below 10 (red),
@@ -1126,6 +1155,30 @@ window.__ModuleLoader__.load({
         background: 'var(--dsw-alias-bg-module-platform)',
         fontWeight: 600,
       },
+      table: {
+        width: '100%',
+        borderCollapse: 'separate',
+        borderSpacing: 0,
+        border: '1px solid var(--dsw-alias-border-l2)',
+        borderRadius: '8px',
+        overflow: 'hidden',
+        fontSize: '12.5px',
+      },
+      th: {
+        textAlign: 'left',
+        fontWeight: 600,
+        padding: '6px 10px',
+        borderBottom: '1px solid var(--dsw-alias-border-l2)',
+        color: 'var(--dsw-alias-label-secondary)',
+        whiteSpace: 'nowrap',
+      },
+      td: {
+        padding: '6px 10px',
+        borderBottom: '1px solid var(--orc-border-soft, var(--dsw-alias-border-l2))',
+        fontVariantNumeric: 'tabular-nums',
+      },
+      thNum: { textAlign: 'right' },
+      tdNum: { textAlign: 'right' },
     }
 
     // ---------------------------------------------------------------- components
@@ -1251,6 +1304,7 @@ window.__ModuleLoader__.load({
       // The page has two top-level tabs; `loop` is the historical body and the
       // default, so an existing user opens exactly the page they expect.
       const [pageTab, setPageTab] = useState('loop')
+      const [decisionStats, setDecisionStats] = useState(null)
       const [newComboName, setNewComboName] = useState('')
       const [workspaceRows, setWorkspaceRows] = useState(() => (workspaceStore !== null ? workspaceStore.snapshot() : []))
       // The last successfully written values (keyed by effective scope), the
@@ -1265,6 +1319,24 @@ window.__ModuleLoader__.load({
       useEffect(() => (workspaceStore === null
         ? undefined
         : workspaceStore.subscribe(() => { setWorkspaceRows(workspaceStore.snapshot()) })), [])
+      // Read-only stats: one RPC when the Decision tab opens. A missing
+      // connection or a failed call leaves the table empty — never block the
+      // settings form on telemetry.
+      useEffect(() => {
+        if (pageTab !== 'decision') return
+        let live = true
+        const host = pluginCtx
+        if (host === null) return
+        const connection = typeof host.get === 'function' ? host.get('connection') : host.connection
+        if (!connection || typeof connection.rpc?.call !== 'function') return
+        connection.rpc.call('/api', DECISION_STATS_RPC_METHOD, {})
+          .then(result => {
+            const value = result && typeof result === 'object' && result.ok === true ? result.value : result && result.ok === undefined ? result : null
+            if (live) setDecisionStats(value && typeof value === 'object' ? value : null)
+          })
+          .catch(() => { if (live) setDecisionStats(null) })
+        return () => { live = false }
+      }, [pageTab])
 
       const raw = snapshot && snapshot.value && typeof snapshot.value === 'object' ? snapshot.value : {}
       const scoped = scopedOf(raw)
@@ -1547,7 +1619,59 @@ window.__ModuleLoader__.load({
               }),
               fieldErrors.decisionTimeoutMs ? h('span', { style: S.error, 'data-error': 'decisionTimeoutMs' }, fieldErrors.decisionTimeoutMs) : null,
             ),
+            h(Field, { label: t('decisionRetentionLabel'), hint: t('decisionRetentionHint'), field: 'decisionLogRetentionDays' },
+              h('input', {
+                style: S.control,
+                type: 'number',
+                min: LIMITS.decisionLogRetentionDays.min,
+                max: LIMITS.decisionLogRetentionDays.max,
+                step: 1,
+                value: values.decisionLogRetentionDays,
+                disabled: decisionDisabled,
+                'aria-label': t('decisionRetentionLabel'),
+                'data-field': 'decisionLogRetentionDays',
+                onChange: event => { onCount('decisionLogRetentionDays', event.target.value) },
+              }),
+              fieldErrors.decisionLogRetentionDays ? h('span', { style: S.error, 'data-error': 'decisionLogRetentionDays' }, fieldErrors.decisionLogRetentionDays) : null,
+            ),
           ),
+        ),
+        h('section', { style: S.section, 'data-role': 'decision-stats' },
+          h('div', { style: S.sectionHead }, h('h4', { style: S.sectionTitle }, t('decisionStatsTitle'))),
+          h('p', { style: S.hint }, t('decisionStatsHint')),
+          (() => {
+            const sites = decisionStats && decisionStats.sites && typeof decisionStats.sites === 'object' ? decisionStats.sites : null
+            const rows = sites === null ? [] : ['classify', 'review', 'goal']
+            const hasData = rows.some(site => {
+              const row = sites && sites[site]
+              return row && (row.calls > 0 || row.compared > 0)
+            })
+            if (decisionStats && decisionStats.enabled === false) return h('p', { style: S.hint, 'data-role': 'decision-stats-disabled' }, t('decisionStatsDisabled'))
+            if (!hasData) return h('p', { style: S.hint, 'data-role': 'decision-stats-empty' }, t('decisionStatsEmpty'))
+            const cell = (key, value, numeric) => h('td', {
+              style: numeric ? Object.assign({}, S.td, S.tdNum) : S.td,
+              'data-field': key,
+            }, value)
+            const pct = row => row.compared > 0 ? `${Math.round(row.agreed / row.compared * 100)}%` : '—'
+            return h('table', { style: S.table, 'data-role': 'decision-stats-table' },
+              h('thead', {}, h('tr', {},
+                h('th', { style: S.th }, t('decisionStatsSite')),
+                h('th', { style: Object.assign({}, S.th, S.thNum) }, t('decisionStatsCalls')),
+                h('th', { style: Object.assign({}, S.th, S.thNum) }, t('decisionStatsP50')),
+                h('th', { style: Object.assign({}, S.th, S.thNum) }, t('decisionStatsP95')),
+                h('th', { style: Object.assign({}, S.th, S.thNum) }, t('decisionStatsAgreed')),
+              )),
+              h('tbody', {}, rows.map(site => {
+                const row = (sites && sites[site]) || {}
+                const calls = Number.isFinite(row.calls) ? row.calls : 0
+                const p50 = Number.isFinite(row.p50) ? Math.round(row.p50) : '—'
+                const p95 = Number.isFinite(row.p95) ? Math.round(row.p95) : '—'
+                return h('tr', { 'data-site': site },
+                  cell('site', site), cell('calls', calls, true), cell('p50', p50, true), cell('p95', p95, true), cell('agreed', pct(row), true),
+                )
+              })),
+            )
+          })(),
         ),
         h('section', { style: S.section, 'data-role': 'decision-review' },
           h('div', { style: S.sectionHead }, h('h4', { style: S.sectionTitle }, t('decisionReviewTitle2'))),

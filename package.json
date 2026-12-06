@@ -1,6 +1,6 @@
 {
   "name": "@aiwayds/dsh-orchestrator",
-  "version": "0.7.1",
+  "version": "0.7.2-rc.1",
   "description": "DSH plugin: agy-style planner → executor → review loop as loop-layer role switching, activated from the model picker or /orchestrator on.",
   "type": "module",
   "main": "./lib/index.js",
@@ -51,6 +51,7 @@
     "build": "node --experimental-strip-types scripts/build-skills.ts && tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "check": "pnpm typecheck",
+    "decision:report": "node scripts/decision-report.mjs",
     "test": "pnpm build && node --test \"lib/test/*.test.js\"",
     "pretest": "pnpm build"
   },

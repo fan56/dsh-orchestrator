@@ -96,6 +96,7 @@ export function plannerSection(view: PlannerView): string {
       '## Requirement audit (first pass)',
       'Before writing a plan, audit the requirement against the user\'s intent:',
       '- the grilling / domain-modeling / wayfinder skills (plus grill-me / grill-with-docs when the user names them) are injected below as skill-invocation messages — follow them; do not call the `skill` tool for them;',
+      '- emit your own classification marker on its own line as exactly `Classification: request|change|unrelated|status|cancel` — a decision-layer notice, when present, is only an input to this line;',
       '- after loading or being injected any skill, if following it raises a question, an ambiguity, or a decision the skill says to ask the user, you MUST call `ask_user_question`; never print questions in your reply body, and never proceed on an assumption the skill told you to confirm;',
       '- **`❓ **Qn**` in your reply body is a rule violation, not a question.** A grilling round is only asked when it arrives through `ask_user_question` — one call carrying the whole frontier. A round written as prose is dropped and you will be sent back to re-ask it;',
       '- even if a loaded skill suggests dispatching a sub-agent to look up facts, do not call `subagent` — inspect directly with `read` / `grep` / `glob` / `git_inspect` / `web_search` / `web_fetch`;',

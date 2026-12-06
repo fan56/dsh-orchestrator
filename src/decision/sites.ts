@@ -150,7 +150,7 @@ export function renderClassifyNotice(
   if (bundled) {
     lines.push('It appears to bundle more than one independent ask: split them, and treat each in its own turn.')
   }
-  lines.push('This is an input to your own classification, not a replacement for the marker line you must still emit.')
+  lines.push('This is an input to your own classification, not a replacement for the marker line you must still emit. Emit that marker line on its own line as exactly: `Classification: request|change|unrelated|status|cancel`')
   return lines.join('\n')
 }
 

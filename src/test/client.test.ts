@@ -136,6 +136,7 @@ interface Draft {
   decisionTimeoutMs?: number
   decisionReviewMode?: 'hint' | 'gate'
   decisionReviewThreshold?: number
+  decisionLogRetentionDays?: number
 }
 type Translate = (key: string, params?: Record<string, unknown>) => string
 
@@ -247,6 +248,7 @@ function fakeContext(services: { configForms?: { get: (entryId: string) => unkno
   const registeredDefinitions: unknown[] = []
   const selectModelCalls: Record<string, unknown>[] = []
   const quotaCalls: Array<{ route: string; force?: boolean }> = []
+  const statsCalls: Array<{ method: string }> = []
   const ctx = {
     connection: {
       rpc: {
@@ -254,7 +256,11 @@ function fakeContext(services: { configForms?: { get: (entryId: string) => unkno
           // The real `connection.rpc.call('/api', <method>)` splits the method
           // on '/' and rejects a leading empty segment; assert the exact
           // contract here so a regression fails loudly in tests, not in GUI.
-          assert.equal(channel, '/api', 'quota rpc channel must be /api')
+          assert.equal(channel, '/api', 'rpc channel must be /api')
+          if (path === 'dsh-orchestrator/decision-stats') {
+            statsCalls.push({ method: path })
+            return { ok: true, value: { sites: {}, window: { events: 0 } } }
+          }
           assert.equal(path, 'dsh-orchestrator/quota', 'quota rpc method must be channel-relative')
           quotaCalls.push({ route: payload?.route ?? '', force: payload?.force === true })
           return (services.quotaResult ?? { ok: true, value: { windows: [] } })
@@ -341,6 +347,7 @@ const draft = (over: Partial<Draft> = {}): Draft => ({
   decisionTimeoutMs: 3000,
   decisionReviewMode: 'hint',
   decisionReviewThreshold: 0.7,
+  decisionLogRetentionDays: 7,
   ...over,
 })
 
@@ -414,6 +421,7 @@ describe('draft normalization', () => {
       decisionTimeoutMs: 3000,
       decisionReviewMode: 'hint',
       decisionReviewThreshold: 0.7,
+      decisionLogRetentionDays: 7,
     })
   })
 
@@ -423,10 +431,12 @@ describe('draft normalization', () => {
     assert.equal(defaults.decisionReviewMode, 'hint')
     assert.equal(defaults.decisionReviewThreshold, 0.7)
     assert.equal(defaults.decisionTimeoutMs, 3000)
+    assert.equal(defaults.decisionLogRetentionDays, 7)
     // A reserved backend is not selectable on the wire either.
     assert.equal(__test.normalize({ decisionBackend: 'zen' }).decisionBackend, 'native')
     assert.equal(__test.normalize({ decisionReviewMode: 'other' }).decisionReviewMode, 'hint')
     assert.equal(__test.normalize({ decisionReviewThreshold: 5 }).decisionReviewThreshold, 0.7)
+    assert.equal(__test.normalize({ decisionLogRetentionDays: 99 }).decisionLogRetentionDays, 99)
     assert.equal(__test.normalize({ decisionModel: 42 }).decisionModel, '')
     const set = __test.normalize({
       decisionEnabled: true,
@@ -1153,7 +1163,7 @@ describe('named combination editing in the config page and model-menu select', (
     for (const key of [
       'decisionEnabled', 'decisionClassify', 'decisionReview', 'decisionGoal',
       'decisionBackend', 'decisionModel', 'decisionTimeoutMs',
-      'decisionReviewMode', 'decisionReviewThreshold',
+      'decisionReviewMode', 'decisionReviewThreshold', 'decisionLogRetentionDays',
     ]) {
       assert.ok(fields.includes(key), `${key} is rendered`)
     }
@@ -1170,8 +1180,8 @@ describe('named combination editing in the config page and model-menu select', (
     assert.deepEqual(
       [...__test.DECISION_KEYS].sort(),
       [
-        'decisionBackend', 'decisionClassify', 'decisionEnabled', 'decisionGoal', 'decisionModel',
-        'decisionReview', 'decisionReviewMode', 'decisionReviewThreshold', 'decisionTimeoutMs',
+        'decisionBackend', 'decisionClassify', 'decisionEnabled', 'decisionGoal', 'decisionLogRetentionDays',
+        'decisionModel', 'decisionReview', 'decisionReviewMode', 'decisionReviewThreshold', 'decisionTimeoutMs',
       ],
     )
   })
@@ -2862,6 +2872,12 @@ describe('per-workspace layer', () => {
       'decisionThresholdLabel: errThreshold',
     ])
     assert.deepEqual(__test.validate(draft({ decisionTimeoutMs: 3000, decisionReviewThreshold: 0.7 }), t), [])
+    assert.deepEqual(__test.validate(draft({ decisionLogRetentionDays: 0 }), t), [
+      'decisionRetentionShort: errRange',
+    ])
+    assert.deepEqual(__test.validate(draft({ decisionLogRetentionDays: 31 }), t), [
+      'decisionRetentionShort: errRange',
+    ])
   })
 
 

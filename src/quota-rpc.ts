@@ -306,14 +306,14 @@ export class QuotaService {
 
 // ---------------------------------------------------------------- envelope handling (panel-rpc.ts shape)
 
-interface ClientRequestEnvelope {
+export interface ClientRequestEnvelope {
   type: 'client-request'
   rpcId: string
   method: string
   payload: unknown
 }
 
-interface ClientRequestSchema {
+export interface ClientRequestSchema {
   safeParse(value: unknown): { success: true; data: ClientRequestEnvelope } | { success: false }
 }
 
@@ -343,7 +343,7 @@ export function parseClientRequestFallback(raw: unknown, expectedMethod: string)
   }
 }
 
-async function parseClientRequest(raw: unknown, expectedMethod: string): Promise<ReturnType<typeof parseClientRequestFallback>> {
+export async function parseClientRequest(raw: unknown, expectedMethod: string): Promise<ReturnType<typeof parseClientRequestFallback>> {
   let schema: ClientRequestSchema
   try {
     schema = await loadClientRequestSchema()

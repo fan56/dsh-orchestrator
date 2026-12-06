@@ -58,6 +58,10 @@ import { decisionRouteLabels, decisionStatusText, DECISION_KEY_MISS_TTL_MS } fro
 import { decisionCaller } from './decision/caller.js'
 import type { DecisionCaller } from './decision/caller.js'
 import { resolveDecisionKey } from './decision/key.js'
+import { DecisionLog, retentionDaysOf } from './decision/log.js'
+import type { DecisionOutcome } from './decision/caller.js'
+import { registerDecisionStatsRpc } from './decision-stats-rpc.js'
+import { plannerKindOf, reviewAgreement, goalAgreement, shouldRecord, PlannerToolScope } from './decision/compare.js'
 import {
   CONFIG_NAMESPACE,
   readSnapshot,
@@ -604,6 +608,16 @@ export default class Orchestrator extends Service {
   private readonly goalAskedId = new WeakMap<Session, string>()
   /** The review hint waiting for the next planner prompt, per session. */
   private readonly reviewHint = new WeakMap<Session, string>()
+
+  // ---- Decision telemetry (local-only, fail-open) ----------------------------
+  /** One append-only file. Constructed once per plugin instance, with a live warn logger. */
+  private readonly decisionLog: DecisionLog
+  /** Outcome key → session, registered before a call and deleted by the hook. */
+  private readonly outcomeSessions = new Map<string, Session>()
+  /** Session → site → the one still-uncompared decision for this turn. */
+  private readonly telemetryPending = new WeakMap<Session, Partial<Record<'classify' | 'review' | 'goal', TelemetryPending>>>()
+  /** Tool names observed in the current planner step, per session. Weak, no leaks. */
+  private readonly plannerTools = new WeakMap<Session, PlannerToolScope>()
   /**
    * Transport override for the decision layer. Undefined in production (the
    * host's global fetch, which honours the host proxy policy); tests assign a
@@ -621,6 +635,12 @@ export default class Orchestrator extends Service {
     super(ctx, 'orchestrator')
     this.config = config
     this.adapter = new OrchestratorAdapter(ctx, config)
+    this.decisionLog = new DecisionLog(undefined, this.ctx.logger)
+    try {
+      this.decisionLog.initialize(retentionDaysOf(this.config.decisionLogRetentionDays.get()))
+    } catch (error: unknown) {
+      this.ctx.logger.warn('dsh-orchestrator: decision log initialization failed: %o', error)
+    }
   }
 
   private hasLegacyVirtualEffort(selection: ModelSelection | undefined): boolean {
@@ -771,10 +791,97 @@ export default class Orchestrator extends Service {
           return resolveDecisionKey(backend, this.decisionKeyDeps())
         },
         ...(this.decisionFetchImpl === undefined ? {} : { fetchImpl: this.decisionFetchImpl }),
+        onResult: outcome => this.recordDecisionOutcome(outcome),
       })
     }
     return this.decisionCallerInstance
   }
+
+  /** Synchronous, fail-open compare writer. */
+  private writeCompare(eventId: string, session: Session, record: { site: 'classify' | 'review' | 'goal', plannerKind?: string | number, agreed?: boolean, note?: string, gated?: boolean }): void {
+    try {
+      this.decisionLog.compare({
+        eventId, sessionId: String(session.id), site: record.site, kind: 'ok',
+        ...(record.plannerKind === undefined ? {} : { plannerKind: record.plannerKind }),
+        ...(record.agreed === undefined ? {} : { agreed: record.agreed }),
+        ...(record.note === undefined ? {} : { note: record.note }),
+        ...(record.gated === undefined ? {} : { gated: record.gated }),
+      })
+    } catch (error: unknown) {
+      this.ctx.logger.warn('dsh-orchestrator: decision compare telemetry failed: %o', error)
+    }
+  }
+
+  /** Synchronous, fail-open telemetry hook called by the caller after each attempt. */
+  private recordDecisionOutcome(outcome: DecisionOutcome): void {
+    const session = outcome.messageId === undefined ? undefined : this.outcomeSessions.get(outcome.messageId)
+    if (outcome.messageId !== undefined) this.outcomeSessions.delete(outcome.messageId)
+    if (this.config.decisionEnabled.get() !== true || session === undefined || outcome.messageId === undefined) return
+    if (!shouldRecord(outcome.kind)) return
+    try {
+      this.decisionLog.pruneBeforeWrite(retentionDaysOf(this.config.decisionLogRetentionDays.get()))
+      const review = outcome.site === 'review'
+      const eventId = this.decisionLog.append({
+        sessionId: String(session.id), messageId: review ? undefined : outcome.messageId,
+        site: outcome.site, backend: this.config.decisionBackend.get(), model: outcome.model, kind: outcome.kind,
+        ...(outcome.code === undefined ? {} : { code: outcome.code }),
+        ...(outcome.primary === undefined ? {} : { primary: outcome.primary }),
+        ...(outcome.confidence === undefined ? {} : { confidence: outcome.confidence }),
+        ...(outcome.latencyMs === undefined ? {} : { latencyMs: outcome.latencyMs }),
+        ...(outcome.truncated === undefined ? {} : { truncated: outcome.truncated }),
+      })
+      if (outcome.kind !== 'ok') return
+      const pending = this.telemetryPending.get(session) ?? {}
+      pending[outcome.site] = { eventId, primary: outcome.primary, messageId: review ? undefined : outcome.messageId }
+      this.telemetryPending.set(session, pending)
+    } catch (error: unknown) {
+      this.ctx.logger.warn('dsh-orchestrator: decision telemetry failed: %o', error)
+    }
+  }
+
+  private compareOnPlannerStop(session: Session, state: RoleUnitState): void {
+    try {
+      if (this.config.decisionEnabled.get() !== true) return
+      const pending = this.telemetryPending.get(session)
+      if (pending === undefined) return
+      const text = state.lastStepText
+      const tools = this.plannerTools.get(session)
+      if (pending.classify !== undefined) {
+        const item = pending.classify
+        delete pending.classify
+        const plannerKind = plannerKindOf(text)
+        this.writeCompare(item.eventId, session, {
+          site: 'classify', plannerKind,
+          ...(item.primary === undefined || plannerKind === 'unparsed' ? {} : { agreed: String(item.primary).toLowerCase() === plannerKind }),
+          ...(item.messageId === undefined ? {} : { note: item.messageId }),
+        })
+      }
+      if (pending.review !== undefined) {
+        const item = pending.review
+        delete pending.review
+        const didHandoff = tools?.has(HANDOFF) === true
+        this.writeCompare(item.eventId, session, {
+          site: 'review', plannerKind: didHandoff ? 'send-back' : 'accept',
+          agreed: reviewAgreement(item.primary, didHandoff),
+        })
+      }
+      if (pending.goal !== undefined) {
+        const item = pending.goal
+        delete pending.goal
+        const didCreateGoal = tools?.has('create_goal') === true
+        this.writeCompare(item.eventId, session, {
+          site: 'goal', plannerKind: didCreateGoal ? 'create_goal' : 'none',
+          agreed: goalAgreement(item.primary, didCreateGoal),
+          ...(item.messageId === undefined ? {} : { note: item.messageId }),
+        })
+      }
+      this.telemetryPending.delete(session)
+      this.plannerTools.delete(session)
+    } catch (error: unknown) {
+      this.ctx.logger.warn('dsh-orchestrator: decision compare failed: %o', error)
+    }
+  }
+
 
   /** `decisionKeyOk` by backend *name*, for the caller's cache-shaped hook. */
   private async decisionKeyOkCached(backendName: string): Promise<boolean> {
@@ -815,9 +922,11 @@ export default class Orchestrator extends Service {
     if (last.id === undefined || this.classifiedId.get(session) === last.id) return decision
     this.classifiedId.set(session, last.id)
     const timeout = this.config.decisionTimeoutMs.get()
+    this.outcomeSessions.set(last.id, session)
     const result = await this.caller().classify(
       last.text,
       combinedSignal(signal, timeoutMsOf(timeout)),
+      last.id,
     )
     const noticeText = this.caller().classifyNotice(result)
     return noticeText === undefined ? decision : withNotice(decision, noticeText)
@@ -859,10 +968,13 @@ export default class Orchestrator extends Service {
     const report = executorReportOf(state)
     const idle = { gated: false, confidence: undefined, report }
     const caller = this.caller()
+    const outcomeKey = `review:${session.id}`
+    this.outcomeSessions.set(outcomeKey, session)
     const result = await caller.review(
       report,
       state.plan,
       combinedSignal(signal, timeoutMsOf(this.config.decisionTimeoutMs.get())),
+      outcomeKey,
     )
     if (result.kind !== 'ok') return idle
     const confidence = result.confidence
@@ -889,6 +1001,12 @@ export default class Orchestrator extends Service {
       if (hint !== undefined) this.reviewHint.set(session, hint)
       return { gated: false, confidence, report }
     }
+    const gatedPending = this.telemetryPending.get(session)?.review
+    if (gatedPending !== undefined) {
+      this.writeCompare(gatedPending.eventId, session, { site: 'review', gated: true, note: 'gate accepted' })
+      delete this.telemetryPending.get(session)?.review
+    }
+    this.plannerTools.delete(session)
     return { gated: true, confidence, report }
   }
 
@@ -921,9 +1039,11 @@ export default class Orchestrator extends Service {
     // host that re-enters this step would otherwise pay twice.
     if (last.id === undefined || this.goalAskedId.get(session) === last.id) return undefined
     this.goalAskedId.set(session, last.id)
+    this.outcomeSessions.set(last.id, session)
     const result = await this.caller().goal(
       last.text.slice(0, GOAL_CONTEXT_MAX_CHARS),
       combinedSignal(signal, timeoutMsOf(this.config.decisionTimeoutMs.get())),
+      last.id,
     )
     return this.caller().goalHint(result)
   }
@@ -1160,6 +1280,9 @@ export default class Orchestrator extends Service {
           const screening = this.reviewSiteArmed(state)
             ? await this.screenReview(session, agent, state, signal)
             : { gated: false, confidence: undefined, report: '' }
+          // A new planner step starts here: drop tool names from the previous
+          // planner step so review comparison cannot see a stale handoff.
+          this.plannerTools.delete(session)
           this.transition(session, 'planner', 'review', { selection: planner })
           this.adapter.setRole(session, 'planner', this.routesOf(values))
           if (screening.gated) {
@@ -1171,6 +1294,8 @@ export default class Orchestrator extends Service {
           agent.steer(notice(NOTICES.review))
           return
         }
+
+        if (state.role === 'planner') this.compareOnPlannerStop(session, state)
 
         // Planner finished the turn. Two guards run before the completion card,
         // because a reply with no tool call is the loop's ONLY "end of round"
@@ -1285,6 +1410,17 @@ export default class Orchestrator extends Service {
       return plannerDenialReason(exec.name, exec.arguments)
     }
     ctx.on('tools/pre-execute', async (exec, next) => {
+      // Telemetry: remember which tools the planner actually called this step,
+      // so compare uses real names rather than guessing from prose. Never
+      // affects the denial decision or the listener's control flow.
+      try {
+        const session = exec.agent?.session
+        if (session !== undefined && depthOf(session) === 0 && this.state(session).role === 'planner' && exec.name !== undefined) {
+          const tools = this.plannerTools.get(session) ?? new PlannerToolScope()
+          tools.add(exec.name)
+          this.plannerTools.set(session, tools)
+        }
+      } catch { /* a step that is not ready yet has no planner role to record */ }
       const reason = roleDenial(exec)
       if (reason === undefined) return next()
       return { kind: 'deny', reason }
@@ -1408,6 +1544,14 @@ export default class Orchestrator extends Service {
         registerQuotaRpc(connectionCtx, new QuotaService(connectionCtx, fetch, () => this.config.quotaEnabled.get()))
       } catch (error: unknown) {
         ctx.logger.warn('dsh-orchestrator: quota route registration failed: %o', error)
+      }
+      try {
+        registerDecisionStatsRpc(connectionCtx, {
+          readAll: () => this.decisionLog.readAll(),
+          isEnabled: () => this.config.decisionEnabled.get() === true,
+        })
+      } catch (error: unknown) {
+        ctx.logger.warn('dsh-orchestrator: decision stats route registration failed: %o', error)
       }
     })
   }
@@ -1593,6 +1737,7 @@ export default class Orchestrator extends Service {
     this.autoResumedOnce.delete(session)
     this.resumedForQuestions.delete(session)
     this.reviewHint.delete(session)
+    this.plannerTools.delete(session)
     this.pendingUserRole.delete(session)
     const state = this.state(session)
     if (state.role === 'planner' && state.activeCard !== null) {
@@ -1912,6 +2057,8 @@ export default class Orchestrator extends Service {
     this.autoResumedOnce.delete(session)
     this.resumedForQuestions.delete(session)
     this.reviewHint.delete(session)
+    this.plannerTools.delete(session)
+    this.telemetryPending.delete(session)
     this.pendingOff.delete(session)
     this.pendingActivate.delete(session)
     this.pendingCombo.delete(session)
@@ -2052,6 +2199,13 @@ export default class Orchestrator extends Service {
       return { kind: 'error', text: this.recordFailure(session, 'command', error) }
     }
   }
+}
+
+/** What a decision outcome needs to link a later compare. Kept per session, never global. */
+interface TelemetryPending {
+  eventId: string
+  primary?: string | number
+  messageId?: string
 }
 
 type CommandResult = { kind: 'success' | 'error', text: string }

@@ -116,6 +116,8 @@ Only the keys listed in a workspace override change; the rest are inherited. Set
 
 **Decision layer.** The optional decision layer lives on its own **decision** tab: one master switch plus a switch per call site, the backend/model pin and the per-call timeout. It fails open — a missing key, a timeout, an HTTP error or an unusable response all resolve to "no judgement" and the loop keeps its normal behaviour. How the backends and gate mode work is in [docs/internals.md](docs/internals.md).
 
+**Decision telemetry.** While the decision layer is enabled, each call appends one `decision` line to `~/.dsh/orchestrator/decisions.jsonl` (`$DSH_HOME/orchestrator/decisions.jsonl` when `DSH_HOME` is set), and a later `compare` line links back to it with `eventId` once the planner's own verdict is known. Lines carry the site, primary label, confidence, latency, backend/model and ids only — never message text. The **decision** tab shows calls, p50/p95 latency and agreement per site; `decisionLogRetentionDays` (1–30, default 7) controls how long events are kept, swept once a day at startup and before writes. `pnpm decision:report [--days N] [path]` prints the same numbers from the file for offline analysis. With the layer off, nothing is written. Multiple profiles (web / desktop) sharing this file are safe: cleanup compares the file with its first read just before rename and skips the cycle if another process appended in between.
+
 ## Notes
 
 - The planner plans and reviews; it does not run shell commands or write files. It can write long-term memory.

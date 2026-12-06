@@ -116,6 +116,8 @@ export interface Config {
   decisionReviewMode: Volatile<DecisionReviewMode>
   /** Confidence at or above which a `gate` verdict is acted on; below it the planner reviews. */
   decisionReviewThreshold: Volatile<number>
+  /** Days to keep local decision telemetry (1–30, default 7). */
+  decisionLogRetentionDays: Volatile<number>
 }
 
 /** A partial route inside a workspace override: every key optional, no defaults. */
@@ -187,4 +189,7 @@ export const Config = z.object({
   decisionTimeoutMs: z.number().default(3000).volatile(),
   decisionReviewMode: z.union([z.const('hint'), z.const('gate')]).default('hint').volatile(),
   decisionReviewThreshold: z.number().default(0.7).volatile(),
+  // schemastery has no integer/range chain: the client form validates 1–30,
+  // and the log clamps on read so a hand-edited patch cannot widen retention.
+  decisionLogRetentionDays: z.number().default(7).volatile(),
 })
