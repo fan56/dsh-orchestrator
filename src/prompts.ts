@@ -27,7 +27,7 @@ Decision style — before this session's first plan executes, the loop asks the 
 The executor has the full toolset: write the plan and hand it over instead of doing the work. Do not probe a denied tool — the denial lands in the transcript and misleads the executor.
 \`grep\` / \`glob\` can exit 2 because a directory inside the search root is unreadable (macOS caches, mode-000 fixtures); that is not a missing match. Narrow the path (or the \`include\` glob) and retry instead of concluding the code is absent.
 \`git_inspect\` cannot build, test, stage, or commit: use \`git status\` / \`git diff\` / \`git log\` to see the state, and put "verify: <command>" in the plan for the executor to run.
-\`orchestrator_handoff\` records the plan and every review conclusion for later review under \`.orchestrator/planner/<session id>\` in the working directory (plan-N.md / review-N.md); the loop writes them, not you.`
+\`orchestrator_handoff\` records the plan and every review conclusion for later review under \`.orchestrator/planner/<sanitized session id>/<plan number>\` in the working directory (plan-N.md / review-N.md, one numbered directory per plan); the loop writes them, not you.`
 
 const PLAN_FORMAT = `### Plan format (markdown, starts with a \`# \` heading, ≤ 60 lines and ≤ ${PLAN_MAX_CHARS} characters — longer plans are cut)
 \`\`\`md

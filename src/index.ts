@@ -46,7 +46,7 @@ import type {} from '@deepseek-ai/dsh-goal'
 import type { GoalActivation, GoalPhase } from '@deepseek-ai/dsh-goal'
 import { executorDenialReason, plannerDenialReason } from './policy.js'
 import type { PlannerToolContext } from './policy.js'
-import { planFileName, plannerStoreDir, reviewFileName, writePlannerArtifact } from './planner-store.js'
+import { openPlannerPlanDir, planFileName, reviewFileName, writePlannerArtifact } from './planner-store.js'
 import { gitInspectTool } from './git-inspect.js'
 import type { AskUserQuestionAnswerItem, AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
 import type {} from '@deepseek-ai/dsh-skill'
@@ -1298,6 +1298,10 @@ export default class Orchestrator extends Service {
           }
           if (aborted.plan !== null && aborted.reason === 'review') {
             if (!this.values(session, undefined, agent.model.current()).enabled) return
+            // Deliberately NO review-file write here: the planner's final reply
+            // was cut off mid-stream, so there is no verdict to conclude the
+            // round with — `NOTICES.abortedSummary` is a placeholder for the
+            // card, not a review conclusion, and persisting it would forge one.
             this.transition(session, 'planner', 'done', { summary: NOTICES.abortedSummary })
           }
           return
@@ -1360,6 +1364,10 @@ export default class Orchestrator extends Service {
           if (screening.gated) {
             const base = formatSummary(screening.report)
             const summary = `[decision gate: accept ${screening.confidence?.toFixed(2) ?? 'n/a'}]${base === undefined ? '' : `\n${base}`}`
+            // The gate's accept closes the round exactly like a planner-written
+            // done, so it also concludes the round on disk: the verdict over the
+            // executor's FULL report, untruncated (the file is the record).
+            this.persistReviewStore(session, state.reviewRound, `[decision gate: accept ${screening.confidence?.toFixed(2) ?? 'n/a'}]\n${screening.report}`)
             this.transition(session, 'planner', 'done', { summary })
             return
           }
@@ -1427,12 +1435,16 @@ export default class Orchestrator extends Service {
             const executor = routeOf(values.executor)
             if (executor !== undefined) {
               this.autoResumedOnce.add(session)
-              this.transition(session, 'executor', 'handoff', {
+              const event = this.transition(session, 'executor', 'handoff', {
                 plan: state.plan,
                 notes: state.notes,
                 selection: executor,
                 ...(state.planTruncated === true ? { planTruncated: true } : {}),
               })
+              // The resume is a real handoff (a re-plan of the same plan): it
+              // persists through the same store path as a model-driven one, so
+              // the automatic path leaves no numbering gap on disk.
+              this.persistHandoffStore(session, event, state.lastStepText)
               this.adapter.setRole(session, 'executor', this.routesOf(values))
               agent.steer(notice(NOTICES.resume))
               return
@@ -1456,8 +1468,9 @@ export default class Orchestrator extends Service {
           // one-shot answer into the Planner card.
           const summary = formatSummary(state.lastStepText)
           // The accepted round's review conclusion, kept beside the plan it
-          // judged. Direct answers (no plan) have no round to conclude.
-          if (state.plan !== null && summary !== undefined) this.persistReviewStore(session, state.reviewRound, summary)
+          // judged. Direct answers (no plan) have no round to conclude. The
+          // file gets the FULL reply text, not the card's truncated summary.
+          if (state.plan !== null && summary !== undefined) this.persistReviewStore(session, state.reviewRound, state.lastStepText)
           this.transition(session, 'planner', 'done', {
             ...(state.plan === null ? { direct: true as const } : {}),
             ...(summary === undefined ? {} : { summary }),
@@ -1638,8 +1651,11 @@ export default class Orchestrator extends Service {
           throw new Error(this.recordFailure(agent.session, 'handoff', error), { cause: error })
         }
         // After the transition committed: the record mirrors what the executor
-        // actually received, and a failed write never fails the handoff.
-        this.persistHandoffStore(agent.session, event)
+        // actually received, and a failed write never fails the handoff. The
+        // pre-transition `state.lastStepText` rides along because the role
+        // record just cleared it — it is the fallback verdict for a send-back
+        // without notes.
+        this.persistHandoffStore(agent.session, event, state.lastStepText)
         return { reviewRound: event.reviewRound, truncated }
       },
     }), {
@@ -1862,22 +1878,30 @@ export default class Orchestrator extends Service {
 
   /** Append a role transition; counters reset with the event. */
   /**
-   * The planner's working_directory context: the session's sandbox mode from
-   * the host's sandboxPolicy service (a host service, not a peer dep — reached
-   * through a narrow structured lookup, no new dependency), plus any `cd`
-   * target the user already approved. Missing service = restricted.
+   * The session's sandbox mode from the host's sandboxPolicy service (a host
+   * service, not a peer dep — reached through a narrow structured lookup, no
+   * new dependency). A missing or failing service (or an unknown mode) yields
+   * undefined; each caller degrades on its own terms.
    */
-  private plannerCdContext(session: Session): PlannerToolContext {
-    let mode: PlannerToolContext['sandboxMode']
+  private sandboxModeOf(session: Session): PlannerToolContext['sandboxMode'] {
     try {
       const service = (this.ctx as unknown as {
         get(name: string): { resolve?: (req: unknown) => { mode?: unknown } } | undefined
       }).get('sandboxPolicy')
       const resolved = service?.resolve?.({ session })?.mode
       if (resolved === 'read-only' || resolved === 'workspace-write' || resolved === 'danger-full-access') {
-        mode = resolved
+        return resolved
       }
     } catch { /* a missing or failing service degrades to restricted */ }
+    return undefined
+  }
+
+  /**
+   * The planner's working_directory context: the session's sandbox mode, plus
+   * any `cd` target the user already approved. Missing service = restricted.
+   */
+  private plannerCdContext(session: Session): PlannerToolContext {
+    const mode = this.sandboxModeOf(session)
     const cdApproved = this.cdApproved.get(session)
     return { ...(mode === undefined ? {} : { sandboxMode: mode }), ...(cdApproved === undefined ? {} : { cdApproved }) }
   }
@@ -1932,39 +1956,101 @@ export default class Orchestrator extends Service {
     }
   }
 
+  /**
+   * The store directory bound to the session's CURRENT plan, and the sessions
+   * already warned once that a read-only sandbox disables the store.
+   */
+  private readonly plannerPlanDirs = new WeakMap<Session, string>()
+  private readonly plannerStoreWarned = new WeakSet<Session>()
+
+  /**
+   * A read-only sandbox cannot persist anything: skip the store write and warn
+   * once per session (the loop itself is never interrupted). Every other mode
+   * — and a missing sandboxPolicy service — writes as usual.
+   */
+  private plannerStoreBlocked(session: Session): boolean {
+    if (this.sandboxModeOf(session) !== 'read-only') return false
+    if (!this.plannerStoreWarned.has(session)) {
+      this.plannerStoreWarned.add(session)
+      this.ctx.logger.warn('dsh-orchestrator: read-only sandbox — plan/review files are not written for this session')
+    }
+    return true
+  }
+
+  /**
+   * The store directory of the session's current plan, bound in process
+   * memory. A NEW plan (its first handoff) resolves the persist root once
+   * (workingDirectory service → session.header.cwd fallback) and claims the
+   * next `<seq>` subdirectory; the same plan's later handoffs, re-plans and
+   * reviews reuse the binding, so a mid-plan `cd` cannot split one plan's
+   * files across working directories. The binding is not persisted: after a
+   * restart it is gone and the next persist re-resolves, so a plan continued
+   * across a restart continues in a fresh `<seq>` directory (known, accepted
+   * gap — the numbering itself stays restart-safe via the readdir scan).
+   */
+  private plannerPlanDirOf(session: Session, newPlan: boolean): string | undefined {
+    if (!newPlan) {
+      const bound = this.plannerPlanDirs.get(session)
+      if (bound !== undefined) return bound
+    }
+    const cwd = this.plannerStoreCwd(session)
+    if (cwd === undefined) return undefined
+    const opened = openPlannerPlanDir(cwd, String(session.header.id))
+    if (!opened.ok) {
+      this.ctx.logger.warn('dsh-orchestrator: planner store write failed: %s', opened.error)
+      return undefined
+    }
+    this.plannerPlanDirs.set(session, opened.dir)
+    return opened.dir
+  }
+
   /** One best-effort artifact write; a filesystem failure is a warn, never a throw. */
   private writePlannerFile(dir: string, file: string, content: string): void {
-    if (!writePlannerArtifact(dir, file, content)) {
-      this.ctx.logger.warn('dsh-orchestrator: planner store write failed: %s/%s', dir, file)
+    const result = writePlannerArtifact(dir, file, content)
+    if (!result.ok) {
+      this.ctx.logger.warn('dsh-orchestrator: planner store write failed: %s (%s/%s)', result.error, dir, file)
     }
   }
 
   /**
-   * Persist a handoff's artifacts under `<cwd>/.orchestrator/planner/<session>/`:
-   * the plan exactly as handed off (`plan-<round>.md`) and, on a send-back, the
-   * review conclusion that produced it (`review-<round>.md`, the round the
-   * notes judged). Best-effort and fail-open: the handoff itself never notices.
+   * Persist a handoff's artifacts under the plan's store directory
+   * (`<cwd>/.orchestrator/planner/<sanitized session id>/<seq>/`): the plan
+   * exactly as handed off (`plan-<round>.md`) and, on a send-back, the review
+   * conclusion that produced it (`review-<round>.md`, the round the notes
+   * judged). A send-back without `notes` still writes the file — the planner's
+   * last step text (captured before the transition cleared it) stands in, then
+   * '(empty)'. A handoff at round 0 IS a new plan's first handoff (a role
+   * reset zeroes the round only when the plan was cleared): it binds a fresh
+   * `<seq>` directory; every later round of that plan reuses it, including
+   * the Guard-2 automatic resume handoff. Best-effort and fail-open: the
+   * handoff itself never notices.
    */
-  private persistHandoffStore(session: Session, event: RoleEvent): void {
+  private persistHandoffStore(session: Session, event: RoleEvent, lastStepText: string): void {
     try {
-      const cwd = this.plannerStoreCwd(session)
-      if (cwd === undefined) return
-      const dir = plannerStoreDir(cwd, String(session.header.id))
+      if (this.plannerStoreBlocked(session)) return
+      const dir = this.plannerPlanDirOf(session, event.reason === 'handoff' && event.reviewRound === 0)
+      if (dir === undefined) return
       this.writePlannerFile(dir, planFileName(event.reviewRound), event.plan ?? '')
-      if (event.reviewRound > 0 && event.notes !== null) {
-        this.writePlannerFile(dir, reviewFileName(event.reviewRound - 1), event.notes)
+      if (event.reviewRound > 0) {
+        const verdict = event.notes ?? (lastStepText.trim() !== '' ? lastStepText : '(empty)')
+        this.writePlannerFile(dir, reviewFileName(event.reviewRound - 1), verdict)
       }
     } catch (error: unknown) {
       this.ctx.logger.warn('dsh-orchestrator: planner store write failed: %o', error)
     }
   }
 
-  /** Persist the planner's closing review conclusion as `review-<round>.md`. */
-  private persistReviewStore(session: Session, round: number, summary: string): void {
+  /**
+   * Persist the planner's closing review conclusion as `review-<round>.md`.
+   * `content` is the full untruncated text — the file is the record, not a
+   * card, so it keeps what `formatSummary` would cut for display.
+   */
+  private persistReviewStore(session: Session, round: number, content: string): void {
     try {
-      const cwd = this.plannerStoreCwd(session)
-      if (cwd === undefined) return
-      this.writePlannerFile(plannerStoreDir(cwd, String(session.header.id)), reviewFileName(round), summary)
+      if (this.plannerStoreBlocked(session)) return
+      const dir = this.plannerPlanDirOf(session, false)
+      if (dir === undefined) return
+      this.writePlannerFile(dir, reviewFileName(round), content)
     } catch (error: unknown) {
       this.ctx.logger.warn('dsh-orchestrator: planner store write failed: %o', error)
     }
