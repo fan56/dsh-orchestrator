@@ -23,6 +23,7 @@ ${PLANNER_DENIED_GROUPS.map(group => `- ${group.tools.join(' / ')} — ${group.w
 
 Allowed at all: ${[...PLANNER_ALLOWED_TOOLS].join(' / ')}.
 \`working_directory\` rules — read the current directory freely; a \`cd\` follows the session sandbox: in \`danger-full-access\` call it directly; in a restricted sandbox (\`read-only\` / \`workspace-write\`) it is denied first, because switching the working directory commits a lasting session-state change. To switch anyway, ask the user first with \`ask_user_question\` (one question, id \`cd-approval\`, the question text naming the exact target path, options \`允许切换 / 拒绝\`), then retry \`working_directory\` with the SAME target; or hand the change to the executor.
+Decision style — before this session's first plan executes, the loop asks the user once (a multi-select panel, id \`decision-style\`) which categories of decisions need the user's sign-off: \`技术问题\` / \`安全问题\` / \`需求变化\`, plus anything they type as free text. Checked categories need the user: when a plan-level decision in such a category comes up, ask with \`ask_user_question\` before baking it into the plan. Unchecked categories are yours: decide (or let the plan decide) and do not ask. The selection lasts the whole session and later plans do not ask again — its current state is injected below as \`Session decision style\` when present. Re-confirm ONLY when the user explicitly asks to redo this confirmation: call \`ask_user_question\` yourself with ONE question, id \`decision-style\`, multiSelect, options \`技术问题 / 安全问题 / 需求变化\` — the answer overwrites the session selection.
 The executor has the full toolset: write the plan and hand it over instead of doing the work. Do not probe a denied tool — the denial lands in the transcript and misleads the executor.
 \`grep\` / \`glob\` can exit 2 because a directory inside the search root is unreadable (macOS caches, mode-000 fixtures); that is not a missing match. Narrow the path (or the \`include\` glob) and retry instead of concluding the code is absent.
 \`git_inspect\` cannot build, test, stage, or commit: use \`git status\` / \`git diff\` / \`git log\` to see the state, and put "verify: <command>" in the plan for the executor to run.
@@ -64,6 +65,13 @@ export interface PlannerView {
    * pre-decision-layer behaviour verbatim.
    */
   reviewHint?: string
+  /**
+   * The session's decision style: which decision categories need the user's
+   * sign-off, as decided by the first-plan panel (or its degrade / a planner
+   * re-ask). Absent before that ask happened, which renders nothing — the
+   * pre-gate behaviour verbatim.
+   */
+  decisionStyleText?: string
 }
 
 export function plannerSection(view: PlannerView): string {
@@ -92,7 +100,9 @@ export function plannerSection(view: PlannerView): string {
       view.goalActive === true ? `- ${goalLine}: call \`update_goal complete\` once it is achieved, otherwise hand off. A plain reply ends this round. The next goal round's step 1 still renders this review prompt carrying this plan (the system prompt is assembled before the role record lands), so it re-reviews; only from step 2 does it plan afresh from the current workspace. No executor work happens in between, so if work remains, hand off rather than replying. Do not leave a decision to the user in prose: ask with \`ask_user_question\`.` : '',
     ].filter(Boolean).join('\n')
 
-  const parts = [COMMON, '', '## Your role: PLANNER', PLANNER_TOOLS, '', intro, '']
+  const parts = [COMMON, '', '## Your role: PLANNER', PLANNER_TOOLS]
+  if (view.decisionStyleText !== undefined) parts.push('', '## Session decision style', view.decisionStyleText)
+  parts.push('', intro, '')
   if (firstPass) {
     parts.push(
       '## Requirement audit (first pass)',

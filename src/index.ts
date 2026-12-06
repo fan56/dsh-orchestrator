@@ -85,6 +85,8 @@ import {
 } from './skills.js'
 import type { LlmCatalog, WizardValues } from './wizard.js'
 import { modelQuestions, opsFromAnswers, parseRoutePick, pick, routeQuestions } from './wizard.js'
+import { decisionStyleQuestion, decisionStyleText, decisionStyleUnanswered, styleFromAnswers } from './decision-style.js'
+import type { DecisionStyle } from './decision-style.js'
 
 export { COMBO_PREFIX, Config, DEFAULT_COMBO } from './config.js'
 export type { ComboConfig, Config as OrchestratorConfig } from './config.js'
@@ -673,6 +675,15 @@ export default class Orchestrator extends Service {
   private readonly cdApproved = new WeakMap<Session, string>()
   /** The `cd` target awaiting the user's approval, matched by the ask question text. */
   private readonly pendingCdPath = new WeakMap<Session, string>()
+  /**
+   * Decision style per session (plan-execution gate): which categories of
+   * decisions need the user's sign-off, asked once before the session's first
+   * plan executes. Plugin-memory only — a WeakMap keyed by the live Session,
+   * so it dies with the session and is never persisted; a new session starts
+   * unasked and gets the panel again. Written by the first-plan panel, the
+   * no-response degrade, and the planner's `decision-style` re-ask (overwrite).
+   */
+  private readonly decisionStyle = new WeakMap<Session, DecisionStyle>()
 
   /**
    * Transport override for the decision layer. Undefined in production (the
@@ -1160,6 +1171,9 @@ export default class Orchestrator extends Service {
         // goal hint, so the deferred-transition branch must consume it too.
         const reviewHint = this.reviewHint.get(session)
         this.reviewHint.delete(session)
+        // The session's decision style (which categories need the user's
+        // sign-off), rendered only once the first-plan ask happened.
+        const styleText = decisionStyleText(this.decisionStyle.get(session))
         const pending = this.pendingUserRole.get(session)
         if (pending !== undefined) {
           return plannerSection({
@@ -1169,6 +1183,7 @@ export default class Orchestrator extends Service {
             interrupted: pending.prev === 'executor',
             planTruncated: false,
             ...(reviewHint === undefined ? {} : { reviewHint }),
+            ...(styleText === '' ? {} : { decisionStyleText: styleText }),
           })
         }
         const state = this.state(session)
@@ -1181,6 +1196,7 @@ export default class Orchestrator extends Service {
             planTruncated: state.planTruncated === true,
             goalActive: this.goalViewOf(context.agent)?.phase === 'active',
             ...(reviewHint === undefined ? {} : { reviewHint }),
+            ...(styleText === '' ? {} : { decisionStyleText: styleText }),
           })
         }
         if (state.role === 'executor' && state.plan !== null) {
@@ -1526,6 +1542,26 @@ export default class Orchestrator extends Service {
       } catch { /* telemetry-grade; never affects the tool outcome */ }
     })
 
+    // Decision style re-ask: when the planner's own ask_user_question carries
+    // the prescribed "decision-style" question (the planner prompt only tells
+    // it to re-ask on an explicit user request), the answer overwrites the
+    // session's selection — the same question id the first-plan panel uses.
+    // Best-effort and self-contained, exactly like the cd-approval watcher.
+    ctx.on('tools/result', (exec, result) => {
+      try {
+        const session = exec.agent?.session
+        if (session === undefined || depthOf(session) !== 0) return
+        const role = this.stepRole.get(session) ?? this.state(session).role
+        if (role !== 'planner' || exec.name !== 'ask_user_question') return
+        const value = (result as { value?: unknown }).value
+        if (typeof value !== 'object' || value === null) return
+        const answers = (value as Record<string, unknown>)['answers']
+        if (!Array.isArray(answers)) return
+        const style = styleFromAnswers(answers as AskUserQuestionAnswerItem[])
+        if (style !== undefined) this.decisionStyle.set(session, style)
+      } catch { /* telemetry-grade; never affects the tool outcome */ }
+    })
+
     ctx.tools.register(defineTool({
       name: HANDOFF,
       description: HANDOFF_DESCRIPTION,
@@ -1578,6 +1614,13 @@ export default class Orchestrator extends Service {
         }
         const truncated = plan.length > PLAN_MAX_CHARS
         const notes = args.notes?.trim() || null
+        // Decision style: before the session's FIRST plan executes, ask the user
+        // once which decision categories need their sign-off (multi-select,
+        // fail-open). Later plans and send-backs never re-ask. The style is
+        // recorded before the transition below commits the plan to the executor.
+        if (state.reviewRound === 0) {
+          await this.askDecisionStyleOnce(agent.session, agent, exec.signal)
+        }
         let event: RoleEvent
         try {
           event = this.transition(agent.session, 'executor', 'handoff', {
@@ -1855,6 +1898,38 @@ export default class Orchestrator extends Service {
     } catch { /* a missing or failing service degrades to the session header */ }
     const cwd = session.header.cwd
     return typeof cwd === 'string' && cwd !== '' ? cwd : undefined
+  }
+
+  /**
+   * Decision style (plan-execution gate): the session's first plan-execution
+   * asks the user once — one multi-select panel — which categories of decisions
+   * need their sign-off. Fail-open by design: a missing question UI, an error,
+   * a timeout or an abort records the unanswered style (every category stays
+   * agent-decided) and the handoff proceeds; the flow is never interrupted.
+   * At most one panel per session: any recorded style (answered or degraded)
+   * short-circuits the ask; the planner's `decision-style` re-ask is the only
+   * overwrite path.
+   */
+  private async askDecisionStyleOnce(session: Session, agent: Agent, signal: AbortSignal | undefined): Promise<void> {
+    if (this.decisionStyle.has(session)) return
+    const ask = this.ctx.get('userQuestions')
+    if (ask === undefined) {
+      this.decisionStyle.set(session, decisionStyleUnanswered())
+      return
+    }
+    try {
+      const answer = await ask.ask({
+        questions: [decisionStyleQuestion()],
+        agent,
+        ...(signal === undefined ? {} : { signal }),
+      })
+      this.decisionStyle.set(session, styleFromAnswers(answer.answers) ?? decisionStyleUnanswered())
+    } catch (error: unknown) {
+      // No response (cancel / abort / UI failure) = per the contract the agent
+      // decides everything itself; record the degrade so later plans do not re-ask.
+      this.ctx.logger.warn('dsh-orchestrator: decision-style ask got no answer (%s); every category stays agent-decided', error instanceof Error ? error.message : String(error))
+      this.decisionStyle.set(session, decisionStyleUnanswered())
+    }
   }
 
   /** One best-effort artifact write; a filesystem failure is a warn, never a throw. */
