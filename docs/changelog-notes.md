@@ -4,6 +4,16 @@ Release notes that used to live in the README. For everything before 0.5.2, see 
 
 发布说明曾放在 README 里，现在搬到这里。0.5.2 之前的版本见 git 历史与 GitHub Releases。每个版本的中文原文紧跟在英文之后。
 
+## What changed in 0.7.1
+
+- **The dock chip, phase cards and final card now show the model's display name.** Instead of the raw id (`glm-5.3-flash`), each label uses the display name from the model catalog (`GLM-5.3-Flash`) when the current model resolves there; the ` · effort` suffix is kept exactly as before. When the catalog has no entry — or has not loaded yet — the raw id is shown, so the label never goes blank. The mouse tooltip (`title`) now shows `provider/model` (e.g. `zai/glm-5.3-flash`) instead of repeating the id twice in the body.
+- **README rewritten for users.** The internals, changelog and CI/release notes moved to `docs/`, leaving the README focused on installing, configuring and using the plugin.
+
+## 0.7.1 变更（中文）
+
+- **dock 芯片、阶段卡与完成卡改为显示模型名。** 不再显示裸 id（`glm-5.3-flash`）：当前模型在 catalog 中有条目时显示其显示名（如 `GLM-5.3-Flash`），` · effort` 后缀原样保留；catalog 没有该条目或尚未加载时回退到裸 id，标签不会空白。鼠标悬停的 `title` 现在显示 `provider/model`（如 `zai/glm-5.3-flash`），不再在正文里重复两遍 id。
+- **README 面向用户重写。** 内部原理、变更日志与 CI/发布说明搬到 `docs/`，README 只讲安装、配置与使用。
+
 ## What changed in 0.7.0
 
 - **A decision layer (optional, off by default).** Three call sites can ask a *decision model* — Jev or Gemini Decisions — for a fast, bounded judgement: classify the incoming user turn, pre-screen the executor's report before the planner reviews it, and suggest whether a task needs a session goal. Each site has its own switch; with all of them off the plugin makes zero outbound calls and behaves exactly as 0.6.0 did.
