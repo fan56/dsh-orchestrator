@@ -36,6 +36,9 @@ interface Mod {
     diffOps: (accepted: Draft, next: Draft) => { op: string, path: string[], value: unknown }[]
     effortIds: (model: unknown) => string[]
     modelOf: (groups: unknown, provider: string, model: string) => unknown
+    displayNameOf: (groups: unknown, provider: string, model: string) => string
+    modelLabelOf: (groups: unknown, provider: string, label: string) => { label: string, title: string }
+    selectionProviderOf: (data: unknown) => string
     dictionaries: Record<string, Record<string, string>>
     planSteps: (plan: unknown) => { no: number, text: string }[]
     stepChips: (plan: unknown) => { no: number, text: string }[]
@@ -98,6 +101,7 @@ interface Mod {
     dockGaugeIcon: (pct: number, size?: number) => unknown
     OrchestratorDock: (props: Record<string, unknown>) => unknown
     QUOTA_API_PATH: string
+    catalogStoreOf?: () => { refresh: () => Promise<void>, snapshot: () => unknown }
     DECISION_BACKENDS: readonly string[]
     DECISION_KEYS: readonly string[]
   }
@@ -235,7 +239,7 @@ function loadClient(opts: { MarkdownText?: unknown } = {}): { mod: Mod, id: stri
 }
 
 /** A context whose every effect runs immediately and whose registrations are recorded. */
-function fakeContext(services: { configForms?: { get: (entryId: string) => unknown }, uiConversation?: boolean, catalogGroups?: unknown[], catalogDefault?: unknown, quotaResult?: unknown } = {}) {
+function fakeContext(services: { configForms?: { get: (entryId: string) => unknown }, uiConversation?: boolean, catalogGroups?: unknown[], catalogGroupsRef?: { current: unknown[] }, catalogDefault?: unknown, quotaResult?: unknown } = {}) {
   const registrations: { options: Record<string, unknown>, Component: unknown }[] = []
   const injects: string[] = []
   const locales: string[] = []
@@ -276,7 +280,7 @@ function fakeContext(services: { configForms?: { get: (entryId: string) => unkno
         modelCatalog: async () => ({
           ok: true,
           value: {
-            groups: services.catalogGroups ?? [],
+            groups: services.catalogGroupsRef?.current ?? services.catalogGroups ?? [],
             ...(services.catalogDefault === undefined ? {} : { default: services.catalogDefault }),
             failures: [],
           },
@@ -618,6 +622,32 @@ describe('catalog helpers', () => {
     assert.equal((__test.modelOf(groups, 'p', 'm') as { id: string }).id, 'm')
     assert.equal(__test.modelOf(groups, 'p', 'missing'), undefined)
     assert.equal(__test.modelOf(undefined, 'p', 'm'), undefined)
+  })
+
+  it('resolves a display name, falling back to the raw id (A1 / A5)', () => {
+    assert.equal(__test.displayNameOf(groups, 'p', 'm'), 'M')
+    assert.equal(__test.displayNameOf(groups, 'p', 'missing'), 'missing')
+    assert.equal(__test.displayNameOf(groups, 'other', 'm'), 'm')
+    // Empty/missing name, absent provider/model, and non-array groups all fall back.
+    assert.equal(__test.displayNameOf([{ id: 'p', models: [{ id: 'm', name: '' }] }], 'p', 'm'), 'm')
+    assert.equal(__test.displayNameOf([{ id: 'p', models: [{ id: 'm' }] }], 'p', 'm'), 'm')
+    assert.equal(__test.displayNameOf(undefined, 'p', 'm'), 'm')
+    assert.equal(__test.displayNameOf('not-an-array', 'p', 'm'), 'm')
+    assert.equal(__test.displayNameOf(groups, '', 'm'), 'm')
+  })
+
+  it('maps a frozen id · effort label to display name + provider/id title', () => {
+    assert.deepEqual(__test.modelLabelOf(groups, 'p', 'm'), { label: 'M', title: 'p/m' })
+    assert.deepEqual(__test.modelLabelOf(groups, 'p', 'm · high'), { label: 'M · high', title: 'p/m' })
+    assert.deepEqual(__test.modelLabelOf(groups, '', 'm'), { label: 'm', title: 'm' }, 'no provider means no catalog lookup; id stays raw')
+    assert.deepEqual(__test.modelLabelOf(groups, 'p', 'unknown · low'), { label: 'unknown · low', title: 'p/unknown' })
+    assert.deepEqual(__test.modelLabelOf(groups, 'p', ''), { label: '', title: '' })
+  })
+
+  it('reads the provider from a role selection, tolerating older logs', () => {
+    assert.equal(__test.selectionProviderOf({ selection: { provider: 'p', model: 'm' } }), 'p')
+    assert.equal(__test.selectionProviderOf({ selection: { model: 'm' } }), '')
+    assert.equal(__test.selectionProviderOf(null), '')
   })
 
   it('treats a route as ready only with provider, model and no self-reference', () => {
@@ -1374,6 +1404,14 @@ describe('transcript phase cards timeline', () => {
     const opened = pDef.start({}, { id: '10', role: 'start', event: openEv, location: { kind: 'session' } })
     assert.equal(opened.closed, false)
     assert.equal(opened.model, 'strong')
+    assert.equal(opened.provider, '', 'older logs without selection.provider fold to empty string')
+
+    const withProvider = roleEvent({
+      seq: 11,
+      data: { role: 'planner', prev: null, reason: 'user', reviewRound: 0, plan: null, notes: null, selection: { provider: 'zai-cn-coding-customer', model: 'glm-5.4' } },
+    })
+    const providerState = pDef.start({}, { id: '11', role: 'start', event: withProvider, location: { kind: 'session' } })
+    assert.equal(providerState.provider, 'zai-cn-coding-customer', 'timeline state carries the provider id for render-time name lookup')
 
     const closeEv = roleEvent({
       seq: 42,
@@ -1386,6 +1424,10 @@ describe('transcript phase cards timeline', () => {
         closedCard: plannerCardSnapshot({ openSeq: 10 }),
       },
     })
+    // update() spreads context.state, so provider survives the close transition.
+    const carried = pDef.update({ state: providerState }, { id: '11', role: 'end', event: closeEv, location: { kind: 'session' } })!
+    assert.equal(carried.provider, 'zai-cn-coding-customer')
+
     const closed = pDef.update({ state: opened }, { id: '10', role: 'end', event: closeEv, location: { kind: 'session' } })!
     assert.equal(closed.closed, true)
     assert.equal(closed.closedReason, 'handoff')
@@ -1566,9 +1608,11 @@ describe('the dock displays whole-session state and phase cards live in the tran
     assert.ok(textJoined.includes('dockTotalSteps{"steps":"9"}'))
     assert.ok(textJoined.includes('glm-5.3-flash'))
     assert.ok(textJoined.includes('high'))
-    assert.equal(propsOf(runningDock.element, 'dsh-orc-modelWrap')[0]?.title, 'glm-5.3-flash')
+    assert.equal(propsOf(runningDock.element, 'dsh-orc-modelWrap')[0]?.title, 'glm-5.3-flash', 'no provider -> tooltip stays the raw id')
     assert.equal(propsOf(runningDock.element, 'dsh-orc-modelTip')[0]?.role, 'tooltip')
-    assert.equal(textsOf(runningDock.element).filter(x => x === 'glm-5.3-flash').length, 2, 'rendered in both truncated label and tooltip')
+    // The visible chip now carries ` · effort`; the tooltip keeps the bare id.
+    assert.ok(textsOf(runningDock.element).filter(x => x === 'glm-5.3-flash · high').length >= 1, 'chip renders display name + effort suffix')
+    assert.equal(textsOf(runningDock.element).filter(x => x === 'glm-5.3-flash').length, 1, 'raw id appears once, in the tooltip')
     assert.equal(barProps?.['aria-expanded'], undefined, 'single-line dock bar must not be expandable')
     assert.equal(runningDock.classes.includes('dsh-orc-chevron'), false)
     assert.equal(runningDock.classes.includes('dsh-orc-panel'), false)
@@ -3006,5 +3050,135 @@ describe('settings autosave', () => {
     assert.equal(calls.length, 2, 'the queued change commits once the first settles')
     assert.ok(calls[1].ops.some(op => op.path.join('.') === 'quotaEnabled' && op.value === true))
     assert.equal(calls[1].ops.some(op => op.path.join('.') === 'enabled'), false, 'the queued write builds on the settled value')
+  })
+})
+
+/** Text of the FIRST element with a given className, read from its children. */
+function firstClassText(node: unknown, className: string): string {
+  const expanded = expandNode(node) as FakeElement
+  if (!expanded || !Array.isArray(expanded.children)) return ''
+  if (expanded.props?.className === className) return textsOf(expanded).join('')
+  for (const child of expanded.children) {
+    const text = firstClassText(child, className)
+    if (text !== '') return text
+  }
+  return ''
+}
+
+/** A module instance whose catalog store has been populated by `apply`. */
+async function loadedWithCatalog(catalogGroups: unknown[]) {
+  const loaded = loadClient()
+  const { ctx, registrations } = fakeContext({ catalogGroups })
+  loaded.mod.apply(ctx)
+  // `apply` fires catalogStore.refresh() fire-and-forget: wait for the async
+  // modelCatalog() promise chain to publish before rendering.
+  await new Promise(resolve => setImmediate(resolve))
+  await new Promise(resolve => setImmediate(resolve))
+  return { ...loaded, registrations }
+}
+
+describe('catalog-driven model display names', () => {
+  const tr: Translate = (key, params) => key + JSON.stringify(params ?? {})
+  const nameGroups = [
+    { id: 'zai-cn-coding-customer', models: [{ id: 'glm-5.4', name: 'GLM-5.4-512k' }] },
+    { id: 'opencode-go-chat', models: [{ id: 'hy4-flash', name: 'Hy4 flash' }] },
+  ]
+  const selection = { provider: 'zai-cn-coding-customer', model: 'glm-5.4', reasoningEffort: 'max' }
+  const dashView = {
+    role: 'planner', reason: 'user', plan: null, reviewRound: 0,
+    executorSteps: 0, turnSteps: 0, sessionSteps: 0, running: false,
+    consecutiveFailures: 0, switches: 0, selection,
+    activity: { toolCalls: 0, toolFailures: 0, reasoningBlocks: 0, byTool: {} },
+    sessionActivity: { toolCalls: 0, toolFailures: 0, reasoningBlocks: 0, byTool: {} },
+    sessionTodos: [], activeCard: null,
+  }
+
+  it('dock chip shows display name; title and tooltip show provider/model (A2)', async () => {
+    const loaded = await loadedWithCatalog(nameGroups)
+    resetFakeState()
+    const dock = loaded.registrations.find(entry => entry.options.name === 'conversation.input.dock')
+    const el = renderWithState(() => (dock?.Component as (props: unknown) => unknown)({
+      t: tr,
+      useProjection: () => dashView,
+      useSession: (selector: (s: { running: boolean }) => unknown) => selector({ running: false }),
+    }))
+    assert.equal(firstClassText(el, 'dsh-orc-model'), 'GLM-5.4-512k · max')
+    const wrap = propsOf(el, 'dsh-orc-modelWrap')[0]
+    assert.equal(wrap?.title, 'zai-cn-coding-customer/glm-5.4')
+    assert.equal(firstClassText(el, 'dsh-orc-modelTip'), 'zai-cn-coding-customer/glm-5.4')
+  })
+
+  it('phase card head shows display name; title shows provider/model (A3)', async () => {
+    const loaded = await loadedWithCatalog(nameGroups)
+    resetFakeState()
+    const data = {
+      seq: 1, time: 1_700_000_000_000, closeTime: null,
+      role: 'planner', prev: null, reason: 'user', reviewRound: 0,
+      plan: '', model: 'glm-5.4 · max', provider: 'zai-cn-coding-customer',
+      closed: false, closedReason: '', closedCard: null, phase: null, phaseSteps: null,
+    }
+    const el = renderWithState(() => loaded.mod.__test.OrchestratorPhaseCard({ t: tr, node: { data } }))
+    const modelSpan = propsOf(el, 'dsh-orc-cardModel')[0]
+    assert.equal(firstClassText(el, 'dsh-orc-cardModel'), 'GLM-5.4-512k · max')
+    assert.equal(modelSpan?.title, 'zai-cn-coding-customer/glm-5.4')
+  })
+
+  it('final reply card uses the same display name + title (added site)', async () => {
+    const loaded = await loadedWithCatalog(nameGroups)
+    resetFakeState()
+    const data = {
+      seq: 2, time: 1_700_000_000_000, role: 'final', reason: 'done', direct: true,
+      reviewRound: 0, model: 'glm-5.4', provider: 'zai-cn-coding-customer',
+      summary: 'done', phase: null, phaseSteps: null,
+    }
+    const el = renderWithState(() => loaded.mod.__test.FinalReplyCard({ t: tr, node: { data } }))
+    const modelSpan = propsOf(el, 'dsh-orc-cardModel')[0]
+    assert.equal(firstClassText(el, 'dsh-orc-cardModel'), 'GLM-5.4-512k')
+    assert.equal(modelSpan?.title, 'zai-cn-coding-customer/glm-5.4')
+  })
+
+  it('falls back to the raw id when the catalog has no such model, never blank (A5)', async () => {
+    const loaded = await loadedWithCatalog([{ id: 'other', models: [{ id: 'else', name: 'Else' }] }])
+    resetFakeState()
+    const dock = loaded.registrations.find(entry => entry.options.name === 'conversation.input.dock')
+    const el = renderWithState(() => (dock?.Component as (props: unknown) => unknown)({
+      t: tr,
+      useProjection: () => dashView,
+      useSession: (selector: (s: { running: boolean }) => unknown) => selector({ running: false }),
+    }))
+    const chip = propsOf(el, 'dsh-orc-model')[0]
+    assert.equal(firstClassText(el, 'dsh-orc-model'), 'glm-5.4 · max')
+    assert.notEqual(firstClassText(el, 'dsh-orc-model'), '')
+    const wrap = propsOf(el, 'dsh-orc-modelWrap')[0]
+    assert.equal(wrap?.title, 'zai-cn-coding-customer/glm-5.4')
+    assert.equal(firstClassText(el, 'dsh-orc-modelTip'), 'zai-cn-coding-customer/glm-5.4')
+  })
+
+  it('refreshes the card text when the catalog arrives after first render', async () => {
+    const loaded = loadClient()
+    const groupsRef = { current: [] as unknown[] }
+    const { ctx } = fakeContext({ catalogGroupsRef: groupsRef })
+    loaded.mod.apply(ctx)
+    await new Promise(resolve => setImmediate(resolve))
+    await new Promise(resolve => setImmediate(resolve))
+    const data = {
+      seq: 3, time: 1_700_000_000_000, closeTime: null,
+      role: 'planner', prev: null, reason: 'user', reviewRound: 0,
+      plan: '', model: 'glm-5.4', provider: 'zai-cn-coding-customer',
+      closed: false, closedReason: '', closedCard: null, phase: null, phaseSteps: null,
+    }
+    resetFakeState()
+    const before = renderWithState(() => loaded.mod.__test.OrchestratorPhaseCard({ t: tr, node: { data } }))
+    assert.equal(firstClassText(before, 'dsh-orc-cardModel'), 'glm-5.4', 'empty catalog -> raw id')
+
+    // Drive the SAME store the card subscribed to: mutate what its loader
+    // returns, then refresh. The subscribe callback updates the card's state;
+    // a fresh render (same hook slots) must now show the display name.
+    groupsRef.current = nameGroups
+    const store = (loaded.mod.__test as { catalogStoreOf?: () => { refresh: () => Promise<void> } }).catalogStoreOf?.()
+    assert.ok(store, 'catalog store exposed for subscription test')
+    await store!.refresh()
+    const after = renderWithState(() => loaded.mod.__test.OrchestratorPhaseCard({ t: tr, node: { data } }))
+    assert.equal(firstClassText(after, 'dsh-orc-cardModel'), 'GLM-5.4-512k', 'late catalog -> display name without changing timeline state')
   })
 })

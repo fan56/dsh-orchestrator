@@ -796,6 +796,16 @@ window.__ModuleLoader__.load({
       return entry
     }
 
+    /**
+     * Display name of an exact route, falling back to the raw id. Same口径 as
+     * the settings picker (`m.name || m.id`): a model the catalog has not
+     * loaded, no longer lists, or never knew still renders as its id, never blank.
+     */
+    function displayNameOf(groups, provider, model) {
+      const entry = modelOf(groups, provider, model)
+      return entry && typeof entry.name === 'string' && entry.name !== '' ? entry.name : model
+    }
+
     // ---------------------------------------------------------------- catalog store
 
     /**
@@ -2148,6 +2158,28 @@ window.__ModuleLoader__.load({
         : ''
     }
 
+    /** The role record's provider id, `''` when the record carries none (older logs). */
+    function selectionProviderOf(data) {
+      const selection = data && data.selection !== null && typeof data.selection === 'object' ? data.selection : {}
+      return typeof selection.provider === 'string' ? selection.provider : ''
+    }
+
+    /**
+     * Resolve a frozen `id · effort` timeline label into a display name +
+     * `provider/id` hover title. The id segment stays raw in the title; only
+     * the visible text uses the catalog display name. ` · effort` is preserved.
+     */
+    function modelLabelOf(groups, provider, label) {
+      if (typeof label !== 'string' || label === '') return { label: '', title: '' }
+      const separator = label.indexOf(' · ')
+      const id = separator === -1 ? label : label.slice(0, separator)
+      const suffix = separator === -1 ? '' : label.slice(separator)
+      return {
+        label: displayNameOf(groups, provider, id) + suffix,
+        title: provider === '' ? id : `${provider}/${id}`,
+      }
+    }
+
     function markdownLabelsOf(t) {
       return {
         code: {
@@ -2243,6 +2275,7 @@ window.__ModuleLoader__.load({
             reviewRound: Number.isInteger(data.reviewRound) ? data.reviewRound : 0,
             plan: typeof data.plan === 'string' ? data.plan : '',
             model: selectionModelOf(data),
+            provider: selectionProviderOf(data),
             closed: false,
             closedReason: '',
             closedDirect: false,
@@ -2351,6 +2384,7 @@ window.__ModuleLoader__.load({
           direct: data.direct === true,
           reviewRound: Number.isInteger(data.reviewRound) ? data.reviewRound : 0,
           model: selectionModelOf(data),
+          provider: selectionProviderOf(data),
           summary: typeof data.summary === 'string' ? data.summary : '',
           phase: phaseOf(data),
           phaseSteps: Number.isInteger(data.phaseSteps) && data.phaseSteps >= 0 ? data.phaseSteps : null,
@@ -2481,6 +2515,14 @@ window.__ModuleLoader__.load({
       const [openReplies, setOpenReplies] = useState({})
       const [showAllReplies, setShowAllReplies] = useState(false)
       const [showReport, setShowReport] = useState(false)
+      // Same catalog as the settings picker; the model name is resolved at
+      // render time so a catalog that loads after the timeline state froze
+      // still upgrades the card text. `catalogStore` may be null (tests,
+      // surfaces without `apply`), in which case the raw id shows through.
+      const [catalog, setCatalog] = useState(() => (catalogStore !== null ? catalogStore.snapshot() : { status: 'idle', groups: [], default: null, error: null }))
+      useEffect(() => (catalogStore === null
+        ? undefined
+        : catalogStore.subscribe(() => { setCatalog(catalogStore.snapshot()) })), [])
       const node = props.node
       const data = node && node.data ? node.data : {}
       const role = data.role === 'executor' ? 'executor' : 'planner'
@@ -2491,7 +2533,9 @@ window.__ModuleLoader__.load({
         : (liveCard && (liveCard.openSeq === null || liveCard.openSeq === data.seq) ? liveCard : cardOf(data.closedCard))
 
       const metaParts = []
-      if (typeof data.model === 'string' && data.model !== '') metaParts.push(data.model)
+      const modelLabel = modelLabelOf(catalog && catalog.groups, typeof data.provider === 'string' ? data.provider : '', data.model)
+      const modelTitle = modelLabel.title
+      if (modelLabel.label !== '') metaParts.push(modelLabel.label)
       if ((data.reviewRound ?? 0) > 0 || role === 'executor') {
         metaParts.push(t('reviewRound', { round: String(data.reviewRound ?? 0) }))
       }
@@ -2612,8 +2656,8 @@ window.__ModuleLoader__.load({
         h('div', { className: 'dsh-orc-cardMeta' },
           ...metaParts.map((part, idx) => h('span', {
             key: `m${idx}`,
-            className: idx === 0 && data.model ? 'dsh-orc-cardModel' : undefined,
-            title: idx === 0 && data.model ? part : undefined,
+            className: idx === 0 && modelLabel.label ? 'dsh-orc-cardModel' : undefined,
+            title: idx === 0 ? modelTitle : undefined,
           }, part)))),
       hasBody
         ? h('div', { className: 'dsh-orc-cardBody' },
@@ -2688,7 +2732,10 @@ window.__ModuleLoader__.load({
       const phase = phaseOf(data)
       const direct = data.direct === true
       const metaParts = []
-      if (typeof data.model === 'string' && data.model !== '') metaParts.push(data.model)
+      const finalCatalog = catalogStore !== null ? catalogStore.snapshot() : null
+      const modelLabel = modelLabelOf(finalCatalog && finalCatalog.groups, typeof data.provider === 'string' ? data.provider : '', data.model)
+      const modelTitle = modelLabel.title
+      if (modelLabel.label !== '') metaParts.push(modelLabel.label)
       if (!direct && Number.isInteger(data.reviewRound)) metaParts.push(t('reviewRound', { round: String(data.reviewRound) }))
       const clock = clockOf(data.time)
       if (clock !== '') metaParts.push(clock)
@@ -2710,8 +2757,8 @@ window.__ModuleLoader__.load({
         h('div', { className: 'dsh-orc-cardMeta' },
           ...metaParts.map((part, idx) => h('span', {
             key: `fm${idx}`,
-            className: idx === 0 && data.model ? 'dsh-orc-cardModel' : undefined,
-            title: idx === 0 && data.model ? part : undefined,
+            className: idx === 0 && modelLabel.label ? 'dsh-orc-cardModel' : undefined,
+            title: idx === 0 ? modelTitle : undefined,
           }, part)))),
       h('div', { className: 'dsh-orc-finalBody' },
         h(CardMarkdown, { text: summaryText, variant: 'body', t }),
@@ -3191,6 +3238,14 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
         if (!stableForm || typeof stableForm.subscribe !== 'function') return undefined
         return stableForm.subscribe(() => { forceDockTick(stableForm.getSnapshot()) })
       }, [stableForm])
+      // Model display names come from the live catalog (same store the picker
+      // uses), not from the frozen role record. Subscribing here makes the chip
+      // name refresh when the catalog loads or the route list changes; the
+      // underlying id in `raw.selection` stays untouched.
+      const [catalog, setCatalog] = useState(() => (catalogStore !== null ? catalogStore.snapshot() : { status: 'idle', groups: [], default: null, error: null }))
+      useEffect(() => (catalogStore === null
+        ? undefined
+        : catalogStore.subscribe(() => { setCatalog(catalogStore.snapshot()) })), [])
       const quotaEnabled = (() => {
         try {
           const snapshot = formState
@@ -3233,6 +3288,9 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
       const { model, effort } = selectionPartsOf(raw.selection)
       const thinkText = effort !== '' ? effort : t('dockThinkDefault')
       const providerOfSelection = raw.selection && typeof raw.selection.provider === 'string' ? raw.selection.provider : ''
+      const displayName = displayNameOf(catalog && catalog.groups, providerOfSelection, model)
+      const chipLabel = displayName === '' ? model : displayName + (effort === '' ? '' : ` · ${effort}`)
+      const routeLabel = model === '' ? '' : (providerOfSelection === '' ? model : `${providerOfSelection}/${model}`)
 
       const runIndicator = isRunning
         ? h('span', { className: 'dsh-orc-spinner', 'aria-hidden': 'true' },
@@ -3278,11 +3336,11 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
         h('span', { className: 'dsh-orc-right' },
           h('span', {
             className: 'dsh-orc-modelWrap',
-            ...(model !== '' ? { tabIndex: 0, title: model } : {}),
+            ...(model !== '' ? { tabIndex: 0, title: routeLabel } : {}),
           },
           dockIcon('model'),
-          h('span', { className: 'dsh-orc-model' }, model !== '' ? model : t('notConfigured')),
-          model !== '' ? h('span', { className: 'dsh-orc-modelTip', role: 'tooltip' }, model) : null),
+          h('span', { className: 'dsh-orc-model' }, model !== '' ? chipLabel : t('notConfigured')),
+          model !== '' ? h('span', { className: 'dsh-orc-modelTip', role: 'tooltip' }, routeLabel) : null),
           h('span', { className: 'dsh-orc-think', 'data-level': effort !== '' ? effort : 'default' },
             dockIcon('think', 10),
             thinkText),
@@ -3701,7 +3759,8 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
       __test: {
         NS, ROW_KEY, VIRTUAL, ROLE_RECORD, PHASE_RECORD, LIMITS, DOCK_CSS, TOGGLE_CSS, dictionaries, normalize, combosOf, routeText, sameRoute, routeReady, validate, diffOps, planSteps, stepChips, stripMarkdownLine, cardOf, mutePhaseReplies, isTranscriptMutation, modelLabel, REASON_KEYS, clockOf, plannerTimelineDefinition, executorTimelineDefinition, finalTimelineDefinition, offTimelineDefinition, OffBoundaryCard, statusKeyOf, OrchestratorPhaseCard, FinalReplyCard, CardMarkdown,
         activityOf, sessionActivityOf, sessionTodosOf, selectionPartsOf, dockTaskBadgeOf, phaseOf, toolPairs, mutedSummaries, MUTED_LIMIT, MUTED_CHARS,
-        effortIds, modelOf, createCatalog, scopedOf, overridesOf, applied, workspaceOps, leafAt, LEAF_PATHS, GLOBAL_SCOPE,
+        effortIds, modelOf, displayNameOf, modelLabelOf, createCatalog, scopedOf, overridesOf, applied, workspaceOps, leafAt, LEAF_PATHS, GLOBAL_SCOPE,
+        selectionProviderOf, catalogStoreOf: () => catalogStore,
         OrchestratorToggle, toggleTargetOf, comboOptionsOf, COMBO_NAME_RE, FormBody, RoleSection,
         DECISION_BACKENDS, DECISION_KEYS,
         createQuotaStore, formatQuota, quotaLevelOf, quotaResetIn, QuotaChip, dockGaugeIcon, OrchestratorDock, QUOTA_API_PATH, quotaStoreOf: () => quotaStore,
