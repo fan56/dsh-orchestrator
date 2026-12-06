@@ -49,13 +49,26 @@ function makeAskStub(replies: Array<{ selected?: string[], custom?: string } | u
   return { service, calls }
 }
 
-/** A userQuestions stub whose ask hangs until its signal aborts. */
+/**
+ * A userQuestions stub whose ask hangs until its signal aborts. While the ask
+ * is pending it holds a live interval handle: a real open panel keeps the
+ * host's event loop alive, but the loop's deadline signal
+ * (`AbortSignal.timeout`) runs an UNREF'D timer that cannot keep the loop
+ * alive by itself. Without this handle a fully idle loop drains before the
+ * deadline can fire — the ask promise stays pending forever and node:test
+ * cancels the run ("Promise resolution is still pending but the event loop
+ * has already resolved").
+ */
 function makeHangingAskStub() {
   const calls: AskRecord[] = []
   const service = {
     ask: (request: AskRecord) => new Promise<never>((_resolve, reject) => {
       calls.push(request)
-      request.signal?.addEventListener('abort', () => reject(new Error('ask cancelled')), { once: true })
+      const keepAlive = setInterval(() => {}, 1000)
+      request.signal?.addEventListener('abort', () => {
+        clearInterval(keepAlive)
+        reject(new Error('ask cancelled'))
+      }, { once: true })
     }),
   }
   return { service, calls }
