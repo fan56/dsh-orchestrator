@@ -117,3 +117,27 @@ test('applyOverride keeps the base object when the override is absent', () => {
   assert.equal(applyOverride(base, undefined), base)
   assert.equal(applyOverride(base, { enabled: false }).enabled, false)
 })
+
+test('a workspace override accepts partial routes and sparse scalar fields (regression)', () => {
+  // Schemastery schema must mirror the `WorkspaceOverride` interface: every
+  // field optional. Requiring them made a patch-file entry like
+  // `{ executor: { model, provider } }` fail config validation ("invalid
+  // fields, not written") even though applyOverride merges absent keys.
+  const config = Config({
+    ...GLOBAL,
+    workspaces: {
+      '/work/partial': {
+        executor: { model: 'executor-p', provider: 'e-p' },
+        planner: { provider: 'p-p', model: 'planner-p' },
+      },
+      '/work/sparse': { maxReviewRounds: 3 },
+    },
+  })
+  const partial = applyOverride(resolveValues(config, '/work/partial'), config.workspaces.get()!['/work/partial'])
+  assert.deepEqual(partial.planner, { provider: 'p-p', model: 'planner-p', effort: 'high' })
+  assert.deepEqual(partial.executor, { provider: 'e-p', model: 'executor-p', effort: 'low' })
+  assert.equal(partial.maxReviewRounds, GLOBAL.maxReviewRounds)
+  const sparse = applyOverride(resolveValues(config, '/work/sparse'), config.workspaces.get()!['/work/sparse'])
+  assert.deepEqual(sparse.planner, GLOBAL.planner)
+  assert.equal(sparse.maxReviewRounds, 3)
+})
