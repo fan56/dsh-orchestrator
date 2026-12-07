@@ -808,9 +808,12 @@ window.__ModuleLoader__.load({
       // inherit the global values, so a workspace draft stays a complete,
       // valid draft (validate() checks decisionTimeoutMs and the threshold on
       // every autosave — dropping them here made every workspace edit fail
-      // with "some fields are invalid").
+      // with "some fields are invalid"). Iterate DECISION_KEYS itself, not a
+      // copied list: a copied list drifted during the 0.8.0 merge (master's
+      // fold predated decisionLogRetentionDays) and reintroduced exactly this
+      // failure for the retention field.
       const decision = {}
-      for (const key of ['decisionEnabled', 'decisionClassify', 'decisionReview', 'decisionGoal', 'decisionBackend', 'decisionModel', 'decisionTimeoutMs', 'decisionReviewMode', 'decisionReviewThreshold']) {
+      for (const key of DECISION_KEYS) {
         decision[key] = base[key]
       }
       return {
