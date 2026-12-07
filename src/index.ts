@@ -63,6 +63,7 @@ import { resolveDecisionKey } from './decision/key.js'
 import { DecisionLog, retentionDaysOf } from './decision/log.js'
 import type { DecisionOutcome } from './decision/caller.js'
 import { registerDecisionStatsRpc } from './decision-stats-rpc.js'
+import { UpgradeService, registerUpgradeRpc } from './upgrade-rpc.js'
 import { plannerKindOf, reviewAgreement, goalAgreement, shouldRecord, PlannerToolScope } from './decision/compare.js'
 import {
   CONFIG_NAMESPACE,
@@ -1773,6 +1774,11 @@ export default class Orchestrator extends Service {
         })
       } catch (error: unknown) {
         ctx.logger.warn('dsh-orchestrator: decision stats route registration failed: %o', error)
+      }
+      try {
+        registerUpgradeRpc(connectionCtx, new UpgradeService(connectionCtx))
+      } catch (error: unknown) {
+        ctx.logger.warn('dsh-orchestrator: upgrade route registration failed: %o', error)
       }
     })
   }

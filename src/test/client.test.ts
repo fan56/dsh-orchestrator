@@ -33,6 +33,8 @@ interface Mod {
     sameRoute: (a: Route, b: Route) => boolean
     routeReady: (route: Route) => boolean
     validate: (draft: Draft, t: Translate) => string[]
+    routeTouched: (route: Route) => boolean
+    errorsToFields: (errors: string[], t: Translate) => Record<string, string>
     diffOps: (accepted: Draft, next: Draft) => { op: string, path: string[], value: unknown }[]
     effortIds: (model: unknown) => string[]
     modelOf: (groups: unknown, provider: string, model: string) => unknown
@@ -104,6 +106,9 @@ interface Mod {
     catalogStoreOf?: () => { refresh: () => Promise<void>, snapshot: () => unknown }
     DECISION_BACKENDS: readonly string[]
     DECISION_KEYS: readonly string[]
+    isNewerVersion?: (candidate: string, installed: string) => boolean
+    upgradeChipOf?: (reply: unknown, t?: Translate) => { state: string, text: string, button: boolean, latest?: string } | null
+    UPGRADE_RPC_METHOD?: string
   }
 }
 
@@ -240,7 +245,7 @@ function loadClient(opts: { MarkdownText?: unknown } = {}): { mod: Mod, id: stri
 }
 
 /** A context whose every effect runs immediately and whose registrations are recorded. */
-function fakeContext(services: { configForms?: { get: (entryId: string) => unknown }, uiConversation?: boolean, catalogGroups?: unknown[], catalogGroupsRef?: { current: unknown[] }, catalogDefault?: unknown, quotaResult?: unknown } = {}) {
+function fakeContext(services: { configForms?: { get: (entryId: string) => unknown }, uiConversation?: boolean, catalogGroups?: unknown[], catalogGroupsRef?: { current: unknown[] }, catalogDefault?: unknown, quotaResult?: unknown, upgradeResult?: { ok: boolean, value?: unknown }, upgradeRunResult?: { ok: boolean, value?: unknown } } = {}) {
   const registrations: { options: Record<string, unknown>, Component: unknown }[] = []
   const injects: string[] = []
   const locales: string[] = []
@@ -249,10 +254,11 @@ function fakeContext(services: { configForms?: { get: (entryId: string) => unkno
   const selectModelCalls: Record<string, unknown>[] = []
   const quotaCalls: Array<{ route: string; force?: boolean }> = []
   const statsCalls: Array<{ method: string }> = []
+  const upgradeCalls: Array<{ action: string; target?: string }> = []
   const ctx = {
     connection: {
       rpc: {
-        call: async (channel: string, path: string, payload: { route: string; force?: boolean }) => {
+        call: async (channel: string, path: string, payload: Record<string, unknown>) => {
           // The real `connection.rpc.call('/api', <method>)` splits the method
           // on '/' and rejects a leading empty segment; assert the exact
           // contract here so a regression fails loudly in tests, not in GUI.
@@ -261,8 +267,13 @@ function fakeContext(services: { configForms?: { get: (entryId: string) => unkno
             statsCalls.push({ method: path })
             return { ok: true, value: { sites: {}, window: { events: 0 } } }
           }
+          if (path === 'dsh-orchestrator/upgrade') {
+            upgradeCalls.push({ action: String(payload?.action), target: typeof payload?.target === 'string' ? payload.target : undefined })
+            if (payload?.action === 'run') return services.upgradeRunResult ?? { ok: true, value: { version: '0.7.3' } }
+            return services.upgradeResult ?? { ok: true, value: { current: '0.7.2', latest: '0.7.2', updateAvailable: false } }
+          }
           assert.equal(path, 'dsh-orchestrator/quota', 'quota rpc method must be channel-relative')
-          quotaCalls.push({ route: payload?.route ?? '', force: payload?.force === true })
+          quotaCalls.push({ route: typeof payload?.route === 'string' ? payload.route : '', force: payload?.force === true })
           return (services.quotaResult ?? { ok: true, value: { windows: [] } })
         },
       },
@@ -325,7 +336,7 @@ function fakeContext(services: { configForms?: { get: (entryId: string) => unkno
       return typeof disposer === 'function' ? disposer : () => {}
     },
   }
-  return { ctx, registrations, injects, locales, events, registeredDefinitions, selectModelCalls, quotaCalls }
+  return { ctx, registrations, injects, locales, events, registeredDefinitions, selectModelCalls, quotaCalls, upgradeCalls }
 }
 
 const route = (provider: string, model: string, effort = ''): Route => ({ provider, model, effort })
@@ -596,6 +607,21 @@ describe('validation', () => {
     assert.match(__test.validate(draft(combo({ executor: route(__test.VIRTUAL, 'orchestrator') })), t)[0] ?? '', /^combos\.glm: .*errSelf/)
     assert.match(__test.validate(draft(combo({ executor: route('p', 'strong') })), t)[0] ?? '', /^combos\.glm: .*errSame/)
     assert.match(__test.validate(draft({ combos: { Bad_Name: { planner: route('', ''), executor: route('', '') } } }), t)[0] ?? '', /combos\.Bad_Name: .*errComboName/)
+  })
+
+  it('saves a just-created combo whose routes are both still empty', () => {
+    const empty = { planner: route('', ''), executor: route('', '') }
+    assert.deepEqual(__test.validate(draft({ combos: { glm: empty } }), t), [])
+    assert.deepEqual(__test.validate(draft({ combos: { glm: { ...empty, executor: route('p', '') } } }), t), ['combos.glm: planner: errRoutes', 'combos.glm: executor: errRoutes'])
+  })
+
+  it('maps route errors to the role field, including combo routes', () => {
+    const fields = __test.errorsToFields(['executor: errRoutes', 'combos.glm: planner: errRoutes', 'combos.glm: errSame', 'Failure threshold: errRange'], t)
+    assert.deepEqual(fields, {
+      executor: 'errRoutes',
+      'combos.glm.planner': 'errRoutes',
+      'combos.glm.executor': 'errSame',
+    })
     assert.match(__test.validate(draft({ combos: { orchestrator: { planner: route('', ''), executor: route('', '') } } }), t)[0] ?? '', /combos\.orchestrator: .*errComboName/)
   })
 
@@ -1006,11 +1032,11 @@ describe('named combination editing in the config page and model-menu select', (
     },
   })
   /** Render the settings page body and keep the same fake hook slots across re-renders. */
-  const renderPage = (value: Record<string, unknown>) => {
+  const renderPage = (value: Record<string, unknown>, translate: Translate = t) => {
     resetFakeState()
     // FormBody is exported for tests: the row-page Component only wraps it in
     // h(FormBody, …), which a fake createElement never expands into RoleSections.
-    const render = () => renderWithState(() => __test.FormBody?.({ t, state: formState(value), mutate: async () => true }))
+    const render = () => renderWithState(() => __test.FormBody?.({ t: translate, state: formState(value), mutate: async () => true }))
     const byType = (node: unknown, type: unknown): unknown[] => {
       if (node === null || node === undefined || typeof node !== 'object') return []
       if (Array.isArray(node)) return node.flatMap(child => byType(child, type))
@@ -1075,6 +1101,178 @@ describe('named combination editing in the config page and model-menu select', (
     // Back on the default tab: planner route is the global one, not the combo's.
     assert.deepEqual((roles[0].props.values as Record<string, unknown>).planner, route('p', 'strong'))
     assert.equal(byProp(scoped, 'data-combo').length, 0)
+  })
+
+  it('shows a red scope warning with a path and a one-click way back to global while a workspace scope is on', () => {
+    const tWithParams: Translate = (key, params) => key + JSON.stringify(params ?? {})
+    const { render, byType, byProp } = renderPage({
+      workspaceScoped: true,
+      workspaces: { '/w': { executor: { model: 'w-cheap' } } },
+    }, tWithParams)
+    // Global scope: no banner, quota switch enabled.
+    const global = render()
+    assert.equal(byProp(global, 'data-role').find(p => p['data-role'] === 'scope-warning'), undefined)
+    const quotaGlobal = byProp(global, 'data-field').find(p => p['data-field'] === 'quotaEnabled')
+    assert.ok(!quotaGlobal?.disabled, 'global scope leaves the quota switch enabled')
+    // Enter the workspace scope: banner renders at the top with the path and a back button.
+    const scopeBtn = byProp(global, 'data-scope-path').find(p => p['data-scope-path'] === '/w')
+    assert.ok(scopeBtn)
+    ;(scopeBtn['onClick'] as () => void)()
+    const scoped = render()
+    // byProp returns props records (no children), so grab the banner element itself for text checks.
+    const banner = (byType(scoped, 'p') as FakeElement[]).find(el => el.props['data-role'] === 'scope-warning')
+    assert.ok(banner)
+    assert.ok(textsOf(banner).some(text => text.includes('/w')), 'the banner names the workspace path')
+    const back = byProp(banner, 'data-action').find(p => p['data-action'] === 'scope-back-global')
+    assert.ok(back)
+    // The banner exists on both page tabs: it renders before the tab bar.
+    assert.ok(byProp(scoped, 'data-tab-bar').length > 0)
+    // Clicking back returns to the global scope: banner gone, quota enabled again.
+    ;(back['onClick'] as () => void)()
+    const backToGlobal = render()
+    assert.equal(byProp(backToGlobal, 'data-role').find(p => p['data-role'] === 'scope-warning'), undefined)
+    const quotaBack = byProp(backToGlobal, 'data-field').find(p => p['data-field'] === 'quotaEnabled')
+    assert.ok(!quotaBack?.disabled, 'clicking back re-enables the quota switch')
+  })
+
+  it('shows no scope warning banner when workspace scoping is off', () => {
+    const { render, byProp } = renderPage({ workspaceScoped: false })
+    const page = render()
+    assert.equal(byProp(page, 'data-role').find(p => p['data-role'] === 'scope-warning'), undefined)
+  })
+
+  // The version chip rides the same FormBody as the scope banner: pure helpers
+  // first, then the mount effect through mod.apply, which is why these tests
+  // live inside the harness-bearing describe.
+  describe('settings page version chip', () => {
+    const tVersion: Translate = (key, params) => (params === undefined ? key : `${key}${JSON.stringify(params)}`)
+    /** Drain the microtask chain: effect fires the rpc, its .then settles the state. */
+    const flush = async () => {
+      for (let i = 0; i < 5; i += 1) await new Promise(resolve => setImmediate(resolve))
+    }
+
+    it('registers the six chip strings in both locales', () => {
+      for (const key of ['versionLatest', 'versionUpdate', 'upgrade', 'upgrading', 'versionUpgraded', 'upgradeFailed']) {
+        assert.ok(__test.dictionaries.zh?.[key], `missing zh key ${key}`)
+        assert.ok(__test.dictionaries.en?.[key], `missing en key ${key}`)
+      }
+    })
+
+    it('compares versions by numeric triple with prerelease below the release', () => {
+      const isNewer = __test.isNewerVersion!
+      assert.equal(isNewer('0.7.3', '0.7.2'), true)
+      assert.equal(isNewer('0.7.2', '0.7.2'), false)
+      assert.equal(isNewer('0.10.0', '0.9.9'), true, 'numeric, not lexicographic')
+      assert.equal(isNewer('0.8.0-rc.1', '0.8.0'), false, 'prerelease < release')
+      assert.equal(isNewer('0.8.0', '0.8.0-rc.1'), true)
+      assert.equal(isNewer('bogus', '0.7.2'), false, 'malformed never newer')
+    })
+
+    it('upgradeChipOf renders the up-to-date chip without a button', () => {
+      const chip = __test.upgradeChipOf!({ current: '0.7.2', latest: '0.7.2', updateAvailable: false }, (key) => key)
+      assert.deepEqual(chip, { state: 'current', text: 'v0.7.2 · versionLatest', button: false })
+    })
+
+    it('upgradeChipOf renders the update chip with a button and the latest version', () => {
+      const chip = __test.upgradeChipOf!({ current: '0.7.2', latest: '0.7.3', updateAvailable: true }, (key) => key)
+      assert.equal(chip?.state, 'update')
+      assert.equal(chip?.button, true)
+      assert.equal(chip?.latest, '0.7.3')
+      assert.match(chip?.text ?? '', /v0\.7\.2 → v0\.7\.3/)
+    })
+
+    it('upgradeChipOf hides on a missing or malformed reply', () => {
+      assert.equal(__test.upgradeChipOf!(null), null)
+      assert.equal(__test.upgradeChipOf!('nope'), null)
+      assert.equal(__test.upgradeChipOf!({ current: '0.7.2', updateAvailable: true }, (key) => key), null, 'missing latest hides the chip')
+      assert.equal(__test.upgradeChipOf!({ latest: '0.7.3', updateAvailable: true }, (key) => key), null, 'missing current hides the chip')
+    })
+
+    it('renders the current chip after a successful mount check, with no upgrade button', async () => {
+      const { ctx, upgradeCalls } = fakeContext()
+      mod.apply(ctx)
+      const { render, byProp } = renderPage({})
+      const first = render()
+      assert.equal(upgradeCalls.length, 1, 'mount fires exactly one check')
+      assert.deepEqual(upgradeCalls[0], { action: 'check', target: undefined })
+      assert.equal(byProp(first, 'data-role').find(p => p['data-role'] === 'version-chip'), undefined, 'the chip stays hidden while the check is in flight')
+      await flush()
+      const page = render()
+      const chip = byProp(page, 'data-chip-state').find(p => p['data-chip-state'] === 'current')
+      assert.ok(chip, 'the chip renders as current after the check answers')
+      assert.equal(upgradeCalls.length, 1, 'settling the check does not fire another one')
+      assert.equal(byProp(page, 'data-action').find(p => p['data-action'] === 'upgrade-run'), undefined, 'no upgrade button when current')
+    })
+
+    it('renders the update chip with an upgrade button when npmjs has a newer release', async () => {
+      const { ctx, upgradeCalls } = fakeContext({ upgradeResult: { ok: true, value: { current: '0.7.2', latest: '0.7.3', updateAvailable: true } } })
+      mod.apply(ctx)
+      const { render, byProp, byType } = renderPage({})
+      render()
+      await flush()
+      const page = render()
+      assert.ok(byProp(page, 'data-chip-state').find(p => p['data-chip-state'] === 'update'), 'the chip renders as update')
+      const chip = (byType(page, 'span') as FakeElement[]).find(el => el.props['data-role'] === 'version-chip')
+      assert.ok(chip)
+      const button = byProp(chip, 'data-action').find(p => p['data-action'] === 'upgrade-run')
+      assert.ok(button, 'the upgrade button renders')
+      ;(button['onClick'] as () => void)()
+      await flush()
+      assert.deepEqual(upgradeCalls[1], { action: 'run', target: '0.7.3' }, 'clicking upgrade runs toward the latest version')
+    })
+
+    it('shows the upgraded message after a successful run toward the latest version', async () => {
+      const { ctx, upgradeCalls } = fakeContext({
+        upgradeResult: { ok: true, value: { current: '0.7.2', latest: '0.7.3', updateAvailable: true } },
+        upgradeRunResult: { ok: true, value: { version: '0.7.3' } },
+      })
+      mod.apply(ctx)
+      const { render, byProp, byType } = renderPage({}, tVersion)
+      render()
+      await flush()
+      const page = render()
+      const button = byProp(page, 'data-action').find(p => p['data-action'] === 'upgrade-run')
+      assert.ok(button)
+      ;(button['onClick'] as () => void)()
+      await flush()
+      assert.deepEqual(upgradeCalls[1], { action: 'run', target: '0.7.3' })
+      const done = render()
+      const upgraded = (byType(done, 'span') as FakeElement[]).find(el => el.props['data-role'] === 'version-chip')
+      assert.ok(upgraded, 'the chip swaps to the result span')
+      const text = textsOf(upgraded).join(' ')
+      assert.ok(text.includes('versionUpgraded'), 'the upgraded message renders')
+      assert.ok(text.includes('0.7.3'), 'the message names the installed version')
+    })
+
+    it('shows a failed chip with retry when the run errors', async () => {
+      const { ctx } = fakeContext({
+        upgradeResult: { ok: true, value: { current: '0.7.2', latest: '0.7.3', updateAvailable: true } },
+        upgradeRunResult: { ok: false },
+      })
+      mod.apply(ctx)
+      const { render, byProp } = renderPage({})
+      render()
+      await flush()
+      const page = render()
+      const button = byProp(page, 'data-action').find(p => p['data-action'] === 'upgrade-run')
+      assert.ok(button)
+      ;(button['onClick'] as () => void)()
+      await flush()
+      const failed = render()
+      const chip = byProp(failed, 'data-role').find(p => p['data-role'] === 'version-chip')
+      assert.ok(chip, 'the failed state still shows a chip')
+      assert.ok(byProp(failed, 'data-action').find(p => p['data-action'] === 'upgrade-retry'), 'the retry button renders')
+    })
+
+    it('hides the chip entirely when the check fails (old host without the route)', async () => {
+      const { ctx } = fakeContext({ upgradeResult: { ok: false, value: undefined } })
+      mod.apply(ctx)
+      const { render, byProp } = renderPage({})
+      render()
+      await flush()
+      const page = render()
+      assert.equal(byProp(page, 'data-role').find(p => p['data-role'] === 'version-chip'), undefined, 'a failed check stays silent')
+    })
   })
 
   it('selecting a combo while OFF enables it, and an external selection change follows the select value', async () => {
