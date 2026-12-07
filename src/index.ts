@@ -45,6 +45,8 @@ import { allTodosCompleted, hasInlineQuestions, looksDelivered } from './guards.
 import type {} from '@deepseek-ai/dsh-goal'
 import type { GoalActivation, GoalPhase } from '@deepseek-ai/dsh-goal'
 import { executorDenialReason, plannerDenialReason } from './policy.js'
+import type { PlannerToolContext } from './policy.js'
+import { openPlannerPlanDir, planFileName, reviewFileName, writePlannerArtifact } from './planner-store.js'
 import { gitInspectTool } from './git-inspect.js'
 import type { AskUserQuestionAnswerItem, AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
 import type {} from '@deepseek-ai/dsh-skill'
@@ -58,6 +60,11 @@ import { decisionRouteLabels, decisionStatusText, DECISION_KEY_MISS_TTL_MS } fro
 import { decisionCaller } from './decision/caller.js'
 import type { DecisionCaller } from './decision/caller.js'
 import { resolveDecisionKey } from './decision/key.js'
+import { DecisionLog, retentionDaysOf } from './decision/log.js'
+import type { DecisionOutcome } from './decision/caller.js'
+import { registerDecisionStatsRpc } from './decision-stats-rpc.js'
+import { UpgradeService, registerUpgradeRpc } from './upgrade-rpc.js'
+import { plannerKindOf, reviewAgreement, goalAgreement, shouldRecord, PlannerToolScope } from './decision/compare.js'
 import {
   CONFIG_NAMESPACE,
   readSnapshot,
@@ -79,6 +86,8 @@ import {
 } from './skills.js'
 import type { LlmCatalog, WizardValues } from './wizard.js'
 import { modelQuestions, opsFromAnswers, parseRoutePick, pick, routeQuestions } from './wizard.js'
+import { DECISION_STYLE_ASK_TIMEOUT_MS, decisionStyleQuestion, decisionStyleText, decisionStyleUnanswered, styleFromAnswers, styleFromFirstAsk } from './decision-style.js'
+import type { DecisionStyle } from './decision-style.js'
 
 export { COMBO_PREFIX, Config, DEFAULT_COMBO } from './config.js'
 export type { ComboConfig, Config as OrchestratorConfig } from './config.js'
@@ -279,6 +288,55 @@ function executorReportOf(state: RoleUnitState): string {
 
 function depthOf(session: Session): number {
   return session.header.delegationDepth ?? 0
+}
+
+/** The `cd` argument of a working_directory call, or undefined. */
+function cdTargetOf(args: unknown): string | undefined {
+  if (typeof args !== 'object' || args === null) return undefined
+  const cd = (args as Record<string, unknown>)['cd']
+  return typeof cd === 'string' ? cd : undefined
+}
+
+/**
+ * Whether an ask_user_question call carries the prescribed "cd-approval"
+ * question at all (regardless of the answer).
+ */
+function askHasCdApproval(args: unknown): boolean {
+  if (typeof args !== 'object' || args === null) return false
+  const questions = (args as Record<string, unknown>)['questions']
+  if (!Array.isArray(questions)) return false
+  return questions.some(q =>
+    typeof q === 'object' && q !== null && (q as Record<string, unknown>)['id'] === 'cd-approval')
+}
+
+/**
+ * Whether an ask_user_question call (its `arguments`, carrying the questions)
+ * plus its canonical result (carrying `answers`) grants an explicit affirmative
+ * for the pending `cd` target. Strict by design: a skipped question (empty
+ * `selected`, no `custom`) is NOT permission; only an answer whose question id
+ * is `cd-approval`, whose question text names the exact target, and whose
+ * `selected` names the affirmative option counts.
+ */
+function askGrantsCd(args: unknown, value: unknown, target: string): boolean {
+  if (typeof args !== 'object' || args === null) return false
+  const questions = (args as Record<string, unknown>)['questions']
+  if (!Array.isArray(questions)) return false
+  const question = questions.find(q =>
+    typeof q === 'object' && q !== null && (q as Record<string, unknown>)['id'] === 'cd-approval')
+  if (question === undefined) return false
+  const text = (question as Record<string, unknown>)['question']
+  if (typeof text !== 'string' || !text.includes(target)) return false
+  if (typeof value !== 'object' || value === null) return false
+  const answers = (value as Record<string, unknown>)['answers']
+  if (!Array.isArray(answers)) return false
+  for (const item of answers) {
+    if (typeof item !== 'object' || item === null) continue
+    const rec = item as Record<string, unknown>
+    if (rec['id'] !== 'cd-approval') continue
+    const selected = rec['selected']
+    return Array.isArray(selected) && selected.some(s => typeof s === 'string' && s.includes('允许切换'))
+  }
+  return false
 }
 
 /**
@@ -604,6 +662,39 @@ export default class Orchestrator extends Service {
   private readonly goalAskedId = new WeakMap<Session, string>()
   /** The review hint waiting for the next planner prompt, per session. */
   private readonly reviewHint = new WeakMap<Session, string>()
+
+  // ---- Decision telemetry (local-only, fail-open) ----------------------------
+  /** One append-only file. Constructed once per plugin instance, with a live warn logger. */
+  private readonly decisionLog: DecisionLog
+  /** Outcome key → session, registered before a call and deleted by the hook. */
+  private readonly outcomeSessions = new Map<string, Session>()
+  /** Session → site → the one still-uncompared decision for this turn. */
+  private readonly telemetryPending = new WeakMap<Session, Partial<Record<'classify' | 'review' | 'goal', TelemetryPending>>>()
+  /** Tool names observed in the current planner step, per session. Weak, no leaks. */
+  private readonly plannerTools = new WeakMap<Session, PlannerToolScope>()
+  /** The exact `cd` target the user approved through ask_user_question (per session). */
+  private readonly cdApproved = new WeakMap<Session, string>()
+  /** The `cd` target awaiting the user's approval, matched by the ask question text. */
+  private readonly pendingCdPath = new WeakMap<Session, string>()
+  /**
+   * Decision style per session (plan-execution gate): which categories of
+   * decisions need the user's sign-off, asked once at the session's
+   * goal-setting moment (the `create_goal` entry) — before the planner writes
+   * the first plan; a session that never sets a goal is asked before its first
+   * plan commits at the handoff. Plugin-memory only — a WeakMap keyed by the
+   * live Session, so it dies with the session and is never persisted; a new
+   * session starts unasked and gets the panel again. Written by the first-ask
+   * panel, the no-response degrade, the host's late `user-question-reply`
+   * channel, and the planner's `decision-style` re-ask (overwrite).
+   */
+  private readonly decisionStyle = new WeakMap<Session, DecisionStyle>()
+  /**
+   * The first-ask panel's unattended deadline in ms. Production default is
+   * `DECISION_STYLE_ASK_TIMEOUT_MS` (5 minutes); tests overwrite this seam
+   * with a short value to exercise the timeout branch for real.
+   */
+  private decisionStyleAskDeadlineMs = DECISION_STYLE_ASK_TIMEOUT_MS
+
   /**
    * Transport override for the decision layer. Undefined in production (the
    * host's global fetch, which honours the host proxy policy); tests assign a
@@ -621,6 +712,12 @@ export default class Orchestrator extends Service {
     super(ctx, 'orchestrator')
     this.config = config
     this.adapter = new OrchestratorAdapter(ctx, config)
+    this.decisionLog = new DecisionLog(undefined, this.ctx.logger)
+    try {
+      this.decisionLog.initialize(retentionDaysOf(this.config.decisionLogRetentionDays.get()))
+    } catch (error: unknown) {
+      this.ctx.logger.warn('dsh-orchestrator: decision log initialization failed: %o', error)
+    }
   }
 
   private hasLegacyVirtualEffort(selection: ModelSelection | undefined): boolean {
@@ -771,10 +868,97 @@ export default class Orchestrator extends Service {
           return resolveDecisionKey(backend, this.decisionKeyDeps())
         },
         ...(this.decisionFetchImpl === undefined ? {} : { fetchImpl: this.decisionFetchImpl }),
+        onResult: outcome => this.recordDecisionOutcome(outcome),
       })
     }
     return this.decisionCallerInstance
   }
+
+  /** Synchronous, fail-open compare writer. */
+  private writeCompare(eventId: string, session: Session, record: { site: 'classify' | 'review' | 'goal', plannerKind?: string | number, agreed?: boolean, note?: string, gated?: boolean }): void {
+    try {
+      this.decisionLog.compare({
+        eventId, sessionId: String(session.id), site: record.site, kind: 'ok',
+        ...(record.plannerKind === undefined ? {} : { plannerKind: record.plannerKind }),
+        ...(record.agreed === undefined ? {} : { agreed: record.agreed }),
+        ...(record.note === undefined ? {} : { note: record.note }),
+        ...(record.gated === undefined ? {} : { gated: record.gated }),
+      })
+    } catch (error: unknown) {
+      this.ctx.logger.warn('dsh-orchestrator: decision compare telemetry failed: %o', error)
+    }
+  }
+
+  /** Synchronous, fail-open telemetry hook called by the caller after each attempt. */
+  private recordDecisionOutcome(outcome: DecisionOutcome): void {
+    const session = outcome.messageId === undefined ? undefined : this.outcomeSessions.get(outcome.messageId)
+    if (outcome.messageId !== undefined) this.outcomeSessions.delete(outcome.messageId)
+    if (this.config.decisionEnabled.get() !== true || session === undefined || outcome.messageId === undefined) return
+    if (!shouldRecord(outcome.kind)) return
+    try {
+      this.decisionLog.pruneBeforeWrite(retentionDaysOf(this.config.decisionLogRetentionDays.get()))
+      const review = outcome.site === 'review'
+      const eventId = this.decisionLog.append({
+        sessionId: String(session.id), messageId: review ? undefined : outcome.messageId,
+        site: outcome.site, backend: this.config.decisionBackend.get(), model: outcome.model, kind: outcome.kind,
+        ...(outcome.code === undefined ? {} : { code: outcome.code }),
+        ...(outcome.primary === undefined ? {} : { primary: outcome.primary }),
+        ...(outcome.confidence === undefined ? {} : { confidence: outcome.confidence }),
+        ...(outcome.latencyMs === undefined ? {} : { latencyMs: outcome.latencyMs }),
+        ...(outcome.truncated === undefined ? {} : { truncated: outcome.truncated }),
+      })
+      if (outcome.kind !== 'ok') return
+      const pending = this.telemetryPending.get(session) ?? {}
+      pending[outcome.site] = { eventId, primary: outcome.primary, messageId: review ? undefined : outcome.messageId }
+      this.telemetryPending.set(session, pending)
+    } catch (error: unknown) {
+      this.ctx.logger.warn('dsh-orchestrator: decision telemetry failed: %o', error)
+    }
+  }
+
+  private compareOnPlannerStop(session: Session, state: RoleUnitState): void {
+    try {
+      if (this.config.decisionEnabled.get() !== true) return
+      const pending = this.telemetryPending.get(session)
+      if (pending === undefined) return
+      const text = state.lastStepText
+      const tools = this.plannerTools.get(session)
+      if (pending.classify !== undefined) {
+        const item = pending.classify
+        delete pending.classify
+        const plannerKind = plannerKindOf(text)
+        this.writeCompare(item.eventId, session, {
+          site: 'classify', plannerKind,
+          ...(item.primary === undefined || plannerKind === 'unparsed' ? {} : { agreed: String(item.primary).toLowerCase() === plannerKind }),
+          ...(item.messageId === undefined ? {} : { note: item.messageId }),
+        })
+      }
+      if (pending.review !== undefined) {
+        const item = pending.review
+        delete pending.review
+        const didHandoff = tools?.has(HANDOFF) === true
+        this.writeCompare(item.eventId, session, {
+          site: 'review', plannerKind: didHandoff ? 'send-back' : 'accept',
+          agreed: reviewAgreement(item.primary, didHandoff),
+        })
+      }
+      if (pending.goal !== undefined) {
+        const item = pending.goal
+        delete pending.goal
+        const didCreateGoal = tools?.has('create_goal') === true
+        this.writeCompare(item.eventId, session, {
+          site: 'goal', plannerKind: didCreateGoal ? 'create_goal' : 'none',
+          agreed: goalAgreement(item.primary, didCreateGoal),
+          ...(item.messageId === undefined ? {} : { note: item.messageId }),
+        })
+      }
+      this.telemetryPending.delete(session)
+      this.plannerTools.delete(session)
+    } catch (error: unknown) {
+      this.ctx.logger.warn('dsh-orchestrator: decision compare failed: %o', error)
+    }
+  }
+
 
   /** `decisionKeyOk` by backend *name*, for the caller's cache-shaped hook. */
   private async decisionKeyOkCached(backendName: string): Promise<boolean> {
@@ -815,9 +999,11 @@ export default class Orchestrator extends Service {
     if (last.id === undefined || this.classifiedId.get(session) === last.id) return decision
     this.classifiedId.set(session, last.id)
     const timeout = this.config.decisionTimeoutMs.get()
+    this.outcomeSessions.set(last.id, session)
     const result = await this.caller().classify(
       last.text,
       combinedSignal(signal, timeoutMsOf(timeout)),
+      last.id,
     )
     const noticeText = this.caller().classifyNotice(result)
     return noticeText === undefined ? decision : withNotice(decision, noticeText)
@@ -859,10 +1045,13 @@ export default class Orchestrator extends Service {
     const report = executorReportOf(state)
     const idle = { gated: false, confidence: undefined, report }
     const caller = this.caller()
+    const outcomeKey = `review:${session.id}`
+    this.outcomeSessions.set(outcomeKey, session)
     const result = await caller.review(
       report,
       state.plan,
       combinedSignal(signal, timeoutMsOf(this.config.decisionTimeoutMs.get())),
+      outcomeKey,
     )
     if (result.kind !== 'ok') return idle
     const confidence = result.confidence
@@ -889,6 +1078,12 @@ export default class Orchestrator extends Service {
       if (hint !== undefined) this.reviewHint.set(session, hint)
       return { gated: false, confidence, report }
     }
+    const gatedPending = this.telemetryPending.get(session)?.review
+    if (gatedPending !== undefined) {
+      this.writeCompare(gatedPending.eventId, session, { site: 'review', gated: true, note: 'gate accepted' })
+      delete this.telemetryPending.get(session)?.review
+    }
+    this.plannerTools.delete(session)
     return { gated: true, confidence, report }
   }
 
@@ -921,9 +1116,11 @@ export default class Orchestrator extends Service {
     // host that re-enters this step would otherwise pay twice.
     if (last.id === undefined || this.goalAskedId.get(session) === last.id) return undefined
     this.goalAskedId.set(session, last.id)
+    this.outcomeSessions.set(last.id, session)
     const result = await this.caller().goal(
       last.text.slice(0, GOAL_CONTEXT_MAX_CHARS),
       combinedSignal(signal, timeoutMsOf(this.config.decisionTimeoutMs.get())),
+      last.id,
     )
     return this.caller().goalHint(result)
   }
@@ -984,6 +1181,9 @@ export default class Orchestrator extends Service {
         // goal hint, so the deferred-transition branch must consume it too.
         const reviewHint = this.reviewHint.get(session)
         this.reviewHint.delete(session)
+        // The session's decision style (which categories need the user's
+        // sign-off), rendered only once the first-plan ask happened.
+        const styleText = decisionStyleText(this.decisionStyle.get(session))
         const pending = this.pendingUserRole.get(session)
         if (pending !== undefined) {
           return plannerSection({
@@ -993,6 +1193,7 @@ export default class Orchestrator extends Service {
             interrupted: pending.prev === 'executor',
             planTruncated: false,
             ...(reviewHint === undefined ? {} : { reviewHint }),
+            ...(styleText === '' ? {} : { decisionStyleText: styleText }),
           })
         }
         const state = this.state(session)
@@ -1005,6 +1206,7 @@ export default class Orchestrator extends Service {
             planTruncated: state.planTruncated === true,
             goalActive: this.goalViewOf(context.agent)?.phase === 'active',
             ...(reviewHint === undefined ? {} : { reviewHint }),
+            ...(styleText === '' ? {} : { decisionStyleText: styleText }),
           })
         }
         if (state.role === 'executor' && state.plan !== null) {
@@ -1106,6 +1308,10 @@ export default class Orchestrator extends Service {
           }
           if (aborted.plan !== null && aborted.reason === 'review') {
             if (!this.values(session, undefined, agent.model.current()).enabled) return
+            // Deliberately NO review-file write here: the planner's final reply
+            // was cut off mid-stream, so there is no verdict to conclude the
+            // round with — `NOTICES.abortedSummary` is a placeholder for the
+            // card, not a review conclusion, and persisting it would forge one.
             this.transition(session, 'planner', 'done', { summary: NOTICES.abortedSummary })
           }
           return
@@ -1160,17 +1366,26 @@ export default class Orchestrator extends Service {
           const screening = this.reviewSiteArmed(state)
             ? await this.screenReview(session, agent, state, signal)
             : { gated: false, confidence: undefined, report: '' }
+          // A new planner step starts here: drop tool names from the previous
+          // planner step so review comparison cannot see a stale handoff.
+          this.plannerTools.delete(session)
           this.transition(session, 'planner', 'review', { selection: planner })
           this.adapter.setRole(session, 'planner', this.routesOf(values))
           if (screening.gated) {
             const base = formatSummary(screening.report)
             const summary = `[decision gate: accept ${screening.confidence?.toFixed(2) ?? 'n/a'}]${base === undefined ? '' : `\n${base}`}`
+            // The gate's accept closes the round exactly like a planner-written
+            // done, so it also concludes the round on disk: the verdict over the
+            // executor's FULL report, untruncated (the file is the record).
+            this.persistReviewStore(session, state.reviewRound, `[decision gate: accept ${screening.confidence?.toFixed(2) ?? 'n/a'}]\n${screening.report}`)
             this.transition(session, 'planner', 'done', { summary })
             return
           }
           agent.steer(notice(NOTICES.review))
           return
         }
+
+        if (state.role === 'planner') this.compareOnPlannerStop(session, state)
 
         // Planner finished the turn. Two guards run before the completion card,
         // because a reply with no tool call is the loop's ONLY "end of round"
@@ -1230,12 +1445,16 @@ export default class Orchestrator extends Service {
             const executor = routeOf(values.executor)
             if (executor !== undefined) {
               this.autoResumedOnce.add(session)
-              this.transition(session, 'executor', 'handoff', {
+              const event = this.transition(session, 'executor', 'handoff', {
                 plan: state.plan,
                 notes: state.notes,
                 selection: executor,
                 ...(state.planTruncated === true ? { planTruncated: true } : {}),
               })
+              // The resume is a real handoff (a re-plan of the same plan): it
+              // persists through the same store path as a model-driven one, so
+              // the automatic path leaves no numbering gap on disk.
+              this.persistHandoffStore(session, event, state.lastStepText)
               this.adapter.setRole(session, 'executor', this.routesOf(values))
               agent.steer(notice(NOTICES.resume))
               return
@@ -1258,6 +1477,10 @@ export default class Orchestrator extends Service {
           // — the client shows it as the final card instead of folding a
           // one-shot answer into the Planner card.
           const summary = formatSummary(state.lastStepText)
+          // The accepted round's review conclusion, kept beside the plan it
+          // judged. Direct answers (no plan) have no round to conclude. The
+          // file gets the FULL reply text, not the card's truncated summary.
+          if (state.plan !== null && summary !== undefined) this.persistReviewStore(session, state.reviewRound, state.lastStepText)
           this.transition(session, 'planner', 'done', {
             ...(state.plan === null ? { direct: true as const } : {}),
             ...(summary === undefined ? {} : { summary }),
@@ -1282,9 +1505,32 @@ export default class Orchestrator extends Service {
       // asking the user directly would bypass the planner's dialogue boundary.
       if (role === 'executor') return executorDenialReason(exec.name)
       if (role !== 'planner') return undefined
+      if (exec.name === 'working_directory') {
+        const context = this.plannerCdContext(agent.session)
+        const reason = plannerDenialReason(exec.name, exec.arguments, context)
+        if (reason !== undefined) {
+          // Remember the target so a later ask_user_question approval (seen on
+          // `tools/result`) can authorize this exact path. Idempotent: the deny
+          // path runs twice per call (pre-execute listener + monotonic guard).
+          const cd = cdTargetOf(exec.arguments)
+          if (cd !== undefined) this.pendingCdPath.set(agent.session, cd)
+        }
+        return reason
+      }
       return plannerDenialReason(exec.name, exec.arguments)
     }
     ctx.on('tools/pre-execute', async (exec, next) => {
+      // Telemetry: remember which tools the planner actually called this step,
+      // so compare uses real names rather than guessing from prose. Never
+      // affects the denial decision or the listener's control flow.
+      try {
+        const session = exec.agent?.session
+        if (session !== undefined && depthOf(session) === 0 && this.state(session).role === 'planner' && exec.name !== undefined) {
+          const tools = this.plannerTools.get(session) ?? new PlannerToolScope()
+          tools.add(exec.name)
+          this.plannerTools.set(session, tools)
+        }
+      } catch { /* a step that is not ready yet has no planner role to record */ }
       const reason = roleDenial(exec)
       if (reason === undefined) return next()
       return { kind: 'deny', reason }
@@ -1292,6 +1538,99 @@ export default class Orchestrator extends Service {
     // Monotonic second layer: `tools/pre-execute` is a waterfall, so an earlier
     // listener that answers without calling next() would hide the rule.
     ctx.tools.guard(exec => roleDenial(exec))
+
+    // CD approval: when a planner's ask_user_question carries the prescribed
+    // "cd-approval" question and the user explicitly picks the affirmative
+    // option, remember that exact target so the retried working_directory call
+    // passes. A non-affirmative answer (skip, 拒绝) drops the pending target so
+    // a later unrelated answer can never mis-approve it. Emit event,
+    // best-effort and self-contained.
+    ctx.on('tools/result', (exec, result) => {
+      try {
+        const session = exec.agent?.session
+        if (session === undefined || depthOf(session) !== 0) return
+        const role = this.stepRole.get(session) ?? this.state(session).role
+        if (role !== 'planner' || exec.name !== 'ask_user_question') return
+        const pending = this.pendingCdPath.get(session)
+        if (pending === undefined) return
+        const value = (result as { value?: unknown }).value
+        if (askGrantsCd(exec.arguments, value, pending)) {
+          this.cdApproved.set(session, pending)
+          this.pendingCdPath.delete(session)
+        } else if (askHasCdApproval(exec.arguments)) {
+          // The user answered the cd-approval question but not affirmatively:
+          // the decision is made — drop the pending target.
+          this.pendingCdPath.delete(session)
+        }
+      } catch { /* telemetry-grade; never affects the tool outcome */ }
+    })
+
+    // Decision style first ask — the GOAL-SETTING moment: when the session's
+    // goal tool (`create_goal`, the host's `dsh-tool-goal`) is about to run,
+    // the user has just accepted the requirement and the planner has not
+    // written the first plan yet, so the panel lands before any plan does.
+    // Self-contained and fail-open: a recorded style short-circuits, a
+    // timeout / missing UI records the unanswered degrade and the goal
+    // proceeds, an external stop yields without recording anything —
+    // `{ kind: 'cancel' }` is the pipeline's own aborted-before-dispatch
+    // result, so the goal is NOT forced through (the host re-runs it on the
+    // next round if the user wants it).
+    ctx.on('tools/pre-execute', async (exec, next) => {
+      try {
+        const session = exec.agent?.session
+        if (session !== undefined && depthOf(session) === 0 && exec.name === 'create_goal') {
+          if (await this.askDecisionStyleOnce(session, exec.agent, exec.signal)) return { kind: 'cancel' }
+        }
+      } catch { /* the gate is best-effort and must never break the goal path */ }
+      return next()
+    })
+
+    // Decision style re-ask: when the planner's own ask_user_question carries
+    // the prescribed "decision-style" question (the planner prompt only tells
+    // it to re-ask on an explicit user request), the answer overwrites the
+    // session's selection — the same question id the first-ask panel uses.
+    // Best-effort and self-contained, exactly like the cd-approval watcher.
+    ctx.on('tools/result', (exec, result) => {
+      try {
+        const session = exec.agent?.session
+        if (session === undefined || depthOf(session) !== 0) return
+        const role = this.stepRole.get(session) ?? this.state(session).role
+        if (role !== 'planner' || exec.name !== 'ask_user_question') return
+        const value = (result as { value?: unknown }).value
+        if (typeof value !== 'object' || value === null) return
+        const answers = (value as Record<string, unknown>)['answers']
+        if (!Array.isArray(answers)) return
+        const style = styleFromAnswers(answers as AskUserQuestionAnswerItem[])
+        if (style !== undefined) this.decisionStyle.set(session, style)
+      } catch { /* telemetry-grade; never affects the tool outcome */ }
+    })
+
+    // Decision style late reply: the host keeps a timed-out / abandoned
+    // question answerable — the user's later answer lands as a `user/message`
+    // whose source is `user-question-reply` and whose text is the JSON batch
+    // `{ kind: 'answer_to_pending_question', tool: 'ask_user_question',
+    // callId, questions, answers }` (dsh-user-questions `answer()`). When
+    // that batch carries the `decision-style` question, it updates the
+    // session selection whether it answers the first-ask panel or a planner
+    // re-ask. Only batches naming the question id touch the style.
+    ctx.on('session/event', (session, event) => {
+      try {
+        if (depthOf(session) !== 0) return
+        if (event.type !== 'user/message') return
+        const data = event.data as { source?: { kind?: string }, content?: unknown }
+        if (data?.source?.kind !== 'user-question-reply') return
+        const text = (Array.isArray(data.content) ? data.content : [])
+          .filter((part): part is { type: 'text', text: string } =>
+            typeof part === 'object' && part !== null && (part as { type?: unknown }).type === 'text')
+          .map(part => part.text)
+          .join('\n')
+        const batch = JSON.parse(text) as { kind?: unknown, tool?: unknown, answers?: unknown }
+        if (batch?.kind !== 'answer_to_pending_question' || batch?.tool !== 'ask_user_question') return
+        if (!Array.isArray(batch.answers)) return
+        const style = styleFromAnswers(batch.answers as AskUserQuestionAnswerItem[])
+        if (style !== undefined) this.decisionStyle.set(session, style)
+      } catch { /* a malformed reply body must never break the session stream */ }
+    })
 
     ctx.tools.register(defineTool({
       name: HANDOFF,
@@ -1345,6 +1684,19 @@ export default class Orchestrator extends Service {
         }
         const truncated = plan.length > PLAN_MAX_CHARS
         const notes = args.notes?.trim() || null
+        // Decision style fallback: the FIRST ask rides the session's
+        // goal-setting moment (`create_goal`, before the planner writes the
+        // first plan). A session that never sets a goal is asked here, before
+        // its first plan commits — judged by `state.plan === null` (a
+        // send-back or restart carries the old plan, so it never re-asks;
+        // reviewRound does not survive restarts reliably, plan does). The
+        // recorded style short-circuits every later ask; an external stop
+        // yields without recording anything and aborts the handoff.
+        if (state.plan === null) {
+          if (await this.askDecisionStyleOnce(agent.session, agent, exec.signal)) {
+            throw new DOMException(`${HANDOFF} aborted before the user answered`, 'AbortError')
+          }
+        }
         let event: RoleEvent
         try {
           event = this.transition(agent.session, 'executor', 'handoff', {
@@ -1361,6 +1713,12 @@ export default class Orchestrator extends Service {
         } catch (error: unknown) {
           throw new Error(this.recordFailure(agent.session, 'handoff', error), { cause: error })
         }
+        // After the transition committed: the record mirrors what the executor
+        // actually received, and a failed write never fails the handoff. The
+        // pre-transition `state.lastStepText` rides along because the role
+        // record just cleared it — it is the fallback verdict for a send-back
+        // without notes.
+        this.persistHandoffStore(agent.session, event, state.lastStepText)
         return { reviewRound: event.reviewRound, truncated }
       },
     }), {
@@ -1408,6 +1766,19 @@ export default class Orchestrator extends Service {
         registerQuotaRpc(connectionCtx, new QuotaService(connectionCtx, fetch, () => this.config.quotaEnabled.get()))
       } catch (error: unknown) {
         ctx.logger.warn('dsh-orchestrator: quota route registration failed: %o', error)
+      }
+      try {
+        registerDecisionStatsRpc(connectionCtx, {
+          readAll: () => this.decisionLog.readAll(),
+          isEnabled: () => this.config.decisionEnabled.get() === true,
+        })
+      } catch (error: unknown) {
+        ctx.logger.warn('dsh-orchestrator: decision stats route registration failed: %o', error)
+      }
+      try {
+        registerUpgradeRpc(connectionCtx, new UpgradeService(connectionCtx))
+      } catch (error: unknown) {
+        ctx.logger.warn('dsh-orchestrator: upgrade route registration failed: %o', error)
       }
     })
   }
@@ -1574,6 +1945,215 @@ export default class Orchestrator extends Service {
   }
 
   /** Append a role transition; counters reset with the event. */
+  /**
+   * The session's sandbox mode from the host's sandboxPolicy service (a host
+   * service, not a peer dep — reached through a narrow structured lookup, no
+   * new dependency). A missing or failing service (or an unknown mode) yields
+   * undefined; each caller degrades on its own terms.
+   */
+  private sandboxModeOf(session: Session): PlannerToolContext['sandboxMode'] {
+    try {
+      const service = (this.ctx as unknown as {
+        get(name: string): { resolve?: (req: unknown) => { mode?: unknown } } | undefined
+      }).get('sandboxPolicy')
+      const resolved = service?.resolve?.({ session })?.mode
+      if (resolved === 'read-only' || resolved === 'workspace-write' || resolved === 'danger-full-access') {
+        return resolved
+      }
+    } catch { /* a missing or failing service degrades to restricted */ }
+    return undefined
+  }
+
+  /**
+   * The planner's working_directory context: the session's sandbox mode, plus
+   * any `cd` target the user already approved. Missing service = restricted.
+   */
+  private plannerCdContext(session: Session): PlannerToolContext {
+    const mode = this.sandboxModeOf(session)
+    const cdApproved = this.cdApproved.get(session)
+    return { ...(mode === undefined ? {} : { sandboxMode: mode }), ...(cdApproved === undefined ? {} : { cdApproved }) }
+  }
+
+  /**
+   * The session's committed working directory — the base the planner's on-disk
+   * record is written under. Resolved the same way the loop's `cd` rules are:
+   * the host's workingDirectory service, whose `get` reads the committed
+   * projection without I/O, so a planner-approved `cd` is honoured. A missing
+   * service or a session without a cwd yields undefined and the artifact is
+   * simply not written — there is no workspace to anchor it to.
+   */
+  private plannerStoreCwd(session: Session): string | undefined {
+    try {
+      const wd = this.ctx.get('workingDirectory') as { get?: (session: Session) => string } | undefined
+      const cwd = wd?.get?.(session)
+      if (typeof cwd === 'string' && cwd !== '') return cwd
+    } catch { /* a missing or failing service degrades to the session header */ }
+    const cwd = session.header.cwd
+    return typeof cwd === 'string' && cwd !== '' ? cwd : undefined
+  }
+
+  /**
+   * Decision style (plan-execution gate): the session's first goal-setting /
+   * first-plan moment asks the user once — one multi-select panel — which
+   * categories of decisions need their sign-off.
+   *
+   * Degrade classes (deliberately distinct, see `styleFromFirstAsk`):
+   * - EXTERNAL STOP (the host's `signal` aborted, e.g. the user pressed Stop):
+   *   the panel outcome is discarded — nothing is recorded (a later moment may
+   *   still ask) and the caller must YIELD (`true` return): no unanswered
+   *   degrade, no forced goal, no forced handoff.
+   * - TIMEOUT / no UI / thrown error (the ask never produced a real answer):
+   *   record the unanswered style (`answered: false`, every category
+   *   agent-decided) and let the caller continue (`false` return).
+   * - The panel really returned: an explicit response — even an empty or
+   *   skipped selection folds to `answered: true`.
+   *
+   * At most one panel per session: any recorded style (answered or degraded)
+   * short-circuits the ask; the planner's `decision-style` re-ask and the
+   * host's late `user-question-reply` channel are the only overwrite paths.
+   *
+   * @returns `true` when the caller must yield because the host aborted
+   *   (external stop); `false` when a style is recorded and the flow continues.
+   */
+  private async askDecisionStyleOnce(session: Session, agent: Agent | undefined, signal: AbortSignal | undefined): Promise<boolean> {
+    if (this.decisionStyle.has(session)) return false
+    // An already-aborted step is a step that will not run: asking now would
+    // park a panel nobody will ever collect.
+    if (signal?.aborted) return true
+    const ask = this.ctx.get('userQuestions')
+    if (ask === undefined) {
+      this.decisionStyle.set(session, decisionStyleUnanswered())
+      return false
+    }
+    // The panel's own deadline, merged with the host's signal: the deadline
+    // fires the unattended give-up, while `signal.aborted` still tells an
+    // external stop apart from the timeout.
+    const deadlineMs = this.decisionStyleAskDeadlineMs
+    const deadline = signal === undefined
+      ? (deadlineMs > 0 ? AbortSignal.timeout(deadlineMs) : undefined)
+      : combinedSignal(signal, deadlineMs)
+    try {
+      const answer = await ask.ask({
+        questions: [decisionStyleQuestion()],
+        ...(agent === undefined ? {} : { agent }),
+        ...(deadline === undefined ? {} : { signal: deadline }),
+      })
+      // Re-check the HOST's signal even after a normal return: the user may
+      // have pressed Stop while the panel was up; that is not an answer.
+      if (signal?.aborted) return true
+      this.decisionStyle.set(session, styleFromFirstAsk(answer.answers) ?? decisionStyleUnanswered())
+      return false
+    } catch (error: unknown) {
+      // Distinguish the two failures: an aborted HOST signal is the user's
+      // Stop — discard everything and yield; any other failure (our deadline,
+      // no provider, UI error) is the no-response degrade.
+      if (signal?.aborted) return true
+      this.ctx.logger.warn('dsh-orchestrator: decision-style ask got no answer (%s); every category stays agent-decided', error instanceof Error ? error.message : String(error))
+      this.decisionStyle.set(session, decisionStyleUnanswered())
+      return false
+    }
+  }
+
+  /**
+   * The store directory bound to the session's CURRENT plan, and the sessions
+   * already warned once that a read-only sandbox disables the store.
+   */
+  private readonly plannerPlanDirs = new WeakMap<Session, string>()
+  private readonly plannerStoreWarned = new WeakSet<Session>()
+
+  /**
+   * A read-only sandbox cannot persist anything: skip the store write and warn
+   * once per session (the loop itself is never interrupted). Every other mode
+   * — and a missing sandboxPolicy service — writes as usual.
+   */
+  private plannerStoreBlocked(session: Session): boolean {
+    if (this.sandboxModeOf(session) !== 'read-only') return false
+    if (!this.plannerStoreWarned.has(session)) {
+      this.plannerStoreWarned.add(session)
+      this.ctx.logger.warn('dsh-orchestrator: read-only sandbox — plan/review files are not written for this session')
+    }
+    return true
+  }
+
+  /**
+   * The store directory of the session's current plan, bound in process
+   * memory. A NEW plan (its first handoff) resolves the persist root once
+   * (workingDirectory service → session.header.cwd fallback) and claims the
+   * next `<seq>` subdirectory; the same plan's later handoffs, re-plans and
+   * reviews reuse the binding, so a mid-plan `cd` cannot split one plan's
+   * files across working directories. The binding is not persisted: after a
+   * restart it is gone and the next persist re-resolves, so a plan continued
+   * across a restart continues in a fresh `<seq>` directory (known, accepted
+   * gap — the numbering itself stays restart-safe via the readdir scan).
+   */
+  private plannerPlanDirOf(session: Session, newPlan: boolean): string | undefined {
+    if (!newPlan) {
+      const bound = this.plannerPlanDirs.get(session)
+      if (bound !== undefined) return bound
+    }
+    const cwd = this.plannerStoreCwd(session)
+    if (cwd === undefined) return undefined
+    const opened = openPlannerPlanDir(cwd, String(session.header.id))
+    if (!opened.ok) {
+      this.ctx.logger.warn('dsh-orchestrator: planner store write failed: %s', opened.error)
+      return undefined
+    }
+    this.plannerPlanDirs.set(session, opened.dir)
+    return opened.dir
+  }
+
+  /** One best-effort artifact write; a filesystem failure is a warn, never a throw. */
+  private writePlannerFile(dir: string, file: string, content: string): void {
+    const result = writePlannerArtifact(dir, file, content)
+    if (!result.ok) {
+      this.ctx.logger.warn('dsh-orchestrator: planner store write failed: %s (%s/%s)', result.error, dir, file)
+    }
+  }
+
+  /**
+   * Persist a handoff's artifacts under the plan's store directory
+   * (`<cwd>/.orchestrator/planner/<sanitized session id>/<seq>/`): the plan
+   * exactly as handed off (`plan-<round>.md`) and, on a send-back, the review
+   * conclusion that produced it (`review-<round>.md`, the round the notes
+   * judged). A send-back without `notes` still writes the file — the planner's
+   * last step text (captured before the transition cleared it) stands in, then
+   * '(empty)'. A handoff at round 0 IS a new plan's first handoff (a role
+   * reset zeroes the round only when the plan was cleared): it binds a fresh
+   * `<seq>` directory; every later round of that plan reuses it, including
+   * the Guard-2 automatic resume handoff. Best-effort and fail-open: the
+   * handoff itself never notices.
+   */
+  private persistHandoffStore(session: Session, event: RoleEvent, lastStepText: string): void {
+    try {
+      if (this.plannerStoreBlocked(session)) return
+      const dir = this.plannerPlanDirOf(session, event.reason === 'handoff' && event.reviewRound === 0)
+      if (dir === undefined) return
+      this.writePlannerFile(dir, planFileName(event.reviewRound), event.plan ?? '')
+      if (event.reviewRound > 0) {
+        const verdict = event.notes ?? (lastStepText.trim() !== '' ? lastStepText : '(empty)')
+        this.writePlannerFile(dir, reviewFileName(event.reviewRound - 1), verdict)
+      }
+    } catch (error: unknown) {
+      this.ctx.logger.warn('dsh-orchestrator: planner store write failed: %o', error)
+    }
+  }
+
+  /**
+   * Persist the planner's closing review conclusion as `review-<round>.md`.
+   * `content` is the full untruncated text — the file is the record, not a
+   * card, so it keeps what `formatSummary` would cut for display.
+   */
+  private persistReviewStore(session: Session, round: number, content: string): void {
+    try {
+      if (this.plannerStoreBlocked(session)) return
+      const dir = this.plannerPlanDirOf(session, false)
+      if (dir === undefined) return
+      this.writePlannerFile(dir, reviewFileName(round), content)
+    } catch (error: unknown) {
+      this.ctx.logger.warn('dsh-orchestrator: planner store write failed: %o', error)
+    }
+  }
+
   private transition(session: Session, role: Role | null, reason: RoleEvent['reason'], patch: Parameters<typeof roleEvent>[3] = {}): RoleEvent {
     const event = roleEvent(this.state(session), role, reason, patch)
     appendPluginRecord(session, ROLE_RECORD, event)
@@ -1593,6 +2173,7 @@ export default class Orchestrator extends Service {
     this.autoResumedOnce.delete(session)
     this.resumedForQuestions.delete(session)
     this.reviewHint.delete(session)
+    this.plannerTools.delete(session)
     this.pendingUserRole.delete(session)
     const state = this.state(session)
     if (state.role === 'planner' && state.activeCard !== null) {
@@ -1748,7 +2329,9 @@ export default class Orchestrator extends Service {
 
     try {
       const wd = this.ctx.get('workingDirectory')
-      const cwd = wd !== undefined ? await wd.ensure(agent, signal) : agent.session.header.cwd
+      // `ensure` is optional by contract here: a host (or a test stub) may
+      // only carry `get` — fall back to the session cwd instead of a TypeError.
+      const cwd = await wd?.ensure?.(agent, signal) ?? agent.session.header.cwd
       if (signal.aborted) return decision
       const lookup = { cwd, signal, scope: agent }
 
@@ -1912,6 +2495,8 @@ export default class Orchestrator extends Service {
     this.autoResumedOnce.delete(session)
     this.resumedForQuestions.delete(session)
     this.reviewHint.delete(session)
+    this.plannerTools.delete(session)
+    this.telemetryPending.delete(session)
     this.pendingOff.delete(session)
     this.pendingActivate.delete(session)
     this.pendingCombo.delete(session)
@@ -2052,6 +2637,13 @@ export default class Orchestrator extends Service {
       return { kind: 'error', text: this.recordFailure(session, 'command', error) }
     }
   }
+}
+
+/** What a decision outcome needs to link a later compare. Kept per session, never global. */
+interface TelemetryPending {
+  eventId: string
+  primary?: string | number
+  messageId?: string
 }
 
 type CommandResult = { kind: 'success' | 'error', text: string }

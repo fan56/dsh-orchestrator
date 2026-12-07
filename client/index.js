@@ -64,6 +64,7 @@ window.__ModuleLoader__.load({
       // `decisionReviewThreshold` is deliberately absent: it is a 0-1 ratio, not
       // an integer, so it gets its own input and its own check.
       decisionTimeoutMs: { min: 100, max: 60000, fallback: 3000, label: 'decisionTimeoutShort' },
+      decisionLogRetentionDays: { min: 1, max: 30, fallback: 7, label: 'decisionRetentionShort' },
     }
     const ROLES = ['planner', 'executor']
     /**
@@ -75,7 +76,7 @@ window.__ModuleLoader__.load({
     const DECISION_KEYS = [
       'decisionEnabled', 'decisionClassify', 'decisionReview', 'decisionGoal',
       'decisionBackend', 'decisionModel', 'decisionTimeoutMs',
-      'decisionReviewMode', 'decisionReviewThreshold',
+      'decisionReviewMode', 'decisionReviewThreshold', 'decisionLogRetentionDays',
     ]
     const ROUTE_FIELDS = ['provider', 'model', 'effort']
     /** The one shape every named combo must satisfy (default route keeps its own name). */
@@ -151,6 +152,14 @@ window.__ModuleLoader__.load({
         noWorkspaces: '还没有已注册的工作区：先在左侧添加工作区，或先在全局作用域配置。',
         workspaceOnlyHint: '这一层只写与全局不同的值；改回与全局一致会自动继承全局。',
         workspaceFallback: '（工作区）',
+        scopeWarning: '正在编辑工作区 {path} 的专属配置：模型额度与决策层是全局配置，需切回「全局」才能修改。',
+        scopeBack: '切回全局',
+        versionLatest: '已是最新',
+        versionUpdate: '有新版本 {latest}',
+        upgrade: '升级',
+        upgrading: '升级中…',
+        versionUpgraded: '已升级到 {version}，重启应用后生效',
+        upgradeFailed: '升级失败',
         dockTitle: 'Orchestrator',
         rolePlanner: '规划',
         roleExecutor: '执行',
@@ -276,6 +285,18 @@ window.__ModuleLoader__.load({
         decisionTimeoutLabel: '单次超时（毫秒）',
         decisionTimeoutHint: '一次决策调用的总预算；超时按失败处理，循环继续。',
         decisionTimeoutShort: '决策超时',
+        decisionRetentionLabel: '埋点保留天数',
+        decisionRetentionHint: '本机决策记录保留 1–30 天，默认 7 天；只存标签、置信度和耗时，不存消息原文。',
+        decisionRetentionShort: '保留天数',
+        decisionStatsTitle: '决策埋点统计',
+        decisionStatsHint: '统计来自本机 decisions.jsonl；calls = 调用次数，p50/p95 = 单次耗时分位数，一致率只算已比对事件。',
+        decisionStatsEmpty: '暂无数据',
+        decisionStatsDisabled: '决策层未开启',
+        decisionStatsSite: '调用点',
+        decisionStatsCalls: '次数',
+        decisionStatsP50: 'p50',
+        decisionStatsP95: 'p95',
+        decisionStatsAgreed: '一致率',
         decisionReviewTitle2: '审核',
         decisionReviewModeLabel: '审核模式',
         decisionReviewModeHint: 'hint 只把判断注入提示词，planner 仍自己决定；gate 在置信度够高时直接结束本轮审核。',
@@ -358,6 +379,14 @@ window.__ModuleLoader__.load({
         noWorkspaces: 'No workspace is registered yet: add one in the sidebar first, or configure the global scope.',
         workspaceOnlyHint: 'This layer stores only values that differ from the global one; matching the global value inherits it again.',
         workspaceFallback: '(workspace)',
+        scopeWarning: 'Editing the workspace {path} override: model quota and the decision layer are global settings — switch back to Global to edit them.',
+        scopeBack: 'Back to global',
+        versionLatest: 'up to date',
+        versionUpdate: 'new version {latest}',
+        upgrade: 'Upgrade',
+        upgrading: 'Upgrading…',
+        versionUpgraded: 'Upgraded to {version}; restart the app to load it',
+        upgradeFailed: 'Upgrade failed',
         dockTitle: 'Orchestrator',
         rolePlanner: 'Plan',
         roleExecutor: 'Execute',
@@ -483,6 +512,18 @@ window.__ModuleLoader__.load({
         decisionTimeoutLabel: 'Per-call timeout (ms)',
         decisionTimeoutHint: 'Total budget for one decision call; a timeout counts as a failure and the loop continues.',
         decisionTimeoutShort: 'decision timeout',
+        decisionRetentionLabel: 'Telemetry retention (days)',
+        decisionRetentionHint: 'Keep local decision events for 1–30 days (default 7). Labels, confidence and timing only — no message text.',
+        decisionRetentionShort: 'retention days',
+        decisionStatsTitle: 'Decision telemetry',
+        decisionStatsHint: 'Read from the local decisions.jsonl. calls = invocations, p50/p95 = per-call latency percentiles, agreement counts compared events only.',
+        decisionStatsEmpty: 'No data yet',
+        decisionStatsDisabled: 'Decision layer is off',
+        decisionStatsSite: 'Site',
+        decisionStatsCalls: 'Calls',
+        decisionStatsP50: 'p50',
+        decisionStatsP95: 'p95',
+        decisionStatsAgreed: 'Agreement',
         decisionReviewTitle2: 'Review',
         decisionReviewModeLabel: 'Review mode',
         decisionReviewModeHint: 'hint injects the verdict into the prompt and the planner still decides; gate closes the review round when confidence is high enough.',
@@ -603,6 +644,7 @@ window.__ModuleLoader__.load({
         decisionTimeoutMs: countOf(values, 'decisionTimeoutMs'),
         decisionReviewMode: reviewModeOf(values),
         decisionReviewThreshold: thresholdOf(values),
+        decisionLogRetentionDays: countOf(values, 'decisionLogRetentionDays'),
       }
     }
 
@@ -622,6 +664,11 @@ window.__ModuleLoader__.load({
       return route.provider !== '' && route.model !== '' && route.provider !== VIRTUAL
     }
 
+    /** Whether a route has any value at all (an all-empty route is "not configured yet"). */
+    function routeTouched(route) {
+      return route.provider !== '' || route.model !== '' || route.effort !== ''
+    }
+
     /** Validation messages for a draft, in the shape the page shows. */
     function validate(values, t) {
       const errors = []
@@ -637,17 +684,16 @@ window.__ModuleLoader__.load({
         }
         if (routeErrors === 0 && sameRoute(routes.planner, routes.executor)) errors.push(`${prefix}${t('errSame')}`)
       }
-      const needsRoutes = values.enabled || ROLES.some(role => {
-        const route = values[role]
-        return route.provider !== '' || route.model !== '' || route.effort !== ''
-      })
+      const needsRoutes = values.enabled || ROLES.some(role => routeTouched(values[role]))
       if (needsRoutes) checkRoutes(values, '')
       for (const [name, combo] of Object.entries(combosOf(values))) {
         if (!COMBO_NAME_RE.test(name) || name === 'orchestrator') {
           errors.push(`combos.${name}: ${t('errComboName')}`)
           continue
         }
-        checkRoutes(combo, `combos.${name}: `)
+        // A just-created combo has two empty routes; it is saved as-is and
+        // configured afterwards. Only a partly filled combo is an error.
+        if (ROLES.some(role => routeTouched(combo[role]))) checkRoutes(combo, `combos.${name}: `)
       }
       for (const [key, limit] of Object.entries(LIMITS)) {
         const value = values[key]
@@ -672,6 +718,14 @@ window.__ModuleLoader__.load({
         if (error.startsWith(`${t('decisionThresholdLabel')}:`)) {
           out.decisionReviewThreshold = error.split(': ').slice(1).join(': ')
         }
+        // Route errors: `planner: msg`, `combos.glm: executor: msg`; a
+        // planner/executor collision (`combos.glm: msg`) lands on the executor.
+        const routeError = /^((?:combos\.[^.:]+: )?)(?:(planner|executor): )?(.*)$/.exec(error)
+        if (routeError !== null && (routeError[1] !== '' || routeError[2] !== undefined)) {
+          const scope = routeError[1] !== undefined ? routeError[1].slice(0, -2) : ''
+          const role = routeError[2] !== undefined ? routeError[2] : 'executor'
+          out[`${scope}${scope === '' ? '' : '.'}${role}`] = routeError[3]
+        }
       }
       return out
     }
@@ -679,8 +733,8 @@ window.__ModuleLoader__.load({
     /** Only the leaves that differ from the accepted values, as settings path ops. */
     function diffOps(accepted, next) {
       const ops = []
-      const put = (path, value, previous) => {
-        if (JSON.stringify(value) !== JSON.stringify(previous)) ops.push({ op: 'set', path, value })
+      const put = (path, value, previous, force = false) => {
+        if (force || JSON.stringify(value) !== JSON.stringify(previous)) ops.push({ op: 'set', path, value })
       }
       put(['enabled'], next.enabled, accepted.enabled)
       put(['workspaceScoped'], next.workspaceScoped, accepted.workspaceScoped)
@@ -691,9 +745,12 @@ window.__ModuleLoader__.load({
       const before = combosOf(accepted)
       const after = combosOf(next)
       for (const [name, combo] of Object.entries(after)) {
+        // A combo the Host does not have yet is written even when every leaf
+        // is empty: zero ops would read as "nothing to save" and drop it.
+        const isNew = !Object.hasOwn(before, name)
         for (const role of ROLES) {
           for (const field of ROUTE_FIELDS) {
-            put(['combos', name, role, field], combo[role][field], before[name]?.[role]?.[field] ?? '')
+            put(['combos', name, role, field], combo[role][field], before[name]?.[role]?.[field] ?? '', isNew && field !== 'effort')
           }
         }
       }
@@ -751,9 +808,12 @@ window.__ModuleLoader__.load({
       // inherit the global values, so a workspace draft stays a complete,
       // valid draft (validate() checks decisionTimeoutMs and the threshold on
       // every autosave — dropping them here made every workspace edit fail
-      // with "some fields are invalid").
+      // with "some fields are invalid"). Iterate DECISION_KEYS itself, not a
+      // copied list: a copied list drifted during the 0.8.0 merge (master's
+      // fold predated decisionLogRetentionDays) and reintroduced exactly this
+      // failure for the retention field.
       const decision = {}
-      for (const key of ['decisionEnabled', 'decisionClassify', 'decisionReview', 'decisionGoal', 'decisionBackend', 'decisionModel', 'decisionTimeoutMs', 'decisionReviewMode', 'decisionReviewThreshold']) {
+      for (const key of DECISION_KEYS) {
         decision[key] = base[key]
       }
       return {
@@ -912,6 +972,11 @@ window.__ModuleLoader__.load({
     const QUOTA_API_PATH = '/api/dsh-orchestrator/quota'
     /** The channel-relative RPC method: `connection.rpc.call('/api', <method>)`. */
     const QUOTA_RPC_METHOD = 'dsh-orchestrator/quota'
+    /** The exact /api route and RPC method for the read-only decision stats table. */
+    const DECISION_STATS_API_PATH = '/api/dsh-orchestrator/decision-stats'
+    const DECISION_STATS_RPC_METHOD = 'dsh-orchestrator/decision-stats'
+    /** The exact /api route and RPC method behind the version chip (check + run). */
+    const UPGRADE_RPC_METHOD = 'dsh-orchestrator/upgrade'
 
     /**
      * Percent remaining → chip level, worst window wins: `err` below 10 (red),
@@ -939,6 +1004,61 @@ window.__ModuleLoader__.load({
     function formatQuota(windows) {
       if (!Array.isArray(windows)) return ''
       return windows.map(quotaWindowText).filter(text => text !== '').join(' | ')
+    }
+
+    // ---------------------------------------------------------------- version chip
+
+    /** Numeric-triple semver compare; a prerelease ranks below the equal release. Malformed input is never newer. */
+    function isNewerVersion(candidate, installed) {
+      const a = versionPartsOf(candidate)
+      const b = versionPartsOf(installed)
+      if (a === null || b === null) return false
+      for (let i = 0; i < 3; i += 1) {
+        if (a.nums[i] !== b.nums[i]) return a.nums[i] > b.nums[i]
+      }
+      if (a.pre === null && b.pre === null) return false
+      if (a.pre === null) return true
+      if (b.pre === null) return false
+      const idsA = a.pre.split('.')
+      const idsB = b.pre.split('.')
+      for (let i = 0; i < Math.max(idsA.length, idsB.length); i += 1) {
+        const x = idsA[i]
+        const y = idsB[i]
+        if (x === undefined) return true
+        if (y === undefined) return false
+        const xNumeric = /^\d+$/.test(x)
+        const yNumeric = /^\d+$/.test(y)
+        if (xNumeric && yNumeric) {
+          const delta = Number(x) - Number(y)
+          if (delta !== 0) return delta > 0
+          continue
+        }
+        if (xNumeric !== yNumeric) return xNumeric
+        if (x !== y) return x > y
+      }
+      return false
+    }
+
+    /** `1.2.3-rc.1` → `{nums:[1,2,3], pre:'rc.1'}`; anything else → null. */
+    function versionPartsOf(value) {
+      const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z][0-9A-Za-z.-]*))?(?:\+[0-9A-Za-z.-]+)?$/.exec(String(value).trim())
+      return match === null ? null : { nums: [Number(match[1]), Number(match[2]), Number(match[3])], pre: match[4] !== undefined ? match[4] : null }
+    }
+
+    /**
+     * The version chip's render state from one check reply. Everything but
+     * `up-to-date` stays hidden: the client bundle can be fresh while the host
+     * half is still the restarted-old one, and a missing route must not read
+     * as a breakage — the chip simply does not render that session.
+     */
+    function upgradeChipOf(reply, t) {
+      if (typeof t !== 'function') t = (key) => key
+      if (reply === null || typeof reply !== 'object' || typeof reply.current !== 'string' || reply.current === '') return null
+      if (typeof reply.latest !== 'string' || reply.latest === '') return null
+      if (reply.updateAvailable !== true) {
+        return { state: 'current', text: `v${reply.current} · ${t('versionLatest')}`, button: false }
+      }
+      return { state: 'update', text: `v${reply.current} → v${reply.latest}`, button: true, latest: reply.latest }
     }
 
     /** Soonest reset countdown across the windows, as `2h 15m` / `3d`; '' when none discloses one. */
@@ -1094,6 +1214,20 @@ window.__ModuleLoader__.load({
       status: { margin: 0, fontSize: '12px', color: 'var(--dsw-alias-label-secondary)', flex: '1 1 220px' },
       error: { margin: 0, fontSize: '12px', color: 'var(--dsw-alias-state-error-primary)' },
       saved: { margin: 0, fontSize: '12px', color: 'var(--orc-ok, var(--dsw-alias-state-success-primary))' },
+      warn: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: '8px',
+        flexWrap: 'wrap',
+        margin: 0,
+        padding: '8px 12px',
+        borderRadius: '6px',
+        fontSize: '12px',
+        color: 'var(--dsw-alias-state-error-primary)',
+        background: 'color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, transparent)',
+        border: '1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 30%, transparent)',
+      },
+      warnText: { margin: 0, flex: '1 1 240px' },
       actions: { display: 'flex', gap: '8px', marginLeft: 'auto' },
       button: {
         padding: '5px 12px',
@@ -1136,6 +1270,70 @@ window.__ModuleLoader__.load({
         background: 'var(--dsw-alias-bg-module-platform)',
         fontWeight: 600,
       },
+      tabRow: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' },
+      chipIdle: {
+        fontSize: '12px',
+        color: 'var(--dsw-alias-label-secondary)',
+        padding: '4px 10px',
+        borderRadius: '999px',
+        border: '1px solid var(--dsw-alias-border-l2)',
+        whiteSpace: 'nowrap',
+        fontVariantNumeric: 'tabular-nums',
+      },
+      chipUpdate: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: '8px',
+        fontSize: '12px',
+        color: 'var(--orc-warn, var(--dsw-alias-state-warn-primary))',
+        padding: '4px 10px',
+        borderRadius: '999px',
+        border: '1px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary) 35%, transparent)',
+        background: 'color-mix(in srgb, var(--dsw-alias-state-warn-primary) 10%, transparent)',
+        whiteSpace: 'nowrap',
+        fontVariantNumeric: 'tabular-nums',
+      },
+      chipUpgraded: {
+        fontSize: '12px',
+        color: 'var(--orc-ok, var(--dsw-alias-state-success-primary))',
+        padding: '4px 10px',
+        borderRadius: '999px',
+        border: '1px solid color-mix(in srgb, var(--dsw-alias-state-success-primary) 30%, transparent)',
+        background: 'color-mix(in srgb, var(--dsw-alias-state-success-primary) 8%, transparent)',
+        whiteSpace: 'nowrap',
+      },
+      chipFailed: {
+        fontSize: '12px',
+        color: 'var(--dsw-alias-state-error-primary)',
+        padding: '4px 10px',
+        borderRadius: '999px',
+        border: '1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 30%, transparent)',
+        whiteSpace: 'nowrap',
+      },
+      table: {
+        width: '100%',
+        borderCollapse: 'separate',
+        borderSpacing: 0,
+        border: '1px solid var(--dsw-alias-border-l2)',
+        borderRadius: '8px',
+        overflow: 'hidden',
+        fontSize: '12.5px',
+      },
+      th: {
+        textAlign: 'left',
+        fontWeight: 600,
+        padding: '6px 10px',
+        borderBottom: '1px solid var(--dsw-alias-border-l2)',
+        color: 'var(--dsw-alias-label-secondary)',
+        whiteSpace: 'nowrap',
+      },
+      td: {
+        padding: '6px 10px',
+        borderBottom: '1px solid var(--orc-border-soft, var(--dsw-alias-border-l2))',
+        fontVariantNumeric: 'tabular-nums',
+      },
+      thNum: { textAlign: 'right' },
+      tdNum: { textAlign: 'right' },
     }
 
     // ---------------------------------------------------------------- components
@@ -1148,7 +1346,7 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function RoleSection({ role, t, values, groups, catalogStatus, disabled, onRoute }) {
+    function RoleSection({ role, t, values, groups, catalogStatus, disabled, onRoute, error }) {
       const route = values[role]
       const modelInfo = modelOf(groups, route.provider, route.model)
       const group = Array.isArray(groups) ? groups.find(candidate => candidate.id === route.provider) : undefined
@@ -1171,6 +1369,7 @@ window.__ModuleLoader__.load({
           h('h4', { style: S.sectionTitle }, t(role === 'planner' ? 'plannerTitle' : 'executorTitle')),
         ),
         h('p', { style: S.sectionDesc }, t(role === 'planner' ? 'plannerDesc' : 'executorDesc')),
+        error ? h('p', { style: S.error, 'data-error': `${role}` }, error) : null,
         h('div', { style: S.grid },
           h(Field, { label: t('provider'), field: `${role}.provider` },
             h('select', {
@@ -1261,6 +1460,13 @@ window.__ModuleLoader__.load({
       // The page has two top-level tabs; `loop` is the historical body and the
       // default, so an existing user opens exactly the page they expect.
       const [pageTab, setPageTab] = useState('loop')
+      const [decisionStats, setDecisionStats] = useState(null)
+      // Version chip: one `check` per mount (plus explicit retries via
+      // `checkEpoch`), one `run` per click. `check` is only a version string
+      // — the chip stays hidden while it is pending or failed, so an old host
+      // (route not registered yet) shows nothing.
+      const [upgrade, setUpgrade] = useState({ phase: 'idle', reply: null })
+      const [checkEpoch, setCheckEpoch] = useState(0)
       const [newComboName, setNewComboName] = useState('')
       const [workspaceRows, setWorkspaceRows] = useState(() => (workspaceStore !== null ? workspaceStore.snapshot() : []))
       // The last successfully written values (keyed by effective scope), the
@@ -1275,6 +1481,72 @@ window.__ModuleLoader__.load({
       useEffect(() => (workspaceStore === null
         ? undefined
         : workspaceStore.subscribe(() => { setWorkspaceRows(workspaceStore.snapshot()) })), [])
+      // Read-only stats: one RPC when the Decision tab opens. A missing
+      // connection or a failed call leaves the table empty — never block the
+      // settings form on telemetry.
+      useEffect(() => {
+        if (pageTab !== 'decision') return
+        let live = true
+        const host = pluginCtx
+        if (host === null) return
+        const connection = typeof host.get === 'function' ? host.get('connection') : host.connection
+        if (!connection || typeof connection.rpc?.call !== 'function') return
+        connection.rpc.call('/api', DECISION_STATS_RPC_METHOD, {})
+          .then(result => {
+            const value = result && typeof result === 'object' && result.ok === true ? result.value : result && result.ok === undefined ? result : null
+            if (live) setDecisionStats(value && typeof value === 'object' ? value : null)
+          })
+          .catch(() => { if (live) setDecisionStats(null) })
+        return () => { live = false }
+      }, [pageTab])
+
+      // One version check per mount (re-armed only by bumping `checkEpoch` —
+      // the retry button — never by phase changes, so settling a check cannot
+      // loop into another one). A missing connection, a missing route, or a
+      // failed call all leave the chip hidden — never a red error on a
+      // cosmetic chip.
+      useEffect(() => {
+        let live = true
+        const host = pluginCtx
+        const connection = host !== null && typeof host.get === 'function' ? host.get('connection') : null
+        if (!connection || typeof connection.rpc?.call !== 'function') return undefined
+        setUpgrade(current => (current.phase === 'checking' ? current : { phase: 'checking', reply: null }))
+        connection.rpc.call('/api', UPGRADE_RPC_METHOD, { action: 'check' })
+          .then(result => {
+            if (!live) return
+            const value = result && result.ok === true && result.value && typeof result.value === 'object' ? result.value : null
+            setUpgrade({ phase: 'idle', reply: value })
+          })
+          .catch(() => { if (live) setUpgrade({ phase: 'idle', reply: null }) })
+        return () => { live = false }
+      }, [checkEpoch])
+
+      /** Run the upgrade, then re-check so the chip reflects the new pin. */
+      const runUpgrade = () => {
+        if (upgrade.phase === 'running' || upgrade.phase === 'checking') return
+        const reply = upgrade.reply
+        const chip = upgradeChipOf(reply)
+        if (chip === null || !chip.button) return
+        setUpgrade(current => ({ ...current, phase: 'running' }))
+        const host = pluginCtx
+        const connection = host !== null && typeof host.get === 'function' ? host.get('connection') : null
+        if (!connection || typeof connection.rpc?.call !== 'function') {
+          setUpgrade({ phase: 'failed', reply })
+          return
+        }
+        connection.rpc.call('/api', UPGRADE_RPC_METHOD, { action: 'run', target: chip.latest })
+          .then(result => {
+            const version = result && result.ok === true && result.value && typeof result.value.version === 'string' ? result.value.version : null
+            setUpgrade(version !== null ? { phase: 'done', upgradedTo: version } : { phase: 'failed', reply })
+          })
+          .catch(() => { setUpgrade({ phase: 'failed', reply }) })
+      }
+
+      /** Re-arm the version check after a failed run (or a later look). */
+      const retryUpgrade = () => {
+        setUpgrade(current => ({ phase: 'idle', reply: current.reply }))
+        setCheckEpoch(epoch => epoch + 1)
+      }
 
       const raw = snapshot && snapshot.value && typeof snapshot.value === 'object' ? snapshot.value : {}
       const scoped = scopedOf(raw)
@@ -1308,6 +1580,7 @@ window.__ModuleLoader__.load({
       // Named combos are global-only; the role editors and the footer follow
       // the selected tab, falling back to an empty route for a combo removed
       // by an edit elsewhere.
+      const routeErrorPrefix = comboTab === 'orchestrator' ? '' : `combos.${comboTab}.`
       const activeRoutes = comboTab === 'orchestrator'
         ? values
         : (values.combos[comboTab] || { planner: routeOf(null, 'planner'), executor: routeOf(null, 'executor') })
@@ -1557,7 +1830,59 @@ window.__ModuleLoader__.load({
               }),
               fieldErrors.decisionTimeoutMs ? h('span', { style: S.error, 'data-error': 'decisionTimeoutMs' }, fieldErrors.decisionTimeoutMs) : null,
             ),
+            h(Field, { label: t('decisionRetentionLabel'), hint: t('decisionRetentionHint'), field: 'decisionLogRetentionDays' },
+              h('input', {
+                style: S.control,
+                type: 'number',
+                min: LIMITS.decisionLogRetentionDays.min,
+                max: LIMITS.decisionLogRetentionDays.max,
+                step: 1,
+                value: values.decisionLogRetentionDays,
+                disabled: decisionDisabled,
+                'aria-label': t('decisionRetentionLabel'),
+                'data-field': 'decisionLogRetentionDays',
+                onChange: event => { onCount('decisionLogRetentionDays', event.target.value) },
+              }),
+              fieldErrors.decisionLogRetentionDays ? h('span', { style: S.error, 'data-error': 'decisionLogRetentionDays' }, fieldErrors.decisionLogRetentionDays) : null,
+            ),
           ),
+        ),
+        h('section', { style: S.section, 'data-role': 'decision-stats' },
+          h('div', { style: S.sectionHead }, h('h4', { style: S.sectionTitle }, t('decisionStatsTitle'))),
+          h('p', { style: S.hint }, t('decisionStatsHint')),
+          (() => {
+            const sites = decisionStats && decisionStats.sites && typeof decisionStats.sites === 'object' ? decisionStats.sites : null
+            const rows = sites === null ? [] : ['classify', 'review', 'goal']
+            const hasData = rows.some(site => {
+              const row = sites && sites[site]
+              return row && (row.calls > 0 || row.compared > 0)
+            })
+            if (decisionStats && decisionStats.enabled === false) return h('p', { style: S.hint, 'data-role': 'decision-stats-disabled' }, t('decisionStatsDisabled'))
+            if (!hasData) return h('p', { style: S.hint, 'data-role': 'decision-stats-empty' }, t('decisionStatsEmpty'))
+            const cell = (key, value, numeric) => h('td', {
+              style: numeric ? Object.assign({}, S.td, S.tdNum) : S.td,
+              'data-field': key,
+            }, value)
+            const pct = row => row.compared > 0 ? `${Math.round(row.agreed / row.compared * 100)}%` : '—'
+            return h('table', { style: S.table, 'data-role': 'decision-stats-table' },
+              h('thead', {}, h('tr', {},
+                h('th', { style: S.th }, t('decisionStatsSite')),
+                h('th', { style: Object.assign({}, S.th, S.thNum) }, t('decisionStatsCalls')),
+                h('th', { style: Object.assign({}, S.th, S.thNum) }, t('decisionStatsP50')),
+                h('th', { style: Object.assign({}, S.th, S.thNum) }, t('decisionStatsP95')),
+                h('th', { style: Object.assign({}, S.th, S.thNum) }, t('decisionStatsAgreed')),
+              )),
+              h('tbody', {}, rows.map(site => {
+                const row = (sites && sites[site]) || {}
+                const calls = Number.isFinite(row.calls) ? row.calls : 0
+                const p50 = Number.isFinite(row.p50) ? Math.round(row.p50) : '—'
+                const p95 = Number.isFinite(row.p95) ? Math.round(row.p95) : '—'
+                return h('tr', { 'data-site': site },
+                  cell('site', site), cell('calls', calls, true), cell('p50', p50, true), cell('p95', p95, true), cell('agreed', pct(row), true),
+                )
+              })),
+            )
+          })(),
         ),
         h('section', { style: S.section, 'data-role': 'decision-review' },
           h('div', { style: S.sectionHead }, h('h4', { style: S.sectionTitle }, t('decisionReviewTitle2'))),
@@ -1692,6 +2017,7 @@ window.__ModuleLoader__.load({
           catalogStatus: catalog.status,
           disabled,
           onRoute,
+          error: fieldErrors[`${routeErrorPrefix}planner`] ?? null,
         }),
         h(RoleSection, {
           role: 'executor',
@@ -1701,6 +2027,7 @@ window.__ModuleLoader__.load({
           catalogStatus: catalog.status,
           disabled,
           onRoute,
+          error: fieldErrors[`${routeErrorPrefix}executor`] ?? null,
         }),
         h('section', { style: S.section, 'data-role': 'loop' },
           h('div', { style: S.sectionHead },
@@ -1787,20 +2114,70 @@ window.__ModuleLoader__.load({
           ),
         ),
       )
+      const upgradeChip = upgradeChipOf(upgrade.reply)
       return h('div', { style: S.page, 'data-orchestrator-config': '' },
-        h('div', { style: S.scopeGroup, 'data-tab-bar': '' },
-          h('button', {
-            type: 'button',
-            style: pageTab === 'loop' ? Object.assign({}, S.button, S.scopeActive) : S.button,
-            'data-tab': 'loop',
-            onClick: () => { setPageTab('loop') },
-          }, t('tabLoop')),
-          h('button', {
-            type: 'button',
-            style: pageTab === 'decision' ? Object.assign({}, S.button, S.scopeActive) : S.button,
-            'data-tab': 'decision',
-            onClick: () => { setPageTab('decision') },
-          }, t('tabDecision')),
+        // Global-only settings (quota switch, the whole Decision tab) grey out
+        // under a workspace scope; the sticky localStorage scope makes that
+        // look like a breakage, so the page opens with a visible warning and a
+        // one-click way back. Visible on both tabs, before the tab bar.
+        scopedPath !== null
+          ? h('p', { style: S.warn, 'data-role': 'scope-warning' },
+            h('span', { style: S.warnText }, t('scopeWarning', { path: scopedPath })),
+            h('button', {
+              type: 'button',
+              style: S.button,
+              disabled,
+              'data-action': 'scope-back-global',
+              onClick: () => { selectScope(GLOBAL_SCOPE) },
+            }, t('scopeBack')),
+          )
+          : null,
+        h('div', { style: S.tabRow, 'data-version-row': '' },
+          h('div', { style: S.scopeGroup, 'data-tab-bar': '' },
+            h('button', {
+              type: 'button',
+              style: pageTab === 'loop' ? Object.assign({}, S.button, S.scopeActive) : S.button,
+              'data-tab': 'loop',
+              onClick: () => { setPageTab('loop') },
+            }, t('tabLoop')),
+            h('button', {
+              type: 'button',
+              style: pageTab === 'decision' ? Object.assign({}, S.button, S.scopeActive) : S.button,
+              'data-tab': 'decision',
+              onClick: () => { setPageTab('decision') },
+            }, t('tabDecision')),
+          ),
+          // Top-right version chip. Hidden while the check is pending/failed
+          // (an old host has no upgrade route yet — silence, not an error);
+          // grey when current; amber with an Upgrade button when a newer
+          // npmjs release exists; green/red result chips after a run.
+          upgrade.phase === 'done' && upgrade.upgradedTo !== undefined
+            ? h('span', { style: S.chipUpgraded, 'data-role': 'version-chip' }, t('versionUpgraded', { version: upgrade.upgradedTo }))
+            : upgrade.phase === 'failed'
+              ? h('span', { style: S.chipFailed, 'data-role': 'version-chip' },
+                t('upgradeFailed'),
+                h('button', {
+                  type: 'button',
+                  style: S.button,
+                  'data-action': 'upgrade-retry',
+                  onClick: retryUpgrade,
+                }, t('retry')),
+              )
+              : upgrade.phase === 'running'
+                ? h('span', { style: S.chipIdle, 'data-role': 'version-chip' }, t('upgrading'))
+                : upgradeChip !== null
+                  ? h('span', { style: upgradeChip.button ? S.chipUpdate : S.chipIdle, 'data-role': 'version-chip', 'data-chip-state': upgradeChip.state },
+                    upgradeChip.text,
+                    upgradeChip.button
+                      ? h('button', {
+                        type: 'button',
+                        style: S.primary,
+                        'data-action': 'upgrade-run',
+                        onClick: runUpgrade,
+                      }, t('upgrade'))
+                      : null,
+                  )
+                  : null,
         ),
         pageTab === 'decision' ? decisionBody : loopBody,
         h('div', { style: S.footer, 'data-footer': 'save' },
@@ -3767,12 +4144,12 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
       inject: ['slots', 'locale', 'remote', 'remote.session', 'uiConversation'],
       apply,
       __test: {
-        NS, ROW_KEY, VIRTUAL, ROLE_RECORD, PHASE_RECORD, LIMITS, DOCK_CSS, TOGGLE_CSS, dictionaries, normalize, combosOf, routeText, sameRoute, routeReady, validate, diffOps, planSteps, stepChips, stripMarkdownLine, cardOf, mutePhaseReplies, isTranscriptMutation, modelLabel, REASON_KEYS, clockOf, plannerTimelineDefinition, executorTimelineDefinition, finalTimelineDefinition, offTimelineDefinition, OffBoundaryCard, statusKeyOf, OrchestratorPhaseCard, FinalReplyCard, CardMarkdown,
+        NS, ROW_KEY, VIRTUAL, ROLE_RECORD, PHASE_RECORD, LIMITS, DOCK_CSS, TOGGLE_CSS, dictionaries, normalize, combosOf, routeText, sameRoute, routeReady, routeTouched, validate, errorsToFields, diffOps, planSteps, stepChips, stripMarkdownLine, cardOf, mutePhaseReplies, isTranscriptMutation, modelLabel, REASON_KEYS, clockOf, plannerTimelineDefinition, executorTimelineDefinition, finalTimelineDefinition, offTimelineDefinition, OffBoundaryCard, statusKeyOf, OrchestratorPhaseCard, FinalReplyCard, CardMarkdown,
         activityOf, sessionActivityOf, sessionTodosOf, selectionPartsOf, dockTaskBadgeOf, phaseOf, toolPairs, mutedSummaries, MUTED_LIMIT, MUTED_CHARS,
         effortIds, modelOf, displayNameOf, modelLabelOf, createCatalog, scopedOf, overridesOf, applied, workspaceOps, leafAt, LEAF_PATHS, GLOBAL_SCOPE,
         selectionProviderOf, catalogStoreOf: () => catalogStore,
         OrchestratorToggle, toggleTargetOf, comboOptionsOf, COMBO_NAME_RE, FormBody, RoleSection,
-        DECISION_BACKENDS, DECISION_KEYS,
+        DECISION_BACKENDS, DECISION_KEYS, isNewerVersion, upgradeChipOf, UPGRADE_RPC_METHOD,
         createQuotaStore, formatQuota, quotaLevelOf, quotaResetIn, QuotaChip, dockGaugeIcon, OrchestratorDock, QUOTA_API_PATH, quotaStoreOf: () => quotaStore,
       },
     }

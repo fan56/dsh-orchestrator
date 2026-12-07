@@ -58,6 +58,26 @@ export type DecisionResult =
   }
 
 /**
+ * A completed call result, flattened for telemetry. `site` and `messageId`
+ * are supplied by the caller because a bare `DecisionResult` does not carry
+ * them on the off/failed branches.
+ */
+export interface DecisionOutcome {
+  site: DecisionSite
+  kind: DecisionResult['kind']
+  code?: string
+  primary?: string | number
+  confidence?: number
+  latencyMs?: number
+  model?: string
+  truncated?: boolean
+  messageId?: string
+}
+
+/** Telemetry hook. Must never affect the result: exceptions are swallowed by `run`. */
+export type DecisionResultHook = (outcome: DecisionOutcome) => void
+
+/**
  * Process-lifetime call accounting for the status line and the settings tab.
  *
  * The three counters are nested, not disjoint: `failures ⊆ calls`, and
@@ -124,13 +144,15 @@ export interface DecisionCallerDeps {
    * resolves the key itself (one extra credentials/keychain read per call).
    */
   apiKey?: (backendName: string) => Promise<string>
+  /** Optional telemetry sink; absent means zero behaviour change. */
+  onResult?: DecisionResultHook
 }
 
 /** The runtime facade the three call sites use. */
 export interface DecisionCaller {
-  classify(text: string, signal?: AbortSignal): Promise<DecisionResult>
-  review(report: string, plan: string | null, signal?: AbortSignal): Promise<DecisionResult>
-  goal(context: string, signal?: AbortSignal): Promise<DecisionResult>
+  classify(text: string, signal?: AbortSignal, messageId?: string): Promise<DecisionResult>
+  review(report: string, plan: string | null, signal?: AbortSignal, messageId?: string): Promise<DecisionResult>
+  goal(context: string, signal?: AbortSignal, messageId?: string): Promise<DecisionResult>
   /** A notice for a classification result, or undefined when there is nothing to inject. */
   classifyNotice(result: DecisionResult): string | undefined
   /** A review hint for a result, or undefined. */
@@ -183,7 +205,24 @@ export function decisionCaller(deps: DecisionCallerDeps): DecisionCaller {
     return deps.config.decisionGoal.get() === true
   }
 
-  async function run(site: DecisionSite, state: string, signal?: AbortSignal): Promise<DecisionResult> {
+  function report(build: () => DecisionOutcome): void {
+    if (deps.onResult === undefined) return
+    try {
+      deps.onResult(build())
+    } catch {
+      // Telemetry never changes a decision: a throwing sink is a bug in the
+      // sink, not a reason to send the loop down a different path.
+    }
+  }
+
+  function primaryOf(site: DecisionSite, result: DecisionResult): string | number | undefined {
+    if (result.kind !== 'ok') return undefined
+    const answer = result.answers[site === 'classify' ? 'kind' : site === 'review' ? 'verdict' : 'needs_goal']
+    if (answer === undefined) return undefined
+    return answer.kind === 'choice' || answer.kind === 'score' ? String(answer.value) : answer.value
+  }
+
+  async function runInner(site: DecisionSite, state: string, signal?: AbortSignal): Promise<DecisionResult> {
     // The whole body is inside the try, including the gate reads: `enabledFor`
     // touches four volatile config refs, and a throw there used to escape into
     // the `turn-stopping` listener — skipping both the role transition and the
@@ -218,6 +257,26 @@ export function decisionCaller(deps: DecisionCallerDeps): DecisionCaller {
         message: error instanceof Error ? error.message : String(error),
       }
     }
+  }
+
+  async function run(site: DecisionSite, state: string, signal?: AbortSignal, messageId?: string): Promise<DecisionResult> {
+    const result = await runInner(site, state, signal)
+    report(() => ({
+      site,
+      messageId,
+      kind: result.kind,
+      ...(result.kind === 'failed' ? { code: result.code } : {}),
+      ...(result.kind === 'ok'
+        ? {
+          primary: primaryOf(site, result),
+          confidence: result.confidence,
+          latencyMs: result.latencyMs,
+          model: result.model,
+          truncated: result.truncated,
+        }
+        : {}),
+    }))
+    return result
   }
 
   async function attempt(
@@ -306,14 +365,14 @@ export function decisionCaller(deps: DecisionCallerDeps): DecisionCaller {
   }
 
   return {
-    classify: (text, signal) => run('classify', text, signal),
-    review: (report, plan, signal) => {
+    classify: (text, signal, messageId) => run('classify', text, signal, messageId),
+    review: (report, plan, signal, messageId) => {
       // Both halves go into one state: the plan is the criterion set the report
       // must satisfy, and a screener without it can only judge prose quality.
       const state = plan === null ? report : `# Plan\n${plan}\n\n# Executor report\n${report}`
-      return run('review', state, signal)
+      return run('review', state, signal, messageId)
     },
-    goal: (context, signal) => run('goal', context, signal),
+    goal: (context, signal, messageId) => run('goal', context, signal, messageId),
     classifyNotice: (result) => (result.kind === 'ok' ? renderClassifyNotice(result.answers as never) : undefined),
     reviewHint: (result) => (result.kind === 'ok' ? renderReviewHint(result.answers as never) : undefined),
     goalHint: (result) => (result.kind === 'ok' ? renderGoalHint(result.answers as never) : undefined),

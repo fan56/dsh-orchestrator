@@ -116,6 +116,8 @@ dsh plugin --profile <web|desktop> add @aiwayds/dsh-orchestrator
 
 **决策层。** 可选的决策层在单独的 **decision** tab 里：一个总开关、每个调用点一个独立开关、后端与模型固定值、单次调用超时。它是 fail-open 的——缺 key、超时、HTTP 错误、或不可用的响应都归为「没有判断」，循环维持原有行为。后端与 gate 模式的细节见 [docs/internals.md](docs/internals.md)。
 
+**决策埋点。** 决策层开启时，每次调用立刻往 `~/.dsh/orchestrator/decisions.jsonl` 追加一条 `decision` 事件（设置 `DSH_HOME` 时为 `$DSH_HOME/orchestrator/decisions.jsonl`）；等 planner 自己的结论出现后再追加一条 `compare` 事件，用 `eventId` 关联。事件只记录调用点、主标签、置信度、耗时、后端/模型与 id，**不记录消息原文**。decision tab 展示每个调用点的次数、p50/p95 延迟和一致率；`decisionLogRetentionDays`（1–30，默认 7）控制保留天数，启动时和每次写入前每天最多清理一次。`pnpm decision:report [--days N] [path]` 从文件打印同样的统计，便于离线分析。关闭决策层时完全不写文件。 多个 profile（web / desktop）共用同一文件时，清理在 rename 前比对文件未被其他进程改动，若改动则跳过本次。
+
 ## 说明
 
 - planner 只规划和评审，不执行 shell 命令、不写文件；它可以写长期记忆。

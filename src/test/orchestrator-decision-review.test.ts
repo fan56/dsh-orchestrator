@@ -1,5 +1,8 @@
 import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
 import { ROUTE } from '../index.js'
 import type Orchestrator from '../index.js'
 import { makeFakeAgent, mountRealSessionOrchestrator } from './harness.js'
@@ -174,6 +177,29 @@ test('gate mode + accept + high confidence: the round closes as done without ano
       'no review steer was queued: the guards were skipped')
   } finally {
     await env.dispose()
+  }
+})
+
+test('gate mode + accept: the verdict is persisted as the round review-N.md beside the plan', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'decision-review-store-'))
+  const env = await mountRealSessionOrchestrator({
+    decisionEnabled: true,
+    decisionReview: true,
+    decisionReviewMode: 'gate',
+    decisionReviewThreshold: 0.7,
+  }, { workingDirectory: { get: () => cwd } })
+  arm(env, (async () => jsonResponse(reviewBody('accept', 0.93))) as unknown as typeof fetch)
+  try {
+    const { session } = await intoReview(env, 's-review-gate-store')
+    assert.equal(env.orchestrator.state(session).reason, 'done')
+    const dir = join(cwd, '.orchestrator', 'planner', 's-review-gate-store', '0')
+    const onDisk = readFileSync(join(dir, 'review-0.md'), 'utf8')
+    assert.match(onDisk, /\[decision gate: accept 0\.93\]/, 'the verdict heads the conclusion')
+    assert.ok(onDisk.includes(EXECUTOR_REPORT), 'the executor report is kept in full, not the card truncation')
+    assert.equal(existsSync(join(dir, 'plan-0.md')), true, 'the plan it judged is beside it')
+  } finally {
+    await env.dispose()
+    rmSync(cwd, { recursive: true, force: true })
   }
 })
 

@@ -22,6 +22,7 @@ async function mountOrchestrator(options: {
   config?: Record<string, unknown>
   skills?: { register?: (skill: unknown) => () => void, list: (options?: unknown) => Promise<unknown[]>, get: (name: string, options?: unknown) => Promise<unknown> }
   workingDirectory?: { ensure: (agent: unknown, signal?: AbortSignal) => Promise<string> }
+  sandboxPolicy?: { resolve: (request?: unknown) => { mode: 'read-only' | 'workspace-write' | 'danger-full-access' } }
 } = {}) {
   const ctx = new Context()
   const listeners = new Map<string, Array<(...args: unknown[]) => unknown>>()
@@ -90,6 +91,7 @@ async function mountOrchestrator(options: {
   } as never)
   if (options.skills !== undefined) ctx.provide('skills', options.skills as never)
   if (options.workingDirectory !== undefined) ctx.provide('workingDirectory', options.workingDirectory as never)
+  if (options.sandboxPolicy !== undefined) ctx.provide('sandboxPolicy', options.sandboxPolicy as never)
 
   const fiber = ctx.plugin(Orchestrator, makeRawConfig(options.config))
   await fiber.await()
@@ -508,6 +510,106 @@ test('roleDenial: executor ask_user_question is denied at both layers with a pla
     // The executor's real work is unrestricted.
     assert.deepEqual(await preExecute({ agent, name: 'bash', arguments: {} }, async () => ({ kind: 'allow' })), { kind: 'allow' })
     assert.equal(guard({ agent, name: 'bash', arguments: {} }), undefined)
+  } finally {
+    await env.fiber.dispose()
+  }
+})
+
+// ---- working_directory cd: sandbox-aware planner policy (2026-12-06) ----
+
+test('roleDenial: working_directory cd follows the session sandbox and an explicit user approval', async () => {
+  const mk = (mode: 'read-only' | 'workspace-write' | 'danger-full-access' | undefined) =>
+    mode === undefined ? {} : { sandboxPolicy: { resolve: () => ({ mode }) } }
+  // danger-full-access: cd passes with no approval.
+  {
+    const env = await mountOrchestrator(mk('danger-full-access'))
+    try {
+      const preExecute = env.listeners.get('tools/pre-execute')?.[0]!
+      const guard = env.guards[0]!
+      env.setState({ ...roleProjectionDefinition.init({} as never, 0 as never), role: 'planner', reason: 'activate' })
+      const session = { header: { id: 's-dfa', delegationDepth: 0 } }
+      const agent = { session, model: { current: () => ({ provider: ROUTE, model: 'orchestrator' }), select: () => {} } }
+      assert.deepEqual(await preExecute({ agent, name: 'working_directory', arguments: { cd: '/tmp' } }, async () => ({ kind: 'allow' })), { kind: 'allow' })
+      assert.equal(guard({ agent, name: 'working_directory', arguments: { cd: '/tmp' } }), undefined)
+      // Reading the current directory passes in every mode.
+      assert.deepEqual(await preExecute({ agent, name: 'working_directory', arguments: {} }, async () => ({ kind: 'allow' })), { kind: 'allow' })
+    } finally {
+      await env.fiber.dispose()
+    }
+  }
+  // workspace-write: cd denied with the ask_user_question route, then allowed
+  // after the prescribed approval answer; a different target stays denied.
+  {
+    const env = await mountOrchestrator(mk('workspace-write'))
+    try {
+      const preExecute = env.listeners.get('tools/pre-execute')?.[0]!
+      const guard = env.guards[0]!
+      env.setState({ ...roleProjectionDefinition.init({} as never, 0 as never), role: 'planner', reason: 'activate' })
+      const session = { header: { id: 's-ww', delegationDepth: 0 } }
+      const agent = { session, model: { current: () => ({ provider: ROUTE, model: 'orchestrator' }), select: () => {} } }
+
+      const denied = await preExecute({ agent, name: 'working_directory', arguments: { cd: '/tmp' } }, async () => ({ kind: 'allow' })) as { kind: string, reason: string }
+      assert.equal(denied.kind, 'deny')
+      assert.match(denied.reason, /ask_user_question/)
+      assert.match(denied.reason, /workspace-write/)
+      assert.match(denied.reason, /session state/)
+      assert.equal(guard({ agent, name: 'working_directory', arguments: { cd: '/tmp' } }), denied.reason, 'both layers deny with the same reason')
+
+      // The user approves through the prescribed ask question → retry passes.
+      const onResult = env.listeners.get('tools/result')?.[0]!
+      assert.ok(onResult, 'tools/result listener is registered')
+      const askArgs = {
+        questions: [{ id: 'cd-approval', question: '允许把工作目录切到 /tmp 吗？', options: [{ label: '允许切换' }, { label: '拒绝' }] }],
+      }
+      const askValue = { answers: [{ id: 'cd-approval', selected: ['允许切换'] }] }
+      onResult({ agent, name: 'ask_user_question', arguments: askArgs }, { value: askValue })
+      assert.deepEqual(await preExecute({ agent, name: 'working_directory', arguments: { cd: '/tmp' } }, async () => ({ kind: 'allow' })), { kind: 'allow' })
+      // The approval covers exactly its target, nothing else.
+      assert.ok(guard({ agent, name: 'working_directory', arguments: { cd: '/etc' } }), 'a different target stays denied')
+    } finally {
+      await env.fiber.dispose()
+    }
+  }
+  // A missing sandboxPolicy service degrades to restricted (denied, ask path).
+  {
+    const env = await mountOrchestrator()
+    try {
+      const preExecute = env.listeners.get('tools/pre-execute')?.[0]!
+      env.setState({ ...roleProjectionDefinition.init({} as never, 0 as never), role: 'planner', reason: 'activate' })
+      const session = { header: { id: 's-nosvc', delegationDepth: 0 } }
+      const agent = { session, model: { current: () => ({ provider: ROUTE, model: 'orchestrator' }), select: () => {} } }
+      const denied = await preExecute({ agent, name: 'working_directory', arguments: { cd: '/tmp' } }, async () => ({ kind: 'allow' })) as { kind: string, reason: string }
+      assert.equal(denied.kind, 'deny')
+      assert.match(denied.reason, /ask_user_question/)
+    } finally {
+      await env.fiber.dispose()
+    }
+  }
+})
+
+test('roleDenial: a non-affirming cd-approval answer drops the pending target', async () => {
+  const env = await mountOrchestrator({ sandboxPolicy: { resolve: () => ({ mode: 'workspace-write' }) } })
+  try {
+    const preExecute = env.listeners.get('tools/pre-execute')?.[0]!
+    const onResult = env.listeners.get('tools/result')?.[0]!
+    env.setState({ ...roleProjectionDefinition.init({} as never, 0 as never), role: 'planner', reason: 'activate' })
+    const session = { header: { id: 's-skip', delegationDepth: 0 } }
+    const agent = { session, model: { current: () => ({ provider: ROUTE, model: 'orchestrator' }), select: () => {} } }
+    const askArgs = { questions: [{ id: 'cd-approval', question: '允许把工作目录切到 /tmp 吗？', options: [{ label: '允许切换' }, { label: '拒绝' }] }] }
+    const call = async () => (await preExecute({ agent, name: 'working_directory', arguments: { cd: '/tmp' } }, async () => ({ kind: 'allow' })) as { kind: string }).kind
+
+    // A skipped answer (empty selected) is not permission, and drops the
+    // pending target so a stale affirm right after it cannot grant anything.
+    assert.equal(await call(), 'deny', 'arms the pending target')
+    onResult({ agent, name: 'ask_user_question', arguments: askArgs }, { value: { answers: [{ id: 'cd-approval', selected: [] }] } })
+    onResult({ agent, name: 'ask_user_question', arguments: askArgs }, { value: { answers: [{ id: 'cd-approval', selected: ['允许切换'] }] } })
+    assert.equal(await call(), 'deny', 'a skip then a stale affirm grants nothing')
+
+    // The same for an explicit rejection.
+    assert.equal(await call(), 'deny', 're-arms the pending target')
+    onResult({ agent, name: 'ask_user_question', arguments: askArgs }, { value: { answers: [{ id: 'cd-approval', selected: ['拒绝'] }] } })
+    onResult({ agent, name: 'ask_user_question', arguments: askArgs }, { value: { answers: [{ id: 'cd-approval', selected: ['允许切换'] }] } })
+    assert.equal(await call(), 'deny', 'a rejection then a stale affirm grants nothing')
   } finally {
     await env.fiber.dispose()
   }

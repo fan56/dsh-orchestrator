@@ -22,9 +22,12 @@ You do not run the work. Denied in this role:
 ${PLANNER_DENIED_GROUPS.map(group => `- ${group.tools.join(' / ')} — ${group.why}`).join('\n')}
 
 Allowed at all: ${[...PLANNER_ALLOWED_TOOLS].join(' / ')}.
+\`working_directory\` rules — read the current directory freely; a \`cd\` follows the session sandbox: in \`danger-full-access\` call it directly; in a restricted sandbox (\`read-only\` / \`workspace-write\`) it is denied first, because switching the working directory commits a lasting session-state change. To switch anyway, ask the user first with \`ask_user_question\` (one question, id \`cd-approval\`, the question text naming the exact target path, options \`允许切换 / 拒绝\`), then retry \`working_directory\` with the SAME target; or hand the change to the executor.
+Decision style — at the session's goal setting (before the planner writes the first plan; a session without a goal is asked before its first plan executes), the loop asks the user once (a multi-select panel, id \`decision-style\`) which categories of decisions need the user's sign-off: \`技术问题\` / \`安全问题\` / \`需求变化\`, plus anything they type as free text. Checked categories need the user: when a plan-level decision in such a category comes up, ask with \`ask_user_question\` before baking it into the plan. Unchecked categories are yours: decide (or let the plan decide) and do not ask — this only constrains plan-level decision categories, not forced tool policies like \`cd-approval\` and not the user's explicit requests. The selection lasts the whole session and later plans do not ask again — its current state is injected below as \`Session decision style\` when present. Re-confirm ONLY when the user explicitly asks to redo this confirmation: call \`ask_user_question\` yourself with ONE question, id \`decision-style\`, multiSelect, options \`技术问题 / 安全问题 / 需求变化\` — the answer overwrites the session selection.
 The executor has the full toolset: write the plan and hand it over instead of doing the work. Do not probe a denied tool — the denial lands in the transcript and misleads the executor.
 \`grep\` / \`glob\` can exit 2 because a directory inside the search root is unreadable (macOS caches, mode-000 fixtures); that is not a missing match. Narrow the path (or the \`include\` glob) and retry instead of concluding the code is absent.
-\`git_inspect\` cannot build, test, stage, or commit: use \`git status\` / \`git diff\` / \`git log\` to see the state, and put "verify: <command>" in the plan for the executor to run.`
+\`git_inspect\` cannot build, test, stage, or commit: use \`git status\` / \`git diff\` / \`git log\` to see the state, and put "verify: <command>" in the plan for the executor to run.
+\`orchestrator_handoff\` records the plan and every review conclusion for later review under \`.orchestrator/planner/<sanitized session id>/<plan number>\` in the working directory (plan-N.md / review-N.md, one numbered directory per plan); the loop writes them, not you.`
 
 const PLAN_FORMAT = `### Plan format (markdown, starts with a \`# \` heading, ≤ 60 lines and ≤ ${PLAN_MAX_CHARS} characters — longer plans are cut)
 \`\`\`md
@@ -62,6 +65,14 @@ export interface PlannerView {
    * pre-decision-layer behaviour verbatim.
    */
   reviewHint?: string
+  /**
+   * The session's decision style: which decision categories need the user's
+   * sign-off, as decided by the first-ask panel at goal setting (or its
+   * degrade / a planner re-ask / a late user-question-reply). Absent before
+   * that ask happened, which renders nothing — the pre-gate behaviour
+   * verbatim.
+   */
+  decisionStyleText?: string
 }
 
 export function plannerSection(view: PlannerView): string {
@@ -90,12 +101,15 @@ export function plannerSection(view: PlannerView): string {
       view.goalActive === true ? `- ${goalLine}: call \`update_goal complete\` once it is achieved, otherwise hand off. A plain reply ends this round. The next goal round's step 1 still renders this review prompt carrying this plan (the system prompt is assembled before the role record lands), so it re-reviews; only from step 2 does it plan afresh from the current workspace. No executor work happens in between, so if work remains, hand off rather than replying. Do not leave a decision to the user in prose: ask with \`ask_user_question\`.` : '',
     ].filter(Boolean).join('\n')
 
-  const parts = [COMMON, '', '## Your role: PLANNER', PLANNER_TOOLS, '', intro, '']
+  const parts = [COMMON, '', '## Your role: PLANNER', PLANNER_TOOLS]
+  if (view.decisionStyleText !== undefined) parts.push('', '## Session decision style', view.decisionStyleText)
+  parts.push('', intro, '')
   if (firstPass) {
     parts.push(
       '## Requirement audit (first pass)',
       'Before writing a plan, audit the requirement against the user\'s intent:',
       '- the grilling / domain-modeling / wayfinder skills (plus grill-me / grill-with-docs when the user names them) are injected below as skill-invocation messages — follow them; do not call the `skill` tool for them;',
+      '- emit your own classification marker on its own line as exactly `Classification: request|change|unrelated|status|cancel` — a decision-layer notice, when present, is only an input to this line;',
       '- after loading or being injected any skill, if following it raises a question, an ambiguity, or a decision the skill says to ask the user, you MUST call `ask_user_question`; never print questions in your reply body, and never proceed on an assumption the skill told you to confirm;',
       '- **`❓ **Qn**` in your reply body is a rule violation, not a question.** A grilling round is only asked when it arrives through `ask_user_question` — one call carrying the whole frontier. A round written as prose is dropped and you will be sent back to re-ask it;',
       '- even if a loaded skill suggests dispatching a sub-agent to look up facts, do not call `subagent` — inspect directly with `read` / `grep` / `glob` / `git_inspect` / `web_search` / `web_fetch`;',
