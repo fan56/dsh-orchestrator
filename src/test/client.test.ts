@@ -3028,6 +3028,17 @@ describe('per-workspace layer', () => {
     assert.equal(value.enabled, true)
   })
 
+  it('a workspace draft inherits the decision fields so autosave validates (regression)', () => {
+    const base = draft()
+    const value = __test.applied(base, { executor: { model: 'w-cheap' } })
+    // applied() used to drop every decision* key, so validate() flagged
+    // decisionTimeoutMs (LIMITS) and decisionReviewThreshold as invalid on
+    // EVERY workspace-scope autosave: "some fields are invalid; not saved."
+    assert.equal(value.decisionTimeoutMs, base.decisionTimeoutMs)
+    assert.equal(value.decisionReviewThreshold, base.decisionReviewThreshold)
+    assert.deepEqual(__test.validate(value, t), [])
+  })
+
   it('stores only the leaves that differ from the global values', () => {
     const base = draft()
     const ops = __test.workspaceOps(base, '/w', draft({ executorStepCap: 5, planner: route('p', 'strong-a') }), {})

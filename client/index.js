@@ -804,6 +804,15 @@ window.__ModuleLoader__.load({
         }
       }
       const count = (key) => (typeof source[key] === 'number' ? source[key] : base[key])
+      // Decision-layer fields have no per-workspace override yet: they always
+      // inherit the global values, so a workspace draft stays a complete,
+      // valid draft (validate() checks decisionTimeoutMs and the threshold on
+      // every autosave — dropping them here made every workspace edit fail
+      // with "some fields are invalid").
+      const decision = {}
+      for (const key of ['decisionEnabled', 'decisionClassify', 'decisionReview', 'decisionGoal', 'decisionBackend', 'decisionModel', 'decisionTimeoutMs', 'decisionReviewMode', 'decisionReviewThreshold']) {
+        decision[key] = base[key]
+      }
       return {
         enabled: typeof source.enabled === 'boolean' ? source.enabled : base.enabled,
         workspaceScoped: base.workspaceScoped,
@@ -814,6 +823,7 @@ window.__ModuleLoader__.load({
         toolFailThreshold: count('toolFailThreshold'),
         maxReviewRounds: count('maxReviewRounds'),
         quotaEnabled: base.quotaEnabled,
+        ...decision,
       }
     }
 
