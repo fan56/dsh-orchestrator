@@ -2346,16 +2346,29 @@ test('bundled skills: planner review pass injects proof-it-works when the plan d
 test('/orchestrator off re-selects the real model the loop replaced', async () => {
   const env = await mountRealSessionOrchestrator()
   try {
-    const { session, agent } = await activateReal(env, 's-off-restore')
+    // A replaced model distinct from the configured planner route: an
+    // assertion for the planner route alone could not tell a real hand-back
+    // from the `activate()` fallback.
+    const replaced = { provider: 'zai', model: 'glm-4.6' }
+    const session = env.ctx.sessions.create('s-off-restore' as never)
+    const agent = makeFakeAgent(session, replaced)
+    env.agents.set(session.header.id, agent)
+    // A real host records the pre-activation model in `model/selection`; the
+    // fake agent starts at it without appending, so write the event first —
+    // that is the snapshot `atSelectionChanged` uses as `previous` restore.
+    session.append('model/selection', replaced)
+    agent.model.select({ provider: ROUTE, model: 'orchestrator' })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(env.orchestrator.state(session).role, 'planner')
     const cmd = env.commands.get('orchestrator')
     assert.ok(cmd)
     const off = await cmd({ agent, rawInput: 'off', signal: new AbortController().signal }) as { kind: string }
     assert.equal(off.kind, 'success')
-    // The activation's recorded restore is the configured planner route; the
-    // fake agent's first select is the virtual route itself, so the LAST select
-    // is the hand-back. Harness note: `makeFakeAgent.model.select` updates
-    // `current()` synchronously (the real host does the same on commit).
-    assert.deepEqual(agent.selectedHistory.at(-1), { provider: 'zai', model: 'glm-5.4' }, 'the badge returns to the pre-activation model')
+    // The LAST select is the hand-back to the replaced model (the fake's
+    // earlier select was the virtual route). Harness note:
+    // `makeFakeAgent.model.select` updates `current()` synchronously, the
+    // same commit semantics as the host's AgentModel.
+    assert.deepEqual(agent.selectedHistory.at(-1), replaced, 'the badge returns to the replaced model, not the planner route')
     assert.equal(agent.model.current().provider, 'zai')
     assert.equal(env.orchestrator.state(session).role, null)
   } finally {
@@ -2434,7 +2447,7 @@ test('a legacy session with restore=null closes without selecting a model', asyn
   }
 })
 
-test('done is not a user close: a later virtual-route turn still auto-activates', async () => {
+test('a done loop still serves an ordinary user turn (role stays planner, no off record)', async () => {
   const env = await mountRealSessionOrchestrator()
   try {
     const { session, agent } = await activateReal(env, 's-done-reactivate')
@@ -2505,6 +2518,27 @@ test('after off, handoff and git_inspect gates are closed for the real model', a
       assert.equal(when({ agent, modelSelection }), false, `${name} is hidden after off`)
     }
     assert.equal(env.orchestrator.state(session).role, null)
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('off clears the recorded decision style so the next activation asks again', async () => {
+  const env = await mountRealSessionOrchestrator()
+  try {
+    const { session, agent } = await activateReal(env, 's-off-style')
+    const orc = env.orchestrator as unknown as {
+      decisionStyle: WeakMap<object, { asked: boolean, answered: boolean, categories: string[] }>
+    }
+    orc.decisionStyle.set(session, { asked: true, answered: true, categories: ['技术问题'] })
+    assert.ok(orc.decisionStyle.get(session), 'the style was recorded')
+    const cmd = env.commands.get('orchestrator')
+    assert.ok(cmd)
+    await cmd({ agent, rawInput: 'off', signal: new AbortController().signal })
+    assert.equal(orc.decisionStyle.get(session), undefined, 'a fresh activation gets a fresh first ask')
+    const on = await cmd({ agent, rawInput: 'on', signal: new AbortController().signal }) as { kind: string }
+    assert.equal(on.kind, 'success')
+    assert.equal(orc.decisionStyle.get(session), undefined, 'on does not restore a stale style')
   } finally {
     await env.dispose()
   }

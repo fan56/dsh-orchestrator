@@ -677,15 +677,16 @@ export default class Orchestrator extends Service {
   /** The `cd` target awaiting the user's approval, matched by the ask question text. */
   private readonly pendingCdPath = new WeakMap<Session, string>()
   /**
-   * Decision style per session (plan-execution gate): which categories of
-   * decisions need the user's sign-off, asked once at the session's
+   * Decision style per activation (plan-execution gate): which categories of
+   * decisions need the user's sign-off, asked once at the activation's
    * goal-setting moment (the `create_goal` entry) — before the planner writes
    * the first plan; a session that never sets a goal is asked before its first
    * plan commits at the handoff. Plugin-memory only — a WeakMap keyed by the
-   * live Session, so it dies with the session and is never persisted; a new
-   * session starts unasked and gets the panel again. Written by the first-ask
-   * panel, the no-response degrade, the host's late `user-question-reply`
-   * channel, and the planner's `decision-style` re-ask (overwrite).
+   * live Session, so it dies with the session and is never persisted; `off()`
+   * clears it too, so a fresh activation (a new loop) asks again. Written by
+   * the first-ask panel, the no-response degrade, the host's late
+   * `user-question-reply` channel, and the planner's `decision-style` re-ask
+   * (overwrite).
    */
   private readonly decisionStyle = new WeakMap<Session, DecisionStyle>()
   /**
@@ -1162,6 +1163,10 @@ export default class Orchestrator extends Service {
     ctx.on('agent/created', ({ agent }) => {
       try {
         if (depthOf(agent.session) !== 0) return undefined
+        // A restarted session the user closed must not be re-opened by a
+        // legacy-effort rewrite: `ensureVirtual` appends a ROUTE selection,
+        // which `atSelectionChanged` would otherwise treat as a toggle check.
+        if (this.userClosed(agent.session)) return undefined
         if (this.hasLegacyVirtualEffort(agent.model.current())) {
           this.ensureVirtual(agent)
         }
@@ -1957,6 +1962,10 @@ export default class Orchestrator extends Service {
    */
   private userClosed(session: Session): boolean {
     if (this.pendingActivate.has(session)) return false
+    // A queued off is already a user close: the step that applies it runs an
+    // ordinary model, so its user message must not be billed by the decision
+    // layer before `atStepStart` gets to write the off record.
+    if (this.pendingOff.has(session)) return true
     const state = this.state(session)
     const last = state.history[state.history.length - 1]
     return state.role === null && last !== undefined && last.role === null && last.reason === 'off'
@@ -2534,6 +2543,9 @@ export default class Orchestrator extends Service {
    * the ordinary model. A legacy session without a restore snapshot (or one
    * whose restore is virtual) just writes the `off` role: the virtual route
    * stays selected and the adapter serves it through the global planner route.
+   * `agent` is optional only for the `session/event` path where the host has
+   * not registered the agent yet; a later `/orchestrator off` (or the toggle)
+   * still hands the model back from the retained `restore` snapshot.
    */
   private off(session: Session, agent?: Agent): void {
     // Read before the WeakMap clear: an activation's restore snapshot lives on
@@ -2551,10 +2563,11 @@ export default class Orchestrator extends Service {
     this.comboOfSession.delete(session)
     this.stepRole.delete(session)
     this.decisionStyle.delete(session)
-    this.classifiedId.delete(session)
-    this.goalAskedId.delete(session)
     this.cdApproved.delete(session)
     this.pendingCdPath.delete(session)
+    // Keep classifiedId / goalAskedId: they dedupe by message id and remain
+    // valid across an off→on cycle. Clearing them would let a host replay of
+    // the same message bill the decision layer twice after a re-activation.
     this.transition(session, null, 'off', { plan: null, selection: null })
     this.adapter.setRole(session, null)
     if (agent !== undefined) this.restoreSelection(session, agent, restore)
