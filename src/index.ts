@@ -987,6 +987,9 @@ export default class Orchestrator extends Service {
     signal: AbortSignal,
   ): Promise<PreStepDecision> {
     if (this.config.decisionEnabled.get() !== true || this.config.decisionClassify.get() !== true) return decision
+    // The decision layer belongs to the loop: a session the user closed must
+    // not be billed or shown a classification for an ordinary model turn.
+    if (this.userClosed(session)) return decision
     // An aborted step will not run, so a verdict bought for it would be spent
     // and thrown away. Check before the dedupe marker so the message stays
     // eligible if the host presents it again with a live signal.
@@ -1105,6 +1108,7 @@ export default class Orchestrator extends Service {
     signal: AbortSignal,
   ): Promise<string | undefined> {
     if (this.config.decisionEnabled.get() !== true || this.config.decisionGoal.get() !== true) return undefined
+    if (this.userClosed(session)) return undefined
     if (this.state(session).plan !== null) return undefined
     // An aborted step is a step that will not run: paying for a verdict it can
     // never use is pure spend.
@@ -1942,6 +1946,20 @@ export default class Orchestrator extends Service {
       throw new Error('dsh-orchestrator is not ready; await plugin activation before running an agent')
     }
     return this.handle.stateOf(session)
+  }
+
+  /**
+   * The user closed the loop in this session (an `off` role record in the
+   * projection history) and has not asked to re-open it. A fresh session has an
+   * empty history — its initial `reason` is also `off`, so history, not reason,
+   * is the signal. A pending activation (`/orchestrator on` mid-turn or a
+   * toggle check) wins over the recorded close.
+   */
+  private userClosed(session: Session): boolean {
+    if (this.pendingActivate.has(session)) return false
+    const state = this.state(session)
+    const last = state.history[state.history.length - 1]
+    return state.role === null && last !== undefined && last.role === null && last.reason === 'off'
   }
 
   /** Append a role transition; counters reset with the event. */
