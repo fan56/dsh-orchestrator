@@ -1307,7 +1307,7 @@ export default class Orchestrator extends Service {
             return
           }
           if (this.pendingOff.has(session) || (aborted.restore !== null && agent.model.current()?.provider !== ROUTE)) {
-            this.off(session)
+            this.off(session, agent)
             return
           }
           if (aborted.plan !== null && aborted.reason === 'review') {
@@ -1332,7 +1332,7 @@ export default class Orchestrator extends Service {
         // Queued /off or a manual model switch during the turn closes the loop once the turn stops.
         // Both win over a queued combo switch: `off()` clears `pendingCombo`.
         if (this.pendingOff.has(session) || (state.restore !== null && agent.model.current()?.provider !== ROUTE)) {
-          this.off(session)
+          this.off(session, agent)
           return
         }
         // Pre-v0.2.0 logs without `restore` defer non-virtual selections to the next pre-step.
@@ -2226,11 +2226,16 @@ export default class Orchestrator extends Service {
 
     if (this.pendingOff.has(session)) {
       this.pendingOff.delete(session)
-      if (state.role !== null) this.off(session)
+      if (state.role !== null) this.off(session, agent)
       return decision
     }
     if (state.role === null) {
-      if (current?.provider === ROUTE || this.pendingActivate.has(session)) {
+      // The virtual route is the default model on some desktops: a fresh
+      // session still activates from it, but a session the user closed stays
+      // closed until an explicit `/on` or a model-menu toggle sets
+      // `pendingActivate`. Both check `userClosed` first so the decision layer
+      // sees the same "closed" state as this gate.
+      if (!this.userClosed(session) && (current?.provider === ROUTE || this.pendingActivate.has(session))) {
         const deferForUser = messages.some(message => message.source.kind === 'user')
         const next = this.activate(agent, decision, undefined, deferForUser)
         // The step started with no recorded role, so `stepRole` is null; record
@@ -2258,7 +2263,7 @@ export default class Orchestrator extends Service {
       } else {
         // A real model wins over the queued combo switch: `switchCombo` would
         // re-select the virtual route and resurrect the loop.
-        this.off(session)
+        this.off(session, agent)
         return withNotice(decision, NOTICES.modelChanged)
       }
     } else if (pendingCombo !== undefined) {
@@ -2283,7 +2288,7 @@ export default class Orchestrator extends Service {
       // Without a planner route the loop cannot continue: leave it inactive
       // rather than parking the session in a read-only role forever.
       if (planner === undefined) {
-        this.off(session)
+        this.off(session, agent)
         return decision
       }
       // Defer appending the role record until `user/message` lands so the
@@ -2508,8 +2513,32 @@ export default class Orchestrator extends Service {
     this.ensureVirtual(agent, model)
   }
 
-  /** Leave the loop; the virtual route stays selected and the adapter keeps serving it. */
-  private off(session: Session): void {
+  /**
+   * Hand the session back to the real model the loop replaced, when there is
+   * one and the virtual route is still selected. Shared by `off()` and the
+   * already-closed branch of `/orchestrator off` so the two paths cannot drift.
+   */
+  private restoreSelection(session: Session, agent: Agent, restore: RoleSelection | null): void {
+    if (restore !== null && restore.provider !== ROUTE && agent.model.current()?.provider === ROUTE) {
+      // The append re-enters `atSelectionChanged` as a microtask; with role
+      // already null it returns without a second `off`. `lastSelection` then
+      // records the real model, which is what the next toggle check hands back.
+      agent.model.select(restore)
+    }
+  }
+
+  /**
+   * Leave the loop and hand the session back to its real model. `restore` is
+   * the selection the loop replaced at activation; re-selecting it ends the
+   * virtual route so the badge, the adapter and the tool gates all return to
+   * the ordinary model. A legacy session without a restore snapshot (or one
+   * whose restore is virtual) just writes the `off` role: the virtual route
+   * stays selected and the adapter serves it through the global planner route.
+   */
+  private off(session: Session, agent?: Agent): void {
+    // Read before the WeakMap clear: an activation's restore snapshot lives on
+    // the projection state, not on the per-session maps below.
+    const restore = this.state(session).restore
     this.autoResumedOnce.delete(session)
     this.resumedForQuestions.delete(session)
     this.reviewHint.delete(session)
@@ -2520,8 +2549,15 @@ export default class Orchestrator extends Service {
     this.pendingCombo.delete(session)
     this.pendingUserRole.delete(session)
     this.comboOfSession.delete(session)
+    this.stepRole.delete(session)
+    this.decisionStyle.delete(session)
+    this.classifiedId.delete(session)
+    this.goalAskedId.delete(session)
+    this.cdApproved.delete(session)
+    this.pendingCdPath.delete(session)
     this.transition(session, null, 'off', { plan: null, selection: null })
     this.adapter.setRole(session, null)
+    if (agent !== undefined) this.restoreSelection(session, agent, restore)
   }
 
   /**
@@ -2578,7 +2614,7 @@ export default class Orchestrator extends Service {
       this.pendingOff.add(session)
       return
     }
-    this.off(session)
+    this.off(session, agent)
   }
 
   /** `/orchestrator on|off|status|config`; `config` opens the ticket-010 wizard. */
@@ -2647,7 +2683,14 @@ export default class Orchestrator extends Service {
           this.pendingOff.add(session)
           return { kind: 'success', text: 'Deactivating the orchestrator from the next step.' }
         }
-        if (this.state(session).role !== null) this.off(session)
+        if (this.state(session).role !== null) {
+          this.off(session, agent)
+        } else {
+          // Already closed (or never opened) but the virtual route is still the
+          // session's model: the user asked for the ordinary model, so hand it
+          // back from the projection's restore snapshot when there is one.
+          this.restoreSelection(session, agent, this.state(session).restore)
+        }
         return { kind: 'success', text: 'Orchestrator is off.' }
       }
       return { kind: 'error', text: 'Usage: /orchestrator on [combo]|off|status|config' }
