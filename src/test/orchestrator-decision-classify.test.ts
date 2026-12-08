@@ -261,6 +261,44 @@ test('a response the strict validator rejects is a silent failure, not a notice'
   }
 })
 
+test('after /orchestrator off, a user turn is not classified and costs no decision call', async () => {
+  const { env, session, agent } = await activated({ decisionEnabled: true, decisionClassify: true })
+  let calls = 0
+  armDecision(env, (async () => { calls += 1; return jsonResponse(CLASSIFY_OK) }) as unknown as typeof fetch)
+  try {
+    const cmd = env.commands.get('orchestrator')
+    assert.ok(cmd)
+    const off = await cmd({ agent, rawInput: 'off', signal: new AbortController().signal }) as { kind: string }
+    assert.equal(off.kind, 'success')
+    assert.equal(env.orchestrator.state(session).role, null)
+    const decision = await preStep(env, agent, [userMessage('ordinary model question', 'm-off')])
+    assert.equal(calls, 0, 'the closed session never reaches the decision model')
+    assert.equal(decisionNotices(decision).length, 0, 'and gets no classify notice')
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('/orchestrator on after off restores classification on the next user turn', async () => {
+  const { env, session, agent } = await activated({ decisionEnabled: true, decisionClassify: true })
+  let calls = 0
+  armDecision(env, (async () => { calls += 1; return jsonResponse(CLASSIFY_OK) }) as unknown as typeof fetch)
+  try {
+    const cmd = env.commands.get('orchestrator')
+    assert.ok(cmd)
+    await cmd({ agent, rawInput: 'off', signal: new AbortController().signal })
+    const on = await cmd({ agent, rawInput: 'on', signal: new AbortController().signal }) as { kind: string }
+    assert.equal(on.kind, 'success')
+    assert.equal(env.orchestrator.state(session).role, 'planner', 'on re-activates immediately')
+    const decision = await preStep(env, agent, [userMessage('new ask after re-open', 'm-on-again')])
+    assert.equal(calls, 1, 'classification resumes')
+    assert.equal(decisionNotices(decision).length, 1)
+    assert.match(decisionNotices(decision)[0] ?? '', /Decision layer classified this message: request/)
+  } finally {
+    await env.dispose()
+  }
+})
+
 test('/orchestrator status reports the decision line and survives an illegal pin', async () => {
   // The harness activates the orchestrator combo (`agent.model.select(ROUTE)`)
   // in `activated()`; `/orchestrator status` reports `Orchestrator is off.`

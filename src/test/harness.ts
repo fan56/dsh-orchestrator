@@ -49,6 +49,8 @@ export async function mountRealSessionOrchestrator(
   let openTurnStartSeq: number | null = null
   const agents = new Map<string, unknown>()
   const tools = new Map<string, { execute: (args: unknown, exec: unknown) => Promise<unknown> }>()
+  /** Registration-time `when` predicates, keyed by tool name (off-cleanup gate tests). */
+  const toolWhen = new Map<string, (context: { agent: unknown, modelSelection: unknown }) => boolean>()
   const commands = new Map<string, (inv: { agent: unknown, rawInput: string, signal?: AbortSignal }) => Promise<unknown>>()
   const sessionsFiber = ctx.plugin(SessionStore)
   const projFiber = ctx.plugin(SessionProjectionRegistry)
@@ -63,7 +65,10 @@ export async function mountRealSessionOrchestrator(
     },
   } as never)
   ctx.provide('tools', {
-    register: (tool: { name: string, execute: (args: unknown, exec: unknown) => Promise<unknown> }) => { tools.set(tool.name, tool) },
+    register: (tool: { name: string, execute: (args: unknown, exec: unknown) => Promise<unknown> }, options?: { when?: (context: { agent: unknown, modelSelection: unknown }) => boolean }) => {
+      tools.set(tool.name, tool)
+      if (options?.when !== undefined) toolWhen.set(tool.name, options.when)
+    },
     guard: () => {},
   } as never)
   ctx.provide('llm', {
@@ -98,6 +103,7 @@ export async function mountRealSessionOrchestrator(
     listeners,
     agents,
     tools,
+    toolWhen,
     commands,
     /** The orchestrator fiber itself, so a test can dispose/remount ONLY the loop (a restart). */
     orcFiber,
