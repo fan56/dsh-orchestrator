@@ -2340,3 +2340,172 @@ test('bundled skills: planner review pass injects proof-it-works when the plan d
     await env.dispose()
   }
 })
+
+// --- off-cleanup: restore the real model, stay closed, keep the decision layer out ---
+
+test('/orchestrator off re-selects the real model the loop replaced', async () => {
+  const env = await mountRealSessionOrchestrator()
+  try {
+    const { session, agent } = await activateReal(env, 's-off-restore')
+    const cmd = env.commands.get('orchestrator')
+    assert.ok(cmd)
+    const off = await cmd({ agent, rawInput: 'off', signal: new AbortController().signal }) as { kind: string }
+    assert.equal(off.kind, 'success')
+    // The activation's recorded restore is the configured planner route; the
+    // fake agent's first select is the virtual route itself, so the LAST select
+    // is the hand-back. Harness note: `makeFakeAgent.model.select` updates
+    // `current()` synchronously (the real host does the same on commit).
+    assert.deepEqual(agent.selectedHistory.at(-1), { provider: 'zai', model: 'glm-5.4' }, 'the badge returns to the pre-activation model')
+    assert.equal(agent.model.current().provider, 'zai')
+    assert.equal(env.orchestrator.state(session).role, null)
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('off stays off on the next user pre-step: no reactivation, no new activate record', async () => {
+  const env = await mountRealSessionOrchestrator()
+  try {
+    const { session, agent } = await activateReal(env, 's-off-stays-off')
+    const before = roleRecordsOf(session)
+    const cmd = env.commands.get('orchestrator')
+    assert.ok(cmd)
+    await cmd({ agent, rawInput: 'off', signal: new AbortController().signal })
+    const afterOff = roleRecordsOf(session)
+    assert.equal(afterOff.at(-1)?.data.reason, 'off')
+    const preStep = env.listeners.get('agent/pre-step')?.[0]
+    assert.ok(preStep)
+    await preStep(
+      { agent, messages: [userMsg('just chatting')], signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    )
+    assert.equal(env.orchestrator.state(session).role, null, 'the virtual route must not resurrect the loop')
+    assert.equal(roleRecordsOf(session).length, afterOff.length, 'no new activate record')
+    assert.equal(roleRecordsOf(session).at(-1)?.data.reason, 'off', 'the off record stays last')
+    assert.ok(before.length > 0)
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('a fresh session on the virtual route still activates on its first message', async () => {
+  const env = await mountRealSessionOrchestrator()
+  try {
+    // No role record yet: the desktop default model is the virtual route.
+    const session = env.ctx.sessions.create('s-fresh-virtual' as never)
+    const agent = makeFakeAgent(session, { provider: ROUTE, model: 'orchestrator' })
+    env.agents.set(session.header.id, agent)
+    const preStep = env.listeners.get('agent/pre-step')?.[0]
+    assert.ok(preStep)
+    await preStep(
+      { agent, messages: [userMsg('hello')], signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    )
+    // A user turn defers the role record until the user message commits.
+    session.append([['user/message', userMsg('hello'), { surfaceOp: 'append' }]] as never)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(env.orchestrator.state(session).role, 'planner', 'fresh sessions still default into the loop')
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('a legacy session with restore=null closes without selecting a model', async () => {
+  const env = await mountRealSessionOrchestrator()
+  try {
+    const { session, agent } = await activateReal(env, 's-legacy-off')
+    // Fold a restore-less activate record into the projection: legacy logs
+    // predate the restore snapshot and must still close without a select call.
+    const orc = env.orchestrator as unknown as {
+      transition: (s: unknown, role: string | null, reason: string, patch: unknown) => unknown
+    }
+    orc.transition(session, 'planner', 'activate', {
+      plan: null, notes: null, selection: { provider: 'zai', model: 'glm-5.4' }, restore: null,
+    })
+    const before = agent.selectedHistory.length
+    const cmd = env.commands.get('orchestrator')
+    assert.ok(cmd)
+    const off = await cmd({ agent, rawInput: 'off', signal: new AbortController().signal }) as { kind: string }
+    assert.equal(off.kind, 'success', 'no throw')
+    assert.equal(agent.selectedHistory.length, before, 'no model select for a null restore')
+    assert.equal(env.orchestrator.state(session).role, null)
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('done is not a user close: a later virtual-route turn still auto-activates', async () => {
+  const env = await mountRealSessionOrchestrator()
+  try {
+    const { session, agent } = await activateReal(env, 's-done-reactivate')
+    const orc = env.orchestrator as unknown as {
+      transition: (s: unknown, role: string | null, reason: string, patch?: unknown) => unknown
+    }
+    orc.transition(session, 'planner', 'done', { plan: null, summary: 'finished' })
+    const state = env.orchestrator.state(session)
+    assert.equal(state.role, 'planner')
+    const last = state.history.at(-1)
+    assert.equal(last?.reason, 'done')
+    // Re-select the virtual route so the auto-activate gate can fire.
+    agent.model.select({ provider: ROUTE, model: 'orchestrator' })
+    await new Promise(resolve => setImmediate(resolve))
+    const preStep = env.listeners.get('agent/pre-step')?.[0]
+    assert.ok(preStep)
+    await preStep(
+      { agent, messages: [userMsg('another ask')], signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    )
+    assert.equal(env.orchestrator.state(session).role, 'planner')
+    assert.notEqual(env.orchestrator.state(session).history.at(-1)?.reason, 'off')
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('already-closed session with the virtual route still selected: /off hands back the real model', async () => {
+  const env = await mountRealSessionOrchestrator()
+  try {
+    const { session, agent } = await activateReal(env, 's-closed-virtual')
+    const cmd = env.commands.get('orchestrator')
+    assert.ok(cmd)
+    await cmd({ agent, rawInput: 'off', signal: new AbortController().signal })
+    // Re-apply the virtual route without going through `atSelectionChanged`
+    // (which would legitimately re-activate as a toggle check): mimic a client
+    // that re-applied the default model after the close by writing only an
+    // off record and keeping the virtual route selected on the fake agent.
+    const orc = env.orchestrator as unknown as {
+      transition: (s: unknown, role: string | null, reason: string, patch: unknown) => unknown
+    }
+    orc.transition(session, null, 'off', { plan: null, selection: null })
+    // A fresh fake agent whose current() is already the virtual route (no
+    // model/selection event, so nothing can re-activate); its empty
+    // selectedHistory also isolates the hand-back assertion.
+    const silent = makeFakeAgent(session, { provider: ROUTE, model: 'orchestrator' })
+    env.agents.set(session.header.id, silent)
+    const off = await cmd({ agent: silent, rawInput: 'off', signal: new AbortController().signal }) as { kind: string }
+    assert.equal(off.kind, 'success')
+    assert.deepEqual(silent.selectedHistory.at(-1), { provider: 'zai', model: 'glm-5.4' }, 'restore applied on the already-closed path')
+    assert.equal(env.orchestrator.state(session).role, null, 'still closed')
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('after off, handoff and git_inspect gates are closed for the real model', async () => {
+  const env = await mountRealSessionOrchestrator()
+  try {
+    const { session, agent } = await activateReal(env, 's-off-tools')
+    const cmd = env.commands.get('orchestrator')
+    assert.ok(cmd)
+    await cmd({ agent, rawInput: 'off', signal: new AbortController().signal })
+    const modelSelection = agent.model.current()
+    for (const name of [HANDOFF, 'git_inspect']) {
+      const when = env.toolWhen.get(name)
+      assert.ok(when, `${name} registers a visibility gate`)
+      assert.equal(when({ agent, modelSelection }), false, `${name} is hidden after off`)
+    }
+    assert.equal(env.orchestrator.state(session).role, null)
+  } finally {
+    await env.dispose()
+  }
+})

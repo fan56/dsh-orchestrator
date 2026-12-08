@@ -117,6 +117,24 @@ test('goal off: zero fetch calls', async () => {
   }
 })
 
+test('after /orchestrator off, the goal site is silent and costs no decision call', async () => {
+  const { env, session, agent } = await activated({ decisionEnabled: true, decisionGoal: true })
+  let calls = 0
+  arm(env, (async () => { calls += 1; return jsonResponse(GOAL_WANTS) }) as unknown as typeof fetch)
+  try {
+    const cmd = env.commands.get('orchestrator')
+    assert.ok(cmd)
+    const off = await cmd({ agent, rawInput: 'off', signal: new AbortController().signal }) as { kind: string }
+    assert.equal(off.kind, 'success')
+    assert.equal(env.orchestrator.state(session).role, null)
+    const decision = await preStep(env, agent, [userMsg('build a big multi-step thing', 'm-goal-off')])
+    assert.equal(calls, 0, 'a closed session never asks the goal site')
+    assert.equal(decisionNotices(decision).length, 0, 'and gets no goal hint')
+  } finally {
+    await env.dispose()
+  }
+})
+
 test('master switch off keeps the goal site silent', async () => {
   const { env, agent } = await activated({ decisionEnabled: false, decisionGoal: true })
   let calls = 0
