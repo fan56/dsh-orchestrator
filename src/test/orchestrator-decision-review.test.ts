@@ -150,10 +150,12 @@ test('hint mode: the verdict reaches the next planner prompt, and the control fl
     // Hint mode never gates: the round is still open for the planner.
     assert.equal(env.orchestrator.state(session).role, 'planner')
     assert.equal(env.orchestrator.state(session).reason, 'review')
-    const prompt = env.roleSectionText(agent)
-    assert.match(prompt, /### Decision layer/)
-    assert.match(prompt, /send-back \(confidence 0\.88\)/)
-    assert.match(prompt, /advisory/)
+    // System prompt stays cache-invariant (never carries ### Decision layer).
+    assert.doesNotMatch(env.roleSectionText(agent), /### Decision layer/)
+    const steerText = JSON.stringify(agent.steered.at(-1) ?? '')
+    assert.match(steerText, /### Decision layer/)
+    assert.match(steerText, /send-back \(confidence 0\.88\)/)
+    assert.match(steerText, /advisory/)
   } finally {
     await env.dispose()
   }
@@ -308,11 +310,12 @@ test('gate mode yields to an armed goal: the verdict becomes a hint, the round s
     assert.equal(state.reason, 'review', 'an armed goal keeps the round open')
     assert.equal(doneSummaryOf(appended), undefined, 'no done record was written')
     assert.ok(agent.steered.length > 0, 'the normal review steer still fires')
-    // The verdict is not lost: it rides the next planner prompt as a hint.
-    // Read it ONCE — the hint is single-use, so a second render is empty.
-    const prompt = env.roleSectionText(agent)
-    assert.match(prompt, /### Decision layer/)
-    assert.match(prompt, /accept \(confidence 0\.97\)/)
+    // The verdict is not lost: it rides the tail review steer notice instead of
+    // mutating the system prompt (keeping the KV-cache prefix invariant).
+    assert.doesNotMatch(env.roleSectionText(agent), /### Decision layer/)
+    const steerText = JSON.stringify(agent.steered.at(-1) ?? '')
+    assert.match(steerText, /### Decision layer/)
+    assert.match(steerText, /accept \(confidence 0\.97\)/)
   } finally {
     await env.dispose()
   }

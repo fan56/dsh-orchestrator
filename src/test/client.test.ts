@@ -345,7 +345,7 @@ const draft = (over: Partial<Draft> = {}): Draft => ({
   planner: route('p', 'strong'),
   executor: route('p', 'cheap', 'low'),
   combos: {},
-  executorStepCap: 30,
+  executorStepCap: 0,
   toolFailThreshold: 2,
   maxReviewRounds: 10,
   quotaEnabled: true,
@@ -419,7 +419,7 @@ describe('draft normalization', () => {
       planner: route('', ''),
       executor: route('', ''),
       combos: {},
-      executorStepCap: 30,
+      executorStepCap: 0,
       toolFailThreshold: 2,
       maxReviewRounds: 10,
       quotaEnabled: false,
@@ -626,7 +626,8 @@ describe('validation', () => {
   })
 
   it('bounds every number to the loop clamps', () => {
-    assert.match(__test.validate(draft({ executorStepCap: 4 }), t)[0] ?? '', /errRange/)
+    assert.deepEqual(__test.validate(draft({ executorStepCap: 0 }), t), [])
+    assert.match(__test.validate(draft({ executorStepCap: -1 }), t)[0] ?? '', /errRange/)
     assert.match(__test.validate(draft({ executorStepCap: 501 }), t)[0] ?? '', /errRange/)
     assert.match(__test.validate(draft({ toolFailThreshold: 0 }), t)[0] ?? '', /errRange/)
     assert.match(__test.validate(draft({ toolFailThreshold: 21 }), t)[0] ?? '', /errRange/)

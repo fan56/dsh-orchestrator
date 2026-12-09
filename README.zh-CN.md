@@ -71,7 +71,7 @@ dsh plugin --profile <web|desktop> add @aiwayds/dsh-orchestrator
 | `planner`、`executor` | 两个角色用的模型：provider、model 与推理强度（默认组合） | 空（两者都要设） |
 | `combos` | 额外的具名组合（`orchestrator-<名>`），各有一套 planner/executor 搭配 | `{}` |
 | `enabled` | 总开关；关闭后插件不生效 | `false` |
-| `executorStepCap` | 执行多少步后触发一次进度审查 | `30` |
+| `executorStepCap` | 执行多少步后触发一次进度审查（`0` = 关闭，仅靠连续失败与主动汇报回切；建议 `0` 或 `50–100` 以保留缓存命中率） | `0` |
 | `toolFailThreshold` | 连续工具失败多少次后交回 planner | `2` |
 | `maxReviewRounds` | 每份计划最多打回多少次，之后 planner 必须给出结论（硬上限 20） | `10` |
 | `workspaceScoped` | 是否启用按工作区覆盖配置 | `true` |

@@ -71,7 +71,7 @@ The settings page has two tabs: **loop** (routes, combinations, limits, quota ch
 | `planner`, `executor` | The two models: provider, model and reasoning effort (the default combination) | empty (set both) |
 | `combos` | Extra named combinations (`orchestrator-<name>`), each with its own planner/executor pair | `{}` |
 | `enabled` | Master switch; off makes the plugin inert | `false` |
-| `executorStepCap` | Executor steps before a progress review | `30` |
+| `executorStepCap` | Executor steps before a progress review (`0` = disabled; recommended `0` or `50–100` to preserve prompt cache) | `0` |
 | `toolFailThreshold` | Consecutive tool failures before returning to the planner | `2` |
 | `maxReviewRounds` | Send-backs per plan before the planner must report (hard ceiling 20) | `10` |
 | `workspaceScoped` | Enable per-workspace overrides | `true` |

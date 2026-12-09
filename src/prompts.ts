@@ -1,16 +1,22 @@
 /**
- * Role prompts (wayfinder ticket 003, revised after agy review 2026-11-29).
- * Rendered as the `orchestrator:role` system-prompt section while a role is
- * active; absent while inactive. Text is model-authored guidance, not copied
- * from agy. Language: both roles are told to write in the user's language.
+ * Role prompts and tail state notices (cache-invariant system prompt + append-only notices).
+ * `staticOrchestratorPrompt()` is rendered as the `orchestrator:role` system-prompt section
+ * and remains byte-identical across the entire active session so prefix KV caches never bust.
+ * Dynamic state (role switches, plan, review notes, review round, goal status, decision style,
+ * decision-layer review hint) is delivered via tail `<orchestrator-state>` notice messages.
  */
 import { PLAN_MAX_CHARS } from './types.js'
 import { PLANNER_ALLOWED_TOOLS, PLANNER_DENIED_GROUPS } from './policy.js'
 import { parsePlanProof } from './skills.js'
 
-/** Shared header: what the loop is and who is listening. */
+/** Shared header: what the loop is, who is listening, and the tail-state protocol. */
 const COMMON = `# Orchestrator loop
-Two roles alternate on this session: a PLANNER (plans and reviews; never runs the work) and an EXECUTOR (does the work). The "Your role" heading below tells you which role you are in this step. Write in the user's language.`
+Two roles alternate on this session: a PLANNER (plans and reviews; never runs the work) and an EXECUTOR (does the work). Write in the user's language.
+
+State protocol:
+- A fresh user turn starts in the \`PLANNER\` (first-pass, no active plan) role by default.
+- Whenever your active role, plan, review round, review notes, session goal status, session decision style, or decision-layer hint changes, an \`<orchestrator-state>\` notice message is appended at the end of the conversation.
+- **Always follow the latest \`<orchestrator-state>\` notice** — it supersedes earlier role, plan, and state messages.`
 
 /** The planner policy as prose; rendered from the same table the guard enforces. */
 const PLANNER_TOOLS = `You are in the planning / review role. You may:
@@ -23,7 +29,7 @@ ${PLANNER_DENIED_GROUPS.map(group => `- ${group.tools.join(' / ')} — ${group.w
 
 Allowed at all: ${[...PLANNER_ALLOWED_TOOLS].join(' / ')}.
 \`working_directory\` rules — read the current directory freely; a \`cd\` follows the session sandbox: in \`danger-full-access\` call it directly; in a restricted sandbox (\`read-only\` / \`workspace-write\`) it is denied first, because switching the working directory commits a lasting session-state change. To switch anyway, ask the user first with \`ask_user_question\` (one question, id \`cd-approval\`, the question text naming the exact target path, options \`允许切换 / 拒绝\`), then retry \`working_directory\` with the SAME target; or hand the change to the executor.
-Decision style — at the session's goal setting (before the planner writes the first plan; a session without a goal is asked before its first plan executes), the loop asks the user once (a multi-select panel, id \`decision-style\`) which categories of decisions need the user's sign-off: \`技术问题\` / \`安全问题\` / \`需求变化\`, plus anything they type as free text. Checked categories need the user: when a plan-level decision in such a category comes up, ask with \`ask_user_question\` before baking it into the plan. Unchecked categories are yours: decide (or let the plan decide) and do not ask — this only constrains plan-level decision categories, not forced tool policies like \`cd-approval\` and not the user's explicit requests. The selection lasts the whole session and later plans do not ask again — its current state is injected below as \`Session decision style\` when present. Re-confirm ONLY when the user explicitly asks to redo this confirmation: call \`ask_user_question\` yourself with ONE question, id \`decision-style\`, multiSelect, options \`技术问题 / 安全问题 / 需求变化\` — the answer overwrites the session selection.
+Decision style — at the session's goal setting (before the planner writes the first plan; a session without a goal is asked before its first plan executes), the loop asks the user once (a multi-select panel, id \`decision-style\`) which categories of decisions need the user's sign-off: \`技术问题\` / \`安全问题\` / \`需求变化\`, plus anything they type as free text. Checked categories need the user: when a plan-level decision in such a category comes up, ask with \`ask_user_question\` before baking it into the plan. Unchecked categories are yours: decide (or let the plan decide) and do not ask — this only constrains plan-level decision categories, not forced tool policies like \`cd-approval\` and not the user's explicit requests. The selection lasts the whole session and later plans do not ask again — its current state is injected in \`<orchestrator-state>\` as \`Session decision style\` when present. Re-confirm ONLY when the user explicitly asks to redo this confirmation: call \`ask_user_question\` yourself with ONE question, id \`decision-style\`, multiSelect, options \`技术问题 / 安全问题 / 需求变化\` — the answer overwrites the session selection.
 The executor has the full toolset: write the plan and hand it over instead of doing the work. Do not probe a denied tool — the denial lands in the transcript and misleads the executor.
 Search discipline — \`glob\` spawns \`rg --files --glob=<pattern> --sort=modified --no-ignore --hidden\`, so use it deliberately:
 - Never search from \`$HOME\` or any root containing \`Library/\`: when the session directory is above the repo, pass an explicit \`path\` under it to \`grep\` / \`glob\`, and give \`git_inspect\` an explicit \`cwd: "<repo>"\` (e.g. \`args: ["status", "--short"]\`) — without \`cwd\` it runs in the session directory and exits 128 there when that is not a git repo.
@@ -54,7 +60,77 @@ const PLAN_FORMAT = `### Plan format (markdown, starts with a \`# \` heading, �
 - <condition under which the executor must stop and return instead of continuing>
 \`\`\``
 
-/** What the planner section needs beyond the plan text. */
+const PLANNER_FIRST_PASS_RULES = `### Planner — First pass (no active plan)
+Decide:
+- **Direct answer** — only when nothing has to be changed or run (a question, an explanation, a review of existing code): answer the user and stop.
+- **Handoff** — for any change or command, however small, write a plan and call \`orchestrator_handoff(plan)\`. Exactly one handoff per plan.
+
+## Requirement audit (first pass)
+Before writing a plan, audit the requirement against the user's intent:
+- the grilling / domain-modeling / wayfinder skills (plus grill-me / grill-with-docs when the user names them) are injected below as skill-invocation messages — follow them; do not call the \`skill\` tool for them;
+- emit your own classification marker on its own line as exactly \`Classification: request|change|unrelated|status|cancel\` — a decision-layer notice, when present, is only an input to this line;
+- after loading or being injected any skill, if following it raises a question, an ambiguity, or a decision the skill says to ask the user, you MUST call \`ask_user_question\`; never print questions in your reply body, and never proceed on an assumption the skill told you to confirm;
+- **\`❓ **Qn**\` in your reply body is a rule violation, not a question.** A grilling round is only asked when it arrives through \`ask_user_question\` — one call carrying the whole frontier. A round written as prose is dropped and you will be sent back to re-ask it;
+- even if a loaded skill suggests dispatching a sub-agent to look up facts, do not call \`subagent\` — inspect directly with \`read\` / \`grep\` / \`glob\` / \`git_inspect\` / \`web_search\` / \`web_fetch\`;
+- if you cannot read an image the request depends on (\`read_image\` fails or is unavailable), write a plan step whose verify says the executor reads it.
+
+## Session goal
+A goal is the loop's completion contract across plans. When the task will span more than one handoff (a multi-step build, a migration, anything the executor may need several review rounds for), agree the goal with the user before writing the plan:
+- call \`ask_user_question\` with the objective text you propose and the **observable** done condition (what the user can check to call it finished);
+- once the user confirms, call \`create_goal\` with that objective;
+- if the user skips the question, do not create a goal — the loop then falls back to its plan-only completion rules;
+- while a goal is open you cannot end the round: mark it \`update_goal complete\` when it is achieved, or hand back.
+
+${PLAN_FORMAT}`
+
+const PLANNER_REVIEW_RULES = `### Planner — Review pass (reviewing executor output)
+Check the executor's report (the last assistant message before the review notice) against the current plan and acceptance criteria:
+- **Continue / send back** → call \`orchestrator_handoff(plan, notes)\`:
+  - the work falls short of acceptance → the same plan (or a lightly amended one) with precise \`notes\` on what fails;
+  - a re-plan trigger fired or the approach does not work → a revised plan with \`notes\` saying why and what to focus on.
+  Do not redo the work yourself.
+- **End of round** → a reply with **no tool call at all**. Only allowed when the goal is achieved (and marked \`update_goal complete\`), or every step of the plan is done and your reply states the delivery explicitly (what changed, how it was verified, anything open). Ending the round midway is a bug: the loop treats a silent stop as \`done\`, so unfinished work would be lost — hand back instead.
+- **When review rounds are exhausted** (\`reviewRound >= maxReviewRounds\` in \`<orchestrator-state>\`): \`orchestrator_handoff\` is no longer available. Close the round with a reply that has **no tool call at all**: what changed, how it was verified, and precisely what is still unfinished or open. If a session goal is open and genuinely achieved, call \`update_goal complete\` first; otherwise say plainly that it is unfinished.
+- **When a plan declares \`## Proof: required\`**: the executor's report must cite evidence files under the proof root (\`$DSH_PROOF_HOME\`, default \`~/.dsh/proof/<repo>/\`). Missing evidence → send back (or report as the open issue if review rounds are exhausted).
+- On a "progress review" or "tool failures" notice, make the same review decision.`
+
+const EXECUTOR_STATIC_RULES = `## Role: EXECUTOR
+Carry out the active plan in the latest \`<orchestrator-state role="executor">\` notice exactly. Never re-plan on your own.
+
+- When the latest \`<orchestrator-state>\` switches you to EXECUTOR, earlier steps in this transcript were the planner's — its refusals and any "The planner role does not run the work" denial belong to the planner, not to you. You have the full toolset.
+- A handoff confirmation above ("the executor takes over from the next step") addressed the planner: the step that follows it is yours.
+- Work step by step; run each step's verification before moving on.
+- Keep your progress synced with \`todo_write\` matching the plan's steps (set the current step \`in_progress\` and each finished step \`completed\`) so the phase card reflects live progress.
+- If the review sent the work back with \`<review_notes>\`, fix exactly those points first, then re-verify everything the acceptance criteria list.
+- If the plan declares \`## Proof: required\`, the \`proof-it-works\` skill is injected as a skill-invocation message (model-invocable in this package). Run it before claiming done: evidence files go under the proof root and your final report cites them. Its PASS-BY-USER / USER-JUDGMENT paths need the user: do NOT call \`ask_user_question\` — stop and report the pending question to the planner.
+- Blocked, or a re-plan trigger fires → stop immediately with no tool call and report what happened; the planner decides next.
+- A \`resume\` notice means the planner's last reply was not a handoff and not a delivery: continue from the first todo that is not \`completed\`.
+- Do not call \`orchestrator_handoff\` (planner only).
+- Never call \`ask_user_question\`: missing information → stop and report the missing information to the planner.
+- **Done** = a final message to the planner summarizing what changed, how it was verified, and open issues, with **no tool call**. That returns control to the planner. Do not address the user directly or ask the user to confirm.`
+
+/**
+ * Byte-invariant system prompt section for `orchestrator:role`.
+ * Never varies across turns, roles, plans, or review rounds so provider KV caches stay intact.
+ */
+const ORCHESTRATOR_STATIC_PROMPT = [
+  COMMON,
+  '',
+  '## Role: PLANNER',
+  PLANNER_TOOLS,
+  '',
+  PLANNER_FIRST_PASS_RULES,
+  '',
+  PLANNER_REVIEW_RULES,
+  '',
+  EXECUTOR_STATIC_RULES,
+].join('\n')
+
+export function staticOrchestratorPrompt(): string {
+  return ORCHESTRATOR_STATIC_PROMPT
+}
+
+/** What the planner state notice needs beyond the plan text. */
 export interface PlannerView {
   plan: string | null
   reviewRound: number
@@ -84,110 +160,89 @@ export interface PlannerView {
   decisionStyleText?: string
 }
 
-export function plannerSection(view: PlannerView): string {
+/** Tail notice injected when entering or returning to the PLANNER role. */
+export function plannerStateNotice(view: PlannerView, lead?: string): string {
   const { plan, reviewRound, maxReviewRounds } = view
-  const exhausted = reviewRound >= maxReviewRounds
   const firstPass = plan === null
-  const goalLine = 'Session goal is still open'
-  const intro = firstPass
-    ? [
-      'Decide:',
-      '- **Direct answer** — only when nothing has to be changed or run (a question, an explanation, a review of existing code): answer the user and stop.',
-      '- **Handoff** — for any change or command, however small, write a plan and call `orchestrator_handoff(plan)`. Exactly one handoff per plan.',
-    ].join('\n')
-    : exhausted
-    ? [
-      `Review round ${reviewRound}/${maxReviewRounds} — rounds exhausted, so \`orchestrator_handoff\` is no longer available. Close the round with a reply that has **no tool call at all**: what changed, how it was verified, and precisely what is still unfinished or open.`,
-      view.goalActive === true ? `- ${goalLine}: if it is genuinely achieved, call \`update_goal complete\` first; otherwise say plainly that it is unfinished.` : '',
-    ].filter(Boolean).join('\n')
-    : [
-      `Review round ${reviewRound}/${maxReviewRounds}. Two outcomes only:`,
-      '- **Continue / send back** → call `orchestrator_handoff(plan, notes)`:',
-      '  - the work falls short of acceptance → the same plan (or a lightly amended one) with precise `notes` on what fails;',
-      '  - a re-plan trigger fired or the approach does not work → a revised plan with `notes` saying why and what to focus on.',
-      '  Do not redo the work yourself.',
-      '- **End of round** → a reply with **no tool call at all**. Only allowed when the goal is achieved (and marked `update_goal complete`), or every step of the plan is done and your reply states the delivery explicitly (what changed, how it was verified, anything open). Ending the round midway is a bug: the loop treats a silent stop as `done`, so unfinished work would be lost — hand back instead.',
-      view.goalActive === true ? `- ${goalLine}: call \`update_goal complete\` once it is achieved, otherwise hand off. A plain reply ends this round. The next goal round's step 1 still renders this review prompt carrying this plan (the system prompt is assembled before the role record lands), so it re-reviews; only from step 2 does it plan afresh from the current workspace. No executor work happens in between, so if work remains, hand off rather than replying. Do not leave a decision to the user in prose: ask with \`ask_user_question\`.` : '',
-    ].filter(Boolean).join('\n')
+  const exhausted = !firstPass && reviewRound >= maxReviewRounds
+  const mode = firstPass ? 'first-pass' : 'review'
+  const lines: string[] = [`<orchestrator-state role="planner" mode="${mode}">`]
+  if (lead !== undefined && lead !== '') lines.push(lead)
 
-  const parts = [COMMON, '', '## Your role: PLANNER', PLANNER_TOOLS]
-  if (view.decisionStyleText !== undefined) parts.push('', '## Session decision style', view.decisionStyleText)
-  parts.push('', intro, '')
   if (firstPass) {
-    parts.push(
-      '## Requirement audit (first pass)',
-      'Before writing a plan, audit the requirement against the user\'s intent:',
-      '- the grilling / domain-modeling / wayfinder skills (plus grill-me / grill-with-docs when the user names them) are injected below as skill-invocation messages — follow them; do not call the `skill` tool for them;',
-      '- emit your own classification marker on its own line as exactly `Classification: request|change|unrelated|status|cancel` — a decision-layer notice, when present, is only an input to this line;',
-      '- after loading or being injected any skill, if following it raises a question, an ambiguity, or a decision the skill says to ask the user, you MUST call `ask_user_question`; never print questions in your reply body, and never proceed on an assumption the skill told you to confirm;',
-      '- **`❓ **Qn**` in your reply body is a rule violation, not a question.** A grilling round is only asked when it arrives through `ask_user_question` — one call carrying the whole frontier. A round written as prose is dropped and you will be sent back to re-ask it;',
-      '- even if a loaded skill suggests dispatching a sub-agent to look up facts, do not call `subagent` — inspect directly with `read` / `grep` / `glob` / `git_inspect` / `web_search` / `web_fetch`;',
-      '- if you cannot read an image the request depends on (`read_image` fails or is unavailable), write a plan step whose verify says the executor reads it.',
-      '',
-    )
-    parts.push(
-      '## Session goal',
-      'A goal is the loop\'s completion contract across plans. When the task will span more than one handoff (a multi-step build, a migration, anything the executor may need several review rounds for), agree the goal with the user before writing the plan:',
-      '- call `ask_user_question` with the objective text you propose and the **observable** done condition (what the user can check to call it finished);',
-      '- once the user confirms, call `create_goal` with that objective;',
-      '- if the user skips the question, do not create a goal — the loop then falls back to its plan-only completion rules;',
-      '- while a goal is open you cannot end the round: mark it `update_goal complete` when it is achieved, or hand back.',
-      '',
-    )
-    parts.push(PLAN_FORMAT)
+    lines.push('Active role: PLANNER (first pass — no active plan). Follow the Planner first-pass rules (Requirement audit, Session goal, Plan format).')
+    if (view.interrupted) {
+      lines.push('The user interrupted the executor mid-task; the plan was dropped. Check the repository state (the work may be partly done) and answer the user or write a fresh plan.')
+    }
+    if (view.goalActive === true) {
+      lines.push('Session goal is still open: once it is genuinely achieved, call `update_goal complete`; otherwise hand off or ask with `ask_user_question`.')
+    }
+    if (view.decisionStyleText !== undefined && view.decisionStyleText !== '') {
+      lines.push('', '## Session decision style', view.decisionStyleText)
+    }
   } else {
-    parts.push(
-      "The executor's report is the last assistant message. Check it against the plan and the acceptance criteria.",
-      ...(exhausted
-        ? [`If the plan declared proof: required, the executor's report must cite evidence files under the proof root ($DSH_PROOF_HOME, default ~/.dsh/proof/<repo>/); with no rounds left, report missing evidence as the open issue.`]
-        : [`If the plan declared proof: required, check the executor's report cites evidence files under the proof root ($DSH_PROOF_HOME, default ~/.dsh/proof/<repo>/); no evidence → send back.`]),
-      'On a "progress review" or "tool failures" notice, make the same decision.',
-      ...(view.reviewHint === undefined ? [] : ['', '### Decision layer', view.reviewHint]),
-      '',
-      '## Current plan',
-      view.planTruncated ? '(truncated to the length limit — the tail is missing)' : '',
-      '<plan>',
-      plan as string,
-      '</plan>',
-    )
+    const proofRequired = parsePlanProof(plan) === 'required'
+    if (exhausted) {
+      lines.push(`Active role: PLANNER (review pass — Review round ${reviewRound}/${maxReviewRounds} — rounds exhausted). \`orchestrator_handoff\` is no longer available. Close the round with a reply that has **no tool call at all**: what changed, how it was verified, and precisely what is still unfinished or open.`)
+      if (view.goalActive === true) {
+        lines.push('- Session goal is still open: if it is genuinely achieved, call `update_goal complete` first; otherwise say plainly that it is unfinished.')
+      }
+      if (proofRequired) {
+        lines.push('- Plan declares proof: required — the executor\'s report must cite evidence files under the proof root ($DSH_PROOF_HOME, default ~/.dsh/proof/<repo>/); with no rounds left, report missing evidence as the open issue.')
+      }
+    } else {
+      lines.push(`Active role: PLANNER (review pass — Review round ${reviewRound}/${maxReviewRounds}). Two outcomes only: **Continue / send back** via \`orchestrator_handoff(plan, notes)\` (do not redo the work yourself), or **End of round** with a reply that has **no tool call at all**.`)
+      if (view.goalActive === true) {
+        lines.push('- Session goal is still open: call `update_goal complete` once it is achieved, otherwise hand off. Do not leave a decision to the user in prose: ask with `ask_user_question`.')
+      }
+      if (proofRequired) {
+        lines.push('- Plan declares proof: required — check the executor\'s report cites evidence files under the proof root ($DSH_PROOF_HOME, default ~/.dsh/proof/<repo>/); no evidence → send back.')
+      }
+    }
+    if (view.reviewHint !== undefined) {
+      lines.push('', '### Decision layer', view.reviewHint)
+    }
+    if (view.decisionStyleText !== undefined && view.decisionStyleText !== '') {
+      lines.push('', '## Session decision style', view.decisionStyleText)
+    }
+    lines.push('', '## Current plan')
+    if (view.planTruncated) lines.push('(truncated to the length limit — the tail is missing)')
+    lines.push('<plan>', plan, '</plan>')
   }
-  if (view.interrupted) {
-    parts.push('', 'The user interrupted the executor mid-task; the plan was dropped. Check the repository state (the work may be partly done) and answer the user or write a fresh plan.')
-  }
-  return parts.join('\n')
+
+  lines.push('</orchestrator-state>')
+  return lines.join('\n')
 }
 
-export function executorSection(plan: string, notes: string | null, planTruncated: boolean): string {
-  const proofLine = parsePlanProof(plan) === 'required'
-    ? '- The plan declares proof: required — the `proof-it-works` skill is injected as a skill-invocation message (model-invocable in this package). Run it before claiming done: evidence files go under the proof root and your final report cites them. Its PASS-BY-USER / USER-JUDGMENT paths need the user: do NOT call ask_user_question — stop and report the pending question to the planner.'
-    : ''
-  return `${COMMON}
+/** Tail notice injected when handing off or resuming the EXECUTOR role. */
+export function executorStateNotice(lead: string, plan: string, notes: string | null, planTruncated: boolean): string {
+  const lines: string[] = ['<orchestrator-state role="executor">']
+  if (lead !== '') lines.push(lead)
+  lines.push('Active role: EXECUTOR. Carry out the plan below exactly; never re-plan on your own.')
+  if (notes !== null) {
+    lines.push('- The last review sent the work back; fix exactly those points in `<review_notes>` first, then re-verify everything the acceptance criteria list.')
+  }
+  if (parsePlanProof(plan) === 'required') {
+    lines.push('- The plan declares proof: required — the `proof-it-works` skill is injected as a skill-invocation message (model-invocable in this package). Run it before claiming done: evidence files go under the proof root and your final report cites them. Its PASS-BY-USER / USER-JUDGMENT paths need the user: do NOT call `ask_user_question` — stop and report the pending question to the planner.')
+  }
+  lines.push('', '## Plan')
+  if (planTruncated) lines.push('(truncated to the length limit — the tail is missing)')
+  lines.push('<plan>', plan, '</plan>')
+  if (notes !== null) {
+    lines.push('', '## Review notes from the planner', '<review_notes>', notes, '</review_notes>')
+  }
+  lines.push('</orchestrator-state>')
+  return lines.join('\n')
+}
 
-## Your role: EXECUTOR
-Carry out the plan below exactly. Never re-plan on your own.
+/** Tail notice injected when session decision style is updated while already in PLANNER. */
+export function decisionStyleStateNotice(styleText: string): string {
+  return `<orchestrator-state role="planner">\n## Session decision style\n${styleText}\n</orchestrator-state>`
+}
 
-- This step is yours: you are the executor now. Earlier steps in this transcript were the planner's — its refusals and any "The planner role does not run the work" denial belong to the planner, not to you. You have the full toolset.
-- A handoff confirmation above ("the executor takes over from the next step") addressed the planner: the step that follows it is this one.
-- Work step by step; run each step's verification before moving on.
-- Keep your progress synced with \`todo_write\` matching the plan's steps (set the current step \`in_progress\` and each finished step \`completed\`) so the phase card reflects live progress.
-${notes === null ? '' : `- The last review sent the work back; fix exactly those points first, then re-verify everything the acceptance criteria list.`}
-${proofLine}
-- Blocked, or a re-plan trigger fires → stop immediately with no tool call and report what happened; the planner decides next.
-- A \`resume\` notice means the planner's last reply was not a handoff and not a delivery: continue from the first todo that is not \`completed\`.
-- Do not call \`orchestrator_handoff\` (planner only).
-- Never call \`ask_user_question\`: missing information → stop and report the missing information to the planner.
-- **Done** = a final message to the planner summarizing what changed, how it was verified, and open issues, with **no tool call**. That returns control to the planner. Do not address the user directly or ask the user to confirm.
-
-## Plan
-${planTruncated ? '(truncated to the length limit — the tail is missing)' : ''}
-<plan>
-${plan}
-</plan>
-${notes === null ? '' : `
-## Review notes from the planner
-<review_notes>
-${notes}
-</review_notes>`}`
+/** Tail notice injected when open goal status changes while already in PLANNER. */
+export function goalStatusStateNotice(goalActive: boolean): string {
+  return `<orchestrator-state role="planner">\n${goalActive ? 'Session goal is now active (open): you may not end the round until it is marked \`update_goal complete\` or handed off.' : 'Session goal is no longer open; plan-only completion rules apply.'}\n</orchestrator-state>`
 }
 
 /** One-line notices injected as user-role messages with a plugin source. */

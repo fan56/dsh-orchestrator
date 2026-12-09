@@ -150,7 +150,7 @@ export async function modelQuestions(
     effortQuestion('planner', plannerModels, routes.planner, current.planner),
     modelQuestion('executor', executorModels, routes.executor, current.executor),
     effortQuestion('executor', executorModels, routes.executor, current.executor),
-    count('step-cap', '每多少个 executor 步做一次 progress review？', current.executorStepCap, [15, 30, 50, 100], n => (n === 100 ? '几乎不打断' : n <= 15 ? '频繁复核' : '默认节奏')),
+    count('step-cap', '每多少个 executor 步做一次 progress review？（0 = 关闭，建议 0 或 50–100）', current.executorStepCap, [0, 30, 50, 100], n => (n === 0 ? '关闭（默认，推荐：减少打断保缓存）' : n <= 30 ? '频繁复核' : n === 50 ? '建议 50–100' : '几乎不打断（建议 50–100）')),
     count('fail-threshold', 'executor 连续几次工具失败后回到 planner？', current.toolFailThreshold, [1, 2, 3, 5], n => (n === 1 ? '一次失败即回' : n === 2 ? '默认' : '更宽容')),
     count('review-rounds', 'plan 最多 send-back 几轮？', current.maxReviewRounds, [1, 5, 10, 20], n => (n === 1 ? '一轮即止' : n === 5 ? '更严格' : n === 10 ? '默认' : '更宽松')),
   ]
@@ -198,7 +198,7 @@ export function opsFromAnswers(current: WizardValues, routeAnswers: AskUserQuest
     next[role] = { provider, model, effort }
     summary.push(`${role} = ${routeText(next[role])}`)
   }
-  for (const [id, key, min, max] of [['step-cap', 'executorStepCap', 5, 500], ['fail-threshold', 'toolFailThreshold', 1, 20], ['review-rounds', 'maxReviewRounds', 1, 20]] as const) {
+  for (const [id, key, min, max] of [['step-cap', 'executorStepCap', 0, 500], ['fail-threshold', 'toolFailThreshold', 1, 20], ['review-rounds', 'maxReviewRounds', 1, 20]] as const) {
     const text = pick(byId(modelAnswers, id))
     const n = parseCount(text, next[key], min, max)
     if (typeof n === 'object') return { error: `${id}：${n.error}` }

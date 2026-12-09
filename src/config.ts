@@ -160,7 +160,7 @@ export const Config = z.object({
   executor: RouteSchema,
   combos: z.dict(ComboSchema).default({}).volatile(),
   enabled: z.boolean().default(false).volatile(),
-  executorStepCap: z.number().default(30).volatile(),
+  executorStepCap: z.number().default(0).volatile(),
   toolFailThreshold: z.number().default(2).volatile(),
   maxReviewRounds: z.number().default(10).volatile(),
   workspaceScoped: z.boolean().default(true).volatile(),

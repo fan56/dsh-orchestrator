@@ -207,6 +207,19 @@ test('decision style: the no-response degrade answers nothing and stays agent-de
   assert.match(withPicks, /用户的显式要求/)
 })
 
+/** Run a steady pre-step and return all `dsh-orchestrator` tail notice texts. */
+async function flushPreStepNotices(env: Awaited<ReturnType<typeof mountRealSessionOrchestrator>>, agent: unknown): Promise<string[]> {
+  const preStep = env.listeners.get('agent/pre-step')?.[0]
+  assert.ok(preStep)
+  const d = await preStep(
+    { agent, messages: [], signal: new AbortController().signal },
+    async () => ({ kind: 'enter', messages: [] }),
+  ) as { messages: Array<{ source?: { kind?: string }, content?: Array<{ type?: string, text?: string }> }> }
+  return d.messages
+    .filter(m => m.source?.kind === 'dsh-orchestrator')
+    .map(m => (m.content ?? []).map(b => b.text ?? '').join('\n'))
+}
+
 test('decision style: the goal-setting ask lands before the first plan, and the handoff never re-asks', async () => {
   const ask = makeAskStub([{ selected: ['技术问题', '安全问题'], custom: '发布节奏' }])
   const env = await mountRealSessionOrchestrator({}, { userQuestions: ask.service })
@@ -215,7 +228,7 @@ test('decision style: the goal-setting ask lands before the first plan, and the 
 
     // The planner is up, no plan written yet: the goal tool fires the panel.
     const promptBefore = env.roleSectionText(agent)
-    assert.doesNotMatch(promptBefore, /## Session decision style/, 'no gate before the ask')
+    assert.doesNotMatch(promptBefore, /需要用户拍板的类别/, 'no gate before the ask')
     const { result, reachedBody } = await preExecute(env, createGoalExec(agent))
     assert.equal(result.kind, 'allow', 'the goal proceeds after the ask')
     assert.equal(reachedBody, true)
@@ -224,11 +237,14 @@ test('decision style: the goal-setting ask lands before the first plan, and the 
     assert.equal(panel.id, DECISION_STYLE_ID)
     assert.equal(panel.multiSelect, true)
 
-    // The FIRST plan is already constrained: the planner prompt carries the picks
-    // before any plan was written or handed off.
-    const promptAfter = env.roleSectionText(agent)
-    assert.match(promptAfter, /## Session decision style/)
-    assert.match(promptAfter, /需要用户拍板的类别：技术问题、安全问题、发布节奏/)
+    // System prompt stays byte-identical (cache-invariant); style arrives via tail notice on the next step.
+    assert.equal(env.roleSectionText(agent), promptBefore)
+    const notices = await flushPreStepNotices(env, agent)
+    assert.equal(notices.length, 1)
+    assert.match(notices[0]!, /## Session decision style/)
+    assert.match(notices[0]!, /需要用户拍板的类别：技术问题、安全问题、发布节奏/)
+    // A second steady pre-step does NOT re-emit the style notice.
+    assert.equal((await flushPreStepNotices(env, agent)).length, 0)
 
     // The first handoff does not ask again — the goal already did.
     const handoff = env.tools.get(HANDOFF)
@@ -307,11 +323,14 @@ test('decision style: an empty panel return is an explicit all-agent answer, not
   const env = await mountRealSessionOrchestrator({}, { userQuestions: makeAskStub().service })
   try {
     const { agent } = await activate(env, 's-style-empty')
+    const sysBefore = env.roleSectionText(agent)
     assert.equal((await preExecute(env, createGoalExec(agent))).result.kind, 'allow')
-    const prompt = env.roleSectionText(agent)
-    assert.match(prompt, /## Session decision style/)
-    assert.match(prompt, /用户未勾选任何类别/)
-    assert.doesNotMatch(prompt, /未得到回应/)
+    assert.equal(env.roleSectionText(agent), sysBefore)
+    const notices = await flushPreStepNotices(env, agent)
+    assert.equal(notices.length, 1)
+    assert.match(notices[0]!, /## Session decision style/)
+    assert.match(notices[0]!, /用户未勾选任何类别/)
+    assert.doesNotMatch(notices[0]!, /未得到回应/)
     // The handoff proceeds; the degrade is recorded once.
     const handoff = env.tools.get(HANDOFF)
     assert.ok(handoff)
@@ -334,11 +353,12 @@ test('decision style: the 5-minute deadline degrades to unanswered without block
     assert.equal(reachedBody, true)
     assert.equal(hanging.calls.length, 1)
     // The host signal never aborted — this was the deadline, not a user stop:
-    // the unanswered degrade is recorded.
-    const prompt = env.roleSectionText(agent)
-    assert.match(prompt, /## Session decision style/)
-    assert.match(prompt, /未得到回应：本会话所有类别的决策由你（planner）\/ plan 自行决策/)
-    assert.doesNotMatch(prompt, /用户未勾选任何类别/)
+    // the unanswered degrade is recorded and emitted via tail notice.
+    const notices = await flushPreStepNotices(env, agent)
+    assert.equal(notices.length, 1)
+    assert.match(notices[0]!, /## Session decision style/)
+    assert.match(notices[0]!, /未得到回应：本会话所有类别的决策由你（planner）\/ plan 自行决策/)
+    assert.doesNotMatch(notices[0]!, /用户未勾选任何类别/)
     // And the recorded degrade short-circuits later asks.
     const handoff = env.tools.get(HANDOFF)
     assert.ok(handoff)
@@ -363,7 +383,7 @@ test('decision style: an external stop during the goal ask yields — no unanswe
     assert.equal(reachedBody, false, 'create_goal never ran')
     // Nothing recorded: a later moment may still ask — the panel outcome was
     // discarded, not degraded.
-    assert.doesNotMatch(env.roleSectionText(agent), /## Session decision style/)
+    assert.equal((await flushPreStepNotices(env, agent)).length, 0)
 
     // The session is still unasked: swap the service's ask (same object the
     // loop holds) and the next goal-setting asks properly.
@@ -372,7 +392,8 @@ test('decision style: an external stop during the goal ask yields — no unanswe
     const second = await preExecute(env, createGoalExec(agent))
     assert.equal(second.result.kind, 'allow')
     assert.equal(ask.calls.length, 1)
-    assert.match(env.roleSectionText(agent), /需要用户拍板的类别：安全问题。/)
+    const notices = await flushPreStepNotices(env, agent)
+    assert.match(notices[0] ?? '', /需要用户拍板的类别：安全问题。/)
   } finally {
     await env.dispose()
   }
@@ -390,7 +411,7 @@ test('decision style: an already-aborted signal yields before any panel; the han
     assert.equal(result.kind, 'cancel')
     assert.equal(reachedBody, false)
     assert.equal(ask.calls.length, 0, 'no panel for an already-stopped step')
-    assert.doesNotMatch(env.roleSectionText(agent), /## Session decision style/)
+    assert.equal((await flushPreStepNotices(env, agent)).length, 0)
 
     // Handoff fallback with an aborted signal: the handoff aborts instead of
     // committing the plan, and nothing is recorded.
@@ -402,7 +423,7 @@ test('decision style: an already-aborted signal yields before any panel; the han
     )
     assert.notEqual(env.orchestrator.state(session).role, 'executor', 'the plan was not committed')
     assert.equal(env.orchestrator.state(session).plan, null)
-    assert.doesNotMatch(env.roleSectionText(agent), /## Session decision style/)
+    assert.equal((await flushPreStepNotices(env, agent)).length, 0)
     assert.equal(ask.calls.length, 0)
   } finally {
     await env.dispose()
@@ -418,7 +439,8 @@ test('decision style: a mount without the question UI degrades the same way', as
     const result = await handoff.execute({ plan: PLAN }, { agent }) as { reviewRound: number }
     assert.equal(result.reviewRound, 0)
     turnStopping(env)(agent)
-    assert.match(env.roleSectionText(agent), /所有类别的决策由你（planner）\/ plan 自行决策/)
+    const steerText = JSON.stringify(agent.steered.at(-1) ?? '')
+    assert.match(steerText, /所有类别的决策由你（planner）\/ plan 自行决策/)
   } finally {
     await env.dispose()
   }
@@ -452,34 +474,35 @@ test('decision style: the planner re-ask overwrites the session selection', asyn
       { agent, name: 'ask_user_question', arguments: { questions: [{ id: 'cd-approval', question: 'switch?' }] } },
       { value: { answers: [{ id: 'cd-approval', selected: ['允许切换'] }] } },
     )
-    assert.match(env.roleSectionText(agent), /需要用户拍板的类别：技术问题。/)
+    assert.equal((await flushPreStepNotices(env, agent)).length, 0)
 
     // …an empty re-ask selection is the EXPLICIT all-agent answer (answered:true)…
     fire(
       { agent, name: 'ask_user_question', arguments: { questions: [{ id: DECISION_STYLE_ID, multiSelect: true }] } },
       { value: { answers: [{ id: DECISION_STYLE_ID, selected: [] }] } },
     )
-    assert.match(env.roleSectionText(agent), /用户未勾选任何类别/)
+    assert.match((await flushPreStepNotices(env, agent))[0] ?? '', /用户未勾选任何类别/)
 
     // …then a real re-ask overwrites it.
     fire(
       { agent, name: 'ask_user_question', arguments: { questions: [{ id: DECISION_STYLE_ID, multiSelect: true }] } },
       { value: { answers: [{ id: DECISION_STYLE_ID, selected: ['需求变化'], custom: '成本' }] } },
     )
-    const prompt = env.roleSectionText(agent)
-    assert.match(prompt, /需要用户拍板的类别：需求变化、成本。/)
-    assert.doesNotMatch(prompt, /技术问题。/)
+    const reaskNotices = await flushPreStepNotices(env, agent)
+    assert.match(reaskNotices[0] ?? '', /需要用户拍板的类别：需求变化、成本。/)
+    assert.doesNotMatch(reaskNotices[0] ?? '', /技术问题。/)
 
     // An executor-side ask result is ignored: the planner owns the style.
     const sendBack = await handoff.execute({ plan: PLAN, notes: 'fix it' }, { agent }) as { reviewRound: number }
     assert.equal(sendBack.reviewRound, 1)
     assert.equal(env.orchestrator.state(session).role, 'executor')
+    await flushPreStepNotices(env, agent)
     fire(
       { agent, name: 'ask_user_question', arguments: { questions: [{ id: DECISION_STYLE_ID }] } },
       { value: { answers: [{ id: DECISION_STYLE_ID, selected: ['安全问题'] }] } },
     )
     turnStopping(env)(agent)
-    assert.match(env.roleSectionText(agent), /需要用户拍板的类别：需求变化、成本。/, 'the executor-side result did not overwrite')
+    assert.match(JSON.stringify(agent.steered.at(-1) ?? ''), /需要用户拍板的类别：需求变化、成本。/, 'the executor-side result did not overwrite')
   } finally {
     await env.dispose()
   }
@@ -490,7 +513,7 @@ test('decision style: a late user-question-reply updates the session selection',
   try {
     const { session, agent } = await activate(env, 's-style-late')
     await preExecute(env, createGoalExec(agent))
-    assert.match(env.roleSectionText(agent), /需要用户拍板的类别：技术问题。/)
+    assert.match((await flushPreStepNotices(env, agent))[0] ?? '', /需要用户拍板的类别：技术问题。/)
 
     // The host's late channel: the user answers the still-open panel after the
     // loop moved on; the reply lands as a user/message with a JSON batch. The
@@ -506,8 +529,7 @@ test('decision style: a late user-question-reply updates the session selection',
       source: { kind: 'user-question-reply', callId: 'call-1', outcome: 'answered' },
       content: [{ type: 'text', text: JSON.stringify(batch) }],
     } as never, { surfaceOp: 'append' })
-    const prompt = env.roleSectionText(agent)
-    assert.match(prompt, /需要用户拍板的类别：需求变化、安全问题、成本。/)
+    assert.match((await flushPreStepNotices(env, agent))[0] ?? '', /需要用户拍板的类别：需求变化、安全问题、成本。/)
 
     // An unrelated late reply never touches the style…
     const other = { kind: 'answer_to_pending_question', tool: 'ask_user_question', callId: 'call-2', answers: [{ id: 'cd-approval', selected: ['拒绝'] }] }
@@ -520,7 +542,7 @@ test('decision style: a late user-question-reply updates the session selection',
       source: { kind: 'user-question-reply', callId: 'call-3', outcome: 'answered' },
       content: [{ type: 'text', text: 'not json' }],
     } as never, { surfaceOp: 'append' })
-    assert.match(env.roleSectionText(agent), /需要用户拍板的类别：需求变化、安全问题、成本。/)
+    assert.equal((await flushPreStepNotices(env, agent)).length, 0)
   } finally {
     await env.dispose()
   }
@@ -540,12 +562,12 @@ test('decision style: two sessions on one instance ask and record independently'
     assert.equal(ask.calls[0].agent, a.agent)
     assert.equal(ask.calls[1].agent, b.agent)
 
-    const promptA = env.roleSectionText(a.agent)
-    assert.match(promptA, /需要用户拍板的类别：技术问题。/)
-    assert.doesNotMatch(promptA, /安全问题。/)
-    const promptB = env.roleSectionText(b.agent)
-    assert.match(promptB, /需要用户拍板的类别：安全问题。/)
-    assert.doesNotMatch(promptB, /技术问题。/)
+    const noticeA = (await flushPreStepNotices(env, a.agent))[0] ?? ''
+    assert.match(noticeA, /需要用户拍板的类别：技术问题。/)
+    assert.doesNotMatch(noticeA, /安全问题。/)
+    const noticeB = (await flushPreStepNotices(env, b.agent))[0] ?? ''
+    assert.match(noticeB, /需要用户拍板的类别：安全问题。/)
+    assert.doesNotMatch(noticeB, /技术问题。/)
 
     // And the second handoffs stay ask-free on both sessions.
     const handoff = env.tools.get(HANDOFF)

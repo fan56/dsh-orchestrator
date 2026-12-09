@@ -58,7 +58,7 @@ window.__ModuleLoader__.load({
 
     /** Host clamps the same values in the loop; these are the documented bounds. */
     const LIMITS = {
-      executorStepCap: { min: 5, max: 500, fallback: 30, label: 'stepCapShort' },
+      executorStepCap: { min: 0, max: 500, fallback: 0, label: 'stepCapShort' },
       toolFailThreshold: { min: 1, max: 20, fallback: 2, label: 'failShort' },
       maxReviewRounds: { min: 1, max: 20, fallback: 10, label: 'roundsShort' },
       // `decisionReviewThreshold` is deliberately absent: it is a 0-1 ratio, not
@@ -123,7 +123,7 @@ window.__ModuleLoader__.load({
         enabledHintOff: '关：不提供 Orchestrator 路由，/orchestrator 命令也会报错。',
         stepCapLabel: '每 N 个 executor 步做一次 progress review',
         stepCapShort: 'progress review 间隔',
-        stepCapHint: '5–500，默认 30',
+        stepCapHint: '0–500，默认 0（关闭定时步数打断，仅靠连续失败与 Executor 主动汇报回切，更利于保留缓存；建议 0 或 50–100）',
         failLabel: '连续 N 次工具失败后回到 planner',
         failShort: '失败阈值',
         failHint: '1–20，默认 2',
@@ -350,7 +350,7 @@ window.__ModuleLoader__.load({
         enabledHintOff: 'Off: the Orchestrator route is hidden and /orchestrator reports an error.',
         stepCapLabel: 'Progress review every N executor steps',
         stepCapShort: 'progress review interval',
-        stepCapHint: '5–500, default 30',
+        stepCapHint: '0–500, default 0 (off — only consecutive failures & executor completion return to planner, preserving prompt cache; recommended: 0 or 50–100)',
         failLabel: 'Return to the planner after N consecutive tool failures',
         failShort: 'failure threshold',
         failHint: '1–20, default 2',
