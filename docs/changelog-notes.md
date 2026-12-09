@@ -4,6 +4,20 @@ Release notes that used to live in the README. For everything before 0.5.2, see 
 
 发布说明曾放在 README 里，现在搬到这里。0.5.2 之前的版本见 git 历史与 GitHub Releases。每个版本的中文原文紧跟在英文之后。
 
+## What changed in 1.2.0
+
+- **Slash gesture runs a user-only skill directly in the executor.** On a planner first pass, `/<user-only-skill>` now skips slow planning: the plugin commits a compliant minimal plan (single step, `Proof: none`) that carries the injected skill body, then hands off to the executor through the ordinary handoff path. The host-injected `<skill_content>` stays in the step so the executor follows the skill; later review rounds still go through the planner. No decision-style first question is asked on this explicit shortcut.
+- **A user Stop now resumes cleanly.** Only a `turn/end` aborted with reason `kind: 'user'` arms a one-shot marker. The next non-user-driven step (goal round / steering / any injected driver) restores the frozen role and plan and replays a resume notice; a real new user message takes priority and discards it, `off()` clears it, non-user aborts arm nothing, and resuming never bumps `reviewRound`.
+- **Ask waits are visible on the Planner phase card.** A new `plugin:dsh-orchestrator/ask` record folds all three ask sources — the planner's `ask_user_question` tool, the decision-style first question and the goal-confirmation panel — into `activeCard.asks` by call id, idempotently. The card shows a wait line while a question is pending and keeps the card and step metrics through consecutive steps. Projection `stateVersion` goes 10 → 11.
+- Seven named regression tests in `src/test/scenarios.test.ts`; `pnpm check && pnpm test` green; no blocker from review.
+
+## 1.2.0 变更（中文）
+
+- **斜杠手势让 user-only 技能直达 executor。** planner 首过遇到 `/<user-only-skill>` 时跳过慢规划：插件提交一份合规的极简 plan（单步、`Proof: none`）并带上注入的技能正文，再经既有 handoff 路径交给 executor；宿主注入的 `<skill_content>` 保留在本轮里，executor 按技能执行；后续复核轮仍走 planner。这个显式直达不弹 decision-style 首问。
+- **用户 Stop 后能干净恢复。** 只有 `turn/end` 且 aborted 原因为 `kind: 'user'` 时才打一次性恢复标记；下一次非用户驱动的 step（goal round / steering / 注入的驱动）恢复冻结的 role+plan 并补发 resume notice；真实新 user 消息优先并作废标记，`off()` 清掉标记，非 user abort 不产生标记，恢复不递增 `reviewRound`。
+- **ask 等待期进入 Planner 阶段卡片。** 新增 `plugin:dsh-orchestrator/ask` record，按 callId 幂等地把三路来源——planner 的 `ask_user_question` 工具、decision-style 首问面板、goal 确认面板——折叠进 `activeCard.asks`；问题 pending 时卡片显示等待行，连续 step 期间卡片与步数指标不丢。投影 `stateVersion` 10 → 11。
+- `src/test/scenarios.test.ts` 新增 7 条命名回归用例；`pnpm check && pnpm test` 全绿；复审无 blocker。
+
 ## What changed in 0.7.1
 
 - **The dock chip, phase cards and final card now show the model's display name.** Instead of the raw id (`glm-5.3-flash`), each label uses the display name from the model catalog (`GLM-5.3-Flash`) when the current model resolves there; the ` · effort` suffix is kept exactly as before. When the catalog has no entry — or has not loaded yet — the raw id is shown, so the label never goes blank. The mouse tooltip (`title`) now shows `provider/model` (e.g. `zai/glm-5.3-flash`) instead of repeating the id twice in the body.
