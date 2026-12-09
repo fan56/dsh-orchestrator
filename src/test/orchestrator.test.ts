@@ -1997,10 +1997,13 @@ test('planner skill injection: user mention loads user-only skills, transitive d
       ['grill-me', 'grill-with-docs', 'grilling', 'domain-modeling', 'wayfinder'],
     )
 
-    // 2. When decision.messages already carries alpha-skill (e.g. a slash gesture),
-    //    it is not duplicated and its dep gamma-skill is not re-injected.
+    // 2. When decision.messages already carries alpha-skill, it is not
+    //    duplicated and its dep gamma-skill is not re-injected. Use a plain
+    //    prose mention here (not a `/` gesture): a slash gesture with the
+    //    matching injected body now takes the direct-to-executor fast path,
+    //    which has its own dedicated test below.
     const d2 = await preStep(
-      { agent, messages: [userMsg('/alpha-skill 审一下')], signal: new AbortController().signal },
+      { agent, messages: [userMsg('用 alpha-skill 审一下')], signal: new AbortController().signal },
       async () => ({
         kind: 'enter',
         messages: [{
@@ -2009,8 +2012,8 @@ test('planner skill injection: user mention loads user-only skills, transitive d
         }],
       }),
     ) as { kind: string, messages: Array<{ source: { kind: string, name?: string } }> }
-    // `d2.messages` starts with the preset skill-invocation (a slash gesture the
-    // host already injected), so drop exactly that one and check the tail.
+    // `d2.messages` starts with the preset skill-invocation, so drop exactly
+    // that one and check the tail.
     const appended = d2.messages.slice(1).map(m => m.source.name ?? '').filter(Boolean)
     assert.equal(appended.filter(n => n === 'alpha-skill').length, 0, 'alpha-skill is already present, not re-injected')
     assert.equal(new Set(appended).size, appended.length, 'no duplicate injection')
