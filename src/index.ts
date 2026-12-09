@@ -37,8 +37,8 @@ import type { Config as OrchestratorConfig } from './config.js'
 import { nextReviewRound, roleEvent, roleProjectionDefinition, sameSelection } from './projection.js'
 import { baseValues, comboValues, isVirtualModel, resolveValues } from './workspace.js'
 import type { ConfigValues, RouteValues } from './workspace.js'
-import { PHASE_RECORD, PLAN_MAX_CHARS, ROLE_RECORD, SUMMARY_MAX_CHARS } from './types.js'
-import type { Role, RoleEvent, RoleSelection, RoleUnitState } from './types.js'
+import { ASK_RECORD, PHASE_RECORD, PLAN_MAX_CHARS, ROLE_RECORD, SUMMARY_MAX_CHARS } from './types.js'
+import type { AskRecordPayload, Role, RoleEvent, RoleSelection, RoleUnitState } from './types.js'
 import { BUILTIN_SKILLS } from './builtin-skills.js'
 import { NOTICES, decisionStyleStateNotice, executorStateNotice, goalStatusStateNotice, plannerStateNotice, staticOrchestratorPrompt } from './prompts.js'
 import { allTodosCompleted, hasInlineQuestions, looksDelivered } from './guards.js'
@@ -116,6 +116,54 @@ const PROOF_SKILL = 'proof-it-works' as const
  * planner would only add dead instructions.
  */
 const PLANNER_INJECTABLE: ReadonlySet<string> = new Set([...BUILTIN_PLANNER_SKILLS, PROOF_SKILL])
+
+/**
+ * A whitespace-bounded `/name` token in a direct user message, identical to
+ * `dsh-tool-skill`'s `SKILL_GESTURE` (its `invokedSkillNames`, tool-skill
+ * src/index.ts:429-450): only `source.kind === 'user'` text counts, so no
+ * injected/steered source can forge a direct skill invocation.
+ */
+const SLASH_SKILL_GESTURE = /(^|\s)\/([a-z0-9]+(?:-[a-z0-9]+)*)(?=\s|$)/g
+
+/** `/name` tokens from a step's direct user messages, deduped in first-seen order. */
+function slashSkillNames(messages: readonly UserMessage[]): string[] {
+  const names: string[] = []
+  for (const message of messages) {
+    if ((message.source as { kind?: unknown } | undefined)?.kind !== 'user') continue
+    SLASH_SKILL_GESTURE.lastIndex = 0
+    for (const block of message.content ?? []) {
+      if (block.type !== 'text' || typeof block.text !== 'string') continue
+      SLASH_SKILL_GESTURE.lastIndex = 0
+      for (const match of block.text.matchAll(SLASH_SKILL_GESTURE)) {
+        const name = match[2]
+        if (name !== undefined && !names.includes(name)) names.push(name)
+      }
+    }
+  }
+  return names
+}
+
+/** A minimal, schema-conformant plan for a direct skill run (Proof: none, single step). */
+function skillRunPlan(name: string): string {
+  return [
+    `# ${name} 直接执行`,
+    '',
+    '## Goal',
+    `按用户以 /${name} 直接调用的 user-only 技能指令完成工作，产出技能要求的文件。`,
+    '',
+    '## Steps',
+    `1. 严格按注入的 <skill_content name="${name}"> 执行，产出技能要求的文件 — verify: 读回产物文件确认内容非空`,
+    '',
+    '## Acceptance criteria',
+    '- 产物文件存在且内容非空；技能指令中的每一条要求都已落实。',
+    '',
+    '## Proof',
+    'none',
+    '',
+    '## Re-plan triggers',
+    '- 技能正文与用户参数冲突，或产物无法写入目标位置时，停止并报告给 planner。',
+  ].join('\n')
+}
 
 /** Package root (works from src/ at dev time and lib/ when installed). */
 const PACKAGE_ROOT = (() => {
@@ -248,6 +296,28 @@ function lastUserMessage(messages: readonly UserMessage[]): { id: string | undef
     return { id: message.id as string | undefined, text }
   }
   return undefined
+}
+
+/** Parse `{ id, question }` pairs out of an `ask_user_question` tool-call's raw arguments. */
+function parseAskQuestionsFromArgs(raw: string | undefined): Array<{ id: string, question: string }> | undefined {
+  if (typeof raw !== 'string' || raw === '') return undefined
+  let obj: unknown
+  try {
+    obj = JSON.parse(raw)
+  } catch {
+    return undefined
+  }
+  if (typeof obj !== 'object' || obj === null) return undefined
+  const questions = (obj as Record<string, unknown>)['questions']
+  if (!Array.isArray(questions)) return undefined
+  const out: Array<{ id: string, question: string }> = []
+  for (const q of questions) {
+    if (typeof q !== 'object' || q === null) continue
+    const id = (q as Record<string, unknown>)['id']
+    const question = (q as Record<string, unknown>)['question']
+    if (typeof id === 'string' && typeof question === 'string') out.push({ id, question })
+  }
+  return out.length > 0 ? out : undefined
 }
 
 /**
@@ -665,6 +735,22 @@ export default class Orchestrator extends Service {
   private readonly dirtyDecisionStyle = new WeakSet<Session>()
   /** Last `goalActive` boolean communicated to the planner via a tail notice. */
   private readonly lastNotifiedGoalActive = new WeakMap<Session, boolean>()
+  /**
+   * A user Stop (`agent.cancel({kind:'user'})`) aborts the turn without ever
+   * reaching `agent/turn-stopping`, so the role state stays frozen. Capture the
+   * pre-abort role/plan here on `turn/end` so the next non-user-driven step
+   * (goal round / steering / any continuation) can restore it. A real new
+   * `source.kind==='user'` message wins and discards the marker. One-shot:
+   * consumed by the first matching step, never re-armed — no ping-pong.
+   */
+  private readonly pendingAbortResume = new WeakMap<Session, {
+    role: Role
+    plan: string | null
+    notes: string | null
+    planTruncated: boolean
+    selection: RoleSelection | null
+    reviewRound: number
+  }>()
 
   // ---- Decision telemetry (local-only, fail-open) ----------------------------
   /** One append-only file. Constructed once per plugin instance, with a live warn logger. */
@@ -1230,6 +1316,56 @@ export default class Orchestrator extends Service {
     // trip the session's reenter guard — defer to a microtask.
     ctx.on('session/event', (session, event) => {
       if (depthOf(session) !== 0) return
+      // A real user message (including a late answer) wins over a pending
+      // Stop-recovery marker: it is a fresh intent, not a continuation.
+      if (event.type === 'user/message') {
+        const kind = (event.data as { source?: { kind?: string } } | undefined)?.source?.kind
+        if (kind === 'user' || kind === 'user-question-reply') this.pendingAbortResume.delete(session)
+      }
+      if (event.type === 'tool/call') {
+        const data = event.data as { name?: string, callId?: string, arguments?: string }
+        if (data.name === 'ask_user_question' && typeof data.callId === 'string') {
+          // Unify the tool asks (planner's own questions, including the goal
+          // confirmation panel the planner drives) into the ASK_RECORD path.
+          // The projection's tool/call fold is idempotent with it (dedup by
+          // callId), so this adds a durable record for replay/reload without
+          // duplicating the card row. Deferred: we are inside append publication.
+          const questions = parseAskQuestionsFromArgs(data.arguments)
+          if (questions !== undefined) {
+            queueMicrotask(() => {
+              try {
+                this.recordAsk(session, { callId: data.callId!, status: 'pending', questions })
+              } catch (error: unknown) {
+                this.recordFailure(session, 'ask-record', error)
+              }
+            })
+          }
+        }
+        return
+      }
+      if (event.type === 'turn/end') {
+        const reason = event.data.reason
+        // Only the USER's Stop arms recovery. A hook/parent/disposed cancel,
+        // an error or a max-tokens end all leave the loop alone (those are the
+        // host's/disarmed-goal's business, see docs/notes/goal-driver-handoff.md).
+        if (reason.kind === 'aborted' && reason.reason.kind === 'user') {
+          const state = this.state(session)
+          if (state.role !== null && state.plan !== null) {
+            this.pendingAbortResume.set(session, {
+              role: state.role,
+              plan: state.plan,
+              notes: state.notes,
+              planTruncated: state.planTruncated === true,
+              selection: state.selection,
+              reviewRound: state.reviewRound,
+            })
+          } else {
+            this.pendingAbortResume.delete(session)
+          }
+          this.pendingUserRole.delete(session)
+        }
+        return
+      }
       if (event.type === 'user/message' && this.pendingUserRole.has(session)) {
         const data = event.data as { source?: { kind?: string } } | undefined
         // `goal` belongs here for the same reason it belongs in `atStepStart`:
@@ -1535,9 +1671,32 @@ export default class Orchestrator extends Service {
         if (session === undefined || depthOf(session) !== 0) return
         const role = this.stepRole.get(session) ?? this.state(session).role
         if (role !== 'planner' || exec.name !== 'ask_user_question') return
+        const value = (result as { value?: unknown }).value
+        // Ask visibility: settle the pending ASK_RECORD for this tool call so
+        // the Planner card's "waiting for reply" row stops spinning. A pending
+        // result (timed tool) is a cancel-like settle; a real answer batch
+        // records each item's text. No callId on the tool result → skip (the
+        // tool/call fold already has one; a stray result without one is rare).
+        const callId = (exec as { callId?: unknown }).callId
+        if (typeof callId === 'string' && callId !== '') {
+          const answers: Record<string, string> = {}
+          const pendingResult = typeof value === 'object' && value !== null && (value as Record<string, unknown>)['pending'] === true
+          for (const item of (typeof value === 'object' && value !== null && Array.isArray((value as Record<string, unknown>)['answers'])
+            ? (value as { answers: Array<{ id?: unknown, selected?: unknown, custom?: unknown }> }).answers : [])) {
+            const id = item.id
+            if (typeof id !== 'string') continue
+            const selected = Array.isArray(item.selected) ? item.selected.filter((s): s is string => typeof s === 'string') : []
+            const custom = typeof item.custom === 'string' && item.custom.trim() !== '' ? item.custom.trim() : ''
+            answers[id] = custom !== '' ? custom : selected.join(', ')
+          }
+          this.recordAsk(session, {
+            callId,
+            status: pendingResult ? 'cancelled' : 'answered',
+            ...(pendingResult ? {} : { answers }),
+          })
+        }
         const pending = this.pendingCdPath.get(session)
         if (pending === undefined) return
-        const value = (result as { value?: unknown }).value
         if (askGrantsCd(exec.arguments, value, pending)) {
           this.cdApproved.set(session, pending)
           this.pendingCdPath.delete(session)
@@ -2039,15 +2198,32 @@ export default class Orchestrator extends Service {
     const deadline = signal === undefined
       ? (deadlineMs > 0 ? AbortSignal.timeout(deadlineMs) : undefined)
       : combinedSignal(signal, deadlineMs)
+    // Ask visibility: the decision-style panel bypasses the `ask_user_question`
+    // tool (it calls userQuestions.ask directly), so without this record the
+    // Planner card would show no "waiting for reply" row while the ask is open.
+    // A stable plugin-scoped callId (not a tool callId) keys the ask batch.
+    const callId = `plugin:dsh-orchestrator:decision-style`
+    const question = decisionStyleQuestion()
+    this.recordAsk(session, {
+      callId,
+      status: 'pending',
+      questions: [{ id: question.id, question: question.question }],
+    })
     try {
       const answer = await ask.ask({
-        questions: [decisionStyleQuestion()],
+        questions: [question],
         ...(agent === undefined ? {} : { agent }),
         ...(deadline === undefined ? {} : { signal: deadline }),
       })
       // Re-check the HOST's signal even after a normal return: the user may
       // have pressed Stop while the panel was up; that is not an answer.
       if (signal?.aborted) return true
+      const answers: Record<string, string> = {}
+      for (const item of answer.answers ?? []) {
+        const parts = [...(item.selected ?? []), ...(item.custom !== undefined && item.custom.trim() !== '' ? [item.custom.trim()] : [])]
+        answers[item.id] = parts.join(', ')
+      }
+      this.recordAsk(session, { callId, status: 'answered', answers })
       this.setDecisionStyle(session, styleFromFirstAsk(answer.answers) ?? decisionStyleUnanswered())
       return false
     } catch (error: unknown) {
@@ -2056,6 +2232,9 @@ export default class Orchestrator extends Service {
       // no provider, UI error) is the no-response degrade.
       if (signal?.aborted) return true
       this.ctx.logger.warn('dsh-orchestrator: decision-style ask got no answer (%s); every category stays agent-decided', error instanceof Error ? error.message : String(error))
+      // A timeout / no UI degrades to agent-decided; the question stays visible
+      // as settled with no answer so the card does not spin forever.
+      this.recordAsk(session, { callId, status: 'cancelled' })
       this.setDecisionStyle(session, decisionStyleUnanswered())
       return false
     }
@@ -2167,6 +2346,19 @@ export default class Orchestrator extends Service {
     return event
   }
 
+  /**
+   * Write one ask lifecycle record. Best-effort: a failed write never fails the
+   * ask itself (same posture as the planner store). `ignorable: true` keeps old
+   * readers able to skip it. The projection folds it into `activeCard.asks`.
+   */
+  private recordAsk(session: Session, payload: AskRecordPayload): void {
+    try {
+      appendPluginRecord(session, ASK_RECORD, payload)
+    } catch (error: unknown) {
+      this.ctx.logger.warn('dsh-orchestrator: ask record write failed: %o', error)
+    }
+  }
+
   private hasOpenTurn(session: Session): boolean {
     return this.ctx.agents.turnBoundaryOf(session).openTurnStartSeq !== null
   }
@@ -2259,8 +2451,44 @@ export default class Orchestrator extends Service {
 
     if (this.pendingOff.has(session)) {
       this.pendingOff.delete(session)
+      this.pendingAbortResume.delete(session)
       if (state.role !== null) this.off(session, agent)
       return decision
+    }
+    // User Stop recovery: a real user message already cleared the marker in the
+    // session/event listener. Here, only a non-user-driven continuation
+    // (goal round / steering / any injected driver step) consumes it. Restore
+    // the frozen role/plan, re-open the card if the aborted `done` sealed it,
+    // re-arm the per-turn guards, and hand the next step a resume notice.
+    const aborted = this.pendingAbortResume.get(session)
+    if (aborted !== undefined && !messages.some(m => m.source.kind === 'user')) {
+      this.pendingAbortResume.delete(session)
+      this.autoResumedOnce.delete(session)
+      this.resumedForQuestions.delete(session)
+      const valuesForResume = this.values(session, undefined, current)
+      const selection = aborted.selection ?? routeOf(valuesForResume[aborted.role])
+      const resumeExecutor = aborted.role === 'executor'
+      const event = this.transition(session, aborted.role, resumeExecutor ? 'handoff' : 'review', {
+        plan: aborted.plan,
+        notes: aborted.notes,
+        selection,
+        // A Stop-resume is not a new handoff: the frozen round must survive,
+        // otherwise handoff/review guards and store numbering drift (+1).
+        ...(resumeExecutor ? { reviewRound: aborted.reviewRound } : {}),
+        ...(aborted.planTruncated ? { planTruncated: true as const } : {}),
+      })
+      this.adapter.setRole(session, aborted.role, this.routesOf(valuesForResume))
+      this.stepRole.set(session, aborted.role)
+      const lead = aborted.role === 'executor'
+        ? executorStateNotice(NOTICES.resume, event.plan ?? aborted.plan ?? '', event.notes, aborted.planTruncated)
+        : plannerStateNotice({
+          plan: event.plan,
+          reviewRound: event.reviewRound,
+          maxReviewRounds: limit(valuesForResume.maxReviewRounds, 1, 20),
+          interrupted: false,
+          planTruncated: aborted.planTruncated,
+        }, NOTICES.resume)
+      return withNotice(decision, lead, 'Orchestrator → resume after Stop')
     }
     if (state.role === null) {
       // The virtual route is the default model on some desktops: a fresh
@@ -2307,6 +2535,46 @@ export default class Orchestrator extends Service {
     // Resolve after `switchCombo`: the role routes below must come from the
     // combination now in effect, not the one the step started with.
     const values = this.values(session, undefined, agent.model.current())
+    // Fast path — a direct `/<user-only-skill>` gesture. The user explicitly
+    // invoked a user-only skill to be RUN, not planned: skip the slow planner
+    // first pass and hand an auto-generated minimal plan straight to the
+    // executor. Only a first pass (plan === null) qualifies; review / send-back
+    // rounds still go through the planner. Detection mirrors the host's
+    // dsh-tool-skill `invokedSkillNames` (tool-skill src/index.ts:429-450):
+    // the slash gesture must be in a `source.kind==='user'` message AND the
+    // matching skill-invocation block must already be in `decision.messages`
+    // (the host injects it; our own `injectSkills` skips slash gestures).
+    // Built-in planner skills are excluded: those are the loop's own audit
+    // material, never a user's direct-run gesture.
+    if (state.role === 'planner' && state.plan === null && decision.kind === 'enter') {
+      const gestures = slashSkillNames(messages)
+      const injected = injectedSkillNamesIn(decision.messages)
+      const direct = gestures.find(name => injected.has(name) && !BUILTIN_SKILLS.some(b => b.name === name))
+      if (direct !== undefined) {
+        const executor = routeOf(values.executor)
+        if (executor === undefined) {
+          this.off(session, agent)
+          return withNotice(decision, NOTICES.notConfigured)
+        }
+        const plan = skillRunPlan(direct)
+        const event = this.transition(session, 'executor', 'handoff', { plan, notes: null, selection: executor })
+        this.adapter.setRole(session, 'executor', this.routesOf(values))
+        this.stepRole.set(session, 'executor')
+        this.ensureVirtual(agent)
+        // The executor's own step won't re-claim the original user message, so
+        // the host won't re-inject the skill body there. Embed the already
+        // injected `<skill_content>` block into the steer notice verbatim.
+        const bodies = decision.messages
+          .filter(m => (m.source as { kind?: unknown, name?: unknown } | undefined)?.kind === 'skill-invocation'
+            && (m.source as { name?: unknown }).name === direct)
+          .map(m => (m.content ?? []).filter(b => b.type === 'text').map(b => b.text).join('\n'))
+          .filter(text => text !== '')
+        const lead = executorStateNotice(NOTICES.handoff, event.plan ?? plan, null, false)
+        const noticeText = bodies.length === 0 ? lead : `${lead}\n\n${bodies.join('\n\n')}`
+        this.persistHandoffStore(session, event, lastUserMessage(messages)?.text ?? '')
+        return withNotice(decision, noticeText, 'Orchestrator → EXECUTOR (direct skill)')
+      }
+    }
     // A `goal` message is an automatic continuation the host's
     // `goal-round-driver` queued with `agent.followup()`, not a user reply — but
     // for this loop it starts a round the same way a user turn does. Deferring
@@ -2615,6 +2883,11 @@ export default class Orchestrator extends Service {
     const restore = this.state(session).restore
     this.autoResumedOnce.delete(session)
     this.resumedForQuestions.delete(session)
+    // A user Stop may have armed one-shot recovery. Closing the loop must
+    // discard it: otherwise the next non-user step (goal round / steering /
+    // schedule followup) would "resurrect" the old role+plan on a real model
+    // even though the user explicitly turned the orchestrator off.
+    this.pendingAbortResume.delete(session)
     this.dirtyDecisionStyle.delete(session)
     this.lastNotifiedGoalActive.delete(session)
     this.plannerTools.delete(session)

@@ -47,6 +47,23 @@ export interface PhaseAskBatch {
   items: PhaseAskItem[]
 }
 
+/**
+ * One ask lifecycle event on the `plugin:dsh-orchestrator/ask` record. The
+ * record unifies the three ask sources (planner `ask_user_question` tool, the
+ * decision-style first-ask panel, the goal confirmation panel) into the same
+ * `activeCard.asks` fold, so the Planner card shows a pending question even
+ * when the ask never passed through a `tool/call` event.
+ * Whole-value replace per callId; last write wins.
+ */
+export interface AskRecordPayload {
+  callId: string
+  status: 'pending' | 'answered' | 'cancelled' | 'error'
+  /** Present on `pending`; absent on terminal updates (they only settle items). */
+  questions?: Array<{ id: string, question: string }>
+  /** Present on `answered`; keyed by question id, value is the user's answer text. */
+  answers?: Record<string, string>
+}
+
 export interface PhaseTodoItem {
   no: number
   text: string
@@ -235,6 +252,9 @@ export const ROLE_RECORD = 'plugin:dsh-orchestrator/role' as const
 /** Record type sealing an open Planner/Executor phase card at turn stop when no role transition occurred. */
 export const PHASE_RECORD = 'plugin:dsh-orchestrator/phase' as const
 
+/** Record type reporting one ask's open/settlement inside the active phase card. */
+export const ASK_RECORD = 'plugin:dsh-orchestrator/ask' as const
+
 /**
  * Out-of-repo plugins must NOT add `SessionEventMap` members: the persistence
  * read path refuses a log whose event type is outside the harness's generated
@@ -248,6 +268,8 @@ declare module '@deepseek-ai/dsh-session/types' {
     'plugin:dsh-orchestrator/role': RoleEvent
     /** Seals the active phase card at direct-answer turn stop without emitting a role switch. */
     'plugin:dsh-orchestrator/phase': PhaseSealEvent
+    /** Opens or settles one ask batch in the active phase card. */
+    'plugin:dsh-orchestrator/ask': AskRecordPayload
   }
 }
 

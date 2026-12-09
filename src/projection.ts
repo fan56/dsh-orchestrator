@@ -6,9 +6,9 @@ import { z } from 'zod'
 import type { ZodType } from 'zod'
 import type { SessionEvent, SessionHeader, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
-import { PHASE_RECORD, PHASE_REPLIES_CAP, REPLY_MAX_CHARS, ROLE_RECORD, TOOL_CONTENT_MAX_CHARS } from './types.js'
+import { ASK_RECORD, PHASE_RECORD, PHASE_REPLIES_CAP, REPLY_MAX_CHARS, ROLE_RECORD, TOOL_CONTENT_MAX_CHARS } from './types.js'
 import type {
-  OrchestratorView, PhaseAskBatch, PhaseAskItem, PhaseCardSnapshot, PhaseReply, PhaseSealEvent,
+  AskRecordPayload, OrchestratorView, PhaseAskBatch, PhaseAskItem, PhaseCardSnapshot, PhaseReply, PhaseSealEvent,
   PhaseTodoItem, PhaseToolCall, Role, RoleActivity, RoleEvent, RoleSelection, RoleUnitState,
 } from './types.js'
 
@@ -71,6 +71,14 @@ export const phaseCardSchema = z.object({
 export const phaseSealEventSchema = z.object({
   openSeq: z.number(),
   card: phaseCardSchema,
+})
+
+/** Wire schema of an `plugin:dsh-orchestrator/ask` payload (owner-validated on restore). */
+export const askRecordSchema = z.object({
+  callId: z.string(),
+  status: z.enum(['pending', 'answered', 'cancelled', 'error']),
+  questions: z.array(z.object({ id: z.string(), question: z.string() })).optional(),
+  answers: z.record(z.string(), z.string()).optional(),
 })
 
 /** An empty activity set (a fresh user turn). */
@@ -515,7 +523,11 @@ export const roleProjectionDefinition = {
   // 9 → 10: `lastStepAsked` joined the state (0.5.2 stop guards). A v9 row
   // lacks the field, fails the new schema, and is discarded; the replay
   // recomputes it from the step's `ask_user_question` calls.
-  stateVersion: 10,
+  // 10 → 11: the `plugin:dsh-orchestrator/ask` record joins the fold. The
+  // state shape is unchanged, but an ask opened between a role record and a
+  // checkpoint now lands in `activeCard.asks`; bumping forces a replay of v10
+  // rows so a restored card does not silently show no pending question.
+  stateVersion: 11,
   stateSchema: roleUnitStateSchema,
   /**
    * Publish the fold to the client. Without `wire` the unit is host-only: the
@@ -626,6 +638,38 @@ export const roleProjectionDefinition = {
         return { ...state, activeCard: null }
       }
       return state
+    }
+    const ask = askDataOf(event)
+    if (ask !== undefined) {
+      if (state.activeCard === null) return state
+      let asks = state.activeCard.asks
+      const idx = asks.findIndex(b => b.callId === ask.callId)
+      if (ask.status === 'pending') {
+        const questions = ask.questions ?? []
+        if (questions.length === 0) return state
+        const items = questions.map(q => ({ id: q.id, question: q.question, answer: null, status: 'pending' as const }))
+        if (idx === -1) {
+          asks = [...asks, { callId: ask.callId, items }]
+        } else {
+          // Re-open with the same callId: keep already answered items, add new ones.
+          const existing = asks[idx]!
+          const merged = [...existing.items]
+          for (const item of items) if (!merged.some(m => m.id === item.id)) merged.push(item)
+          asks = asks.map((b, i) => (i === idx ? { ...b, items: merged } : b))
+        }
+      } else if (idx !== -1) {
+        const batch = asks[idx]!
+        const items = batch.items.map(item => {
+          if (ask.status === 'answered') {
+            const answer = ask.answers?.[item.id]
+            if (answer === undefined) return item
+            return { ...item, answer, status: 'answered' as const }
+          }
+          return { ...item, status: ask.status as 'cancelled' | 'error' }
+        })
+        asks = asks.map((b, i) => (i === idx ? { ...b, items } : b))
+      }
+      return { ...state, activeCard: { ...state.activeCard, asks } }
     }
     if ((event.type as string) === 'todo/write') {
       if (state.role === null) return state
@@ -881,12 +925,20 @@ export function phaseDataOf(event: SessionEvent): PhaseSealEvent | undefined {
   return parsed.success ? parsed.data as PhaseSealEvent : undefined
 }
 
+/** The payload of a `plugin:dsh-orchestrator/ask` record, or undefined. */
+export function askDataOf(event: SessionEvent): AskRecordPayload | undefined {
+  if ((event.type as string) !== ASK_RECORD) return undefined
+  if (event.ignorable !== true) return undefined
+  const parsed = askRecordSchema.safeParse(event.data)
+  return parsed.success ? parsed.data as AskRecordPayload : undefined
+}
+
 /** Build the event for a role transition. */
 export function roleEvent(
   state: RoleUnitState,
   role: Role | null,
   reason: RoleEvent['reason'],
-  patch: Partial<Pick<RoleEvent, 'plan' | 'planTruncated' | 'notes' | 'selection' | 'restore' | 'summary' | 'direct'>> = {},
+  patch: Partial<Pick<RoleEvent, 'plan' | 'planTruncated' | 'notes' | 'selection' | 'restore' | 'summary' | 'direct' | 'reviewRound'>> = {},
 ): RoleEvent {
   const plan = patch.plan === undefined ? state.plan : patch.plan
   const planTruncated = patch.planTruncated ?? (plan === state.plan ? state.planTruncated : undefined)
@@ -907,7 +959,10 @@ export function roleEvent(
     plan,
     ...(planTruncated === undefined ? {} : { planTruncated }),
     notes: patch.notes === undefined ? (plan === state.plan ? state.notes : null) : patch.notes,
-    reviewRound: reset ? 0 : reason === 'handoff' ? nextReviewRound(state) : state.reviewRound,
+    // A resume after user Stop keeps the frozen round: it is not a new
+    // planner→executor handoff, so incrementing would burn a review round and
+    // shift the planner store's review-N.md numbering.
+    reviewRound: patch.reviewRound ?? (reset ? 0 : reason === 'handoff' ? nextReviewRound(state) : state.reviewRound),
     prev: state.role,
     selection: patch.selection === undefined ? state.selection : patch.selection,
     restore: patch.restore === undefined ? state.restore : patch.restore,
