@@ -40,7 +40,7 @@ import type { ConfigValues, RouteValues } from './workspace.js'
 import { PHASE_RECORD, PLAN_MAX_CHARS, ROLE_RECORD, SUMMARY_MAX_CHARS } from './types.js'
 import type { Role, RoleEvent, RoleSelection, RoleUnitState } from './types.js'
 import { BUILTIN_SKILLS } from './builtin-skills.js'
-import { NOTICES, executorSection, plannerSection } from './prompts.js'
+import { NOTICES, decisionStyleStateNotice, executorStateNotice, goalStatusStateNotice, plannerStateNotice, staticOrchestratorPrompt } from './prompts.js'
 import { allTodosCompleted, hasInlineQuestions, looksDelivered } from './guards.js'
 import type {} from '@deepseek-ai/dsh-goal'
 import type { GoalActivation, GoalPhase } from '@deepseek-ai/dsh-goal'
@@ -208,15 +208,16 @@ interface SessionRoutes {
   executor?: RoleSelection
 }
 
-function notice(text: string): UserMessage {
+function notice(text: string, summary?: string): UserMessage {
+  const shortSummary = (summary ?? (text.split('\n')[0] ?? text)).slice(0, 160)
   return createUserMessage({
     content: [{ type: 'text', text }],
-    source: { kind: 'dsh-orchestrator', form: 'notice', summary: text },
+    source: { kind: 'dsh-orchestrator', form: 'notice', summary: shortSummary },
   })
 }
 
-function withNotice(decision: PreStepDecision, text: string): PreStepDecision {
-  return decision.kind === 'enter' ? { ...decision, messages: [...decision.messages, notice(text)] } : decision
+function withNotice(decision: PreStepDecision, text: string, summary?: string): PreStepDecision {
+  return decision.kind === 'enter' ? { ...decision, messages: [...decision.messages, notice(text, summary)] } : decision
 }
 
 /** Clamp a config number into a sane range (the YAML/settings surface is untyped beyond `number`). */
@@ -660,8 +661,10 @@ export default class Orchestrator extends Service {
    * re-presented first pass must not pay twice.
    */
   private readonly goalAskedId = new WeakMap<Session, string>()
-  /** The review hint waiting for the next planner prompt, per session. */
-  private readonly reviewHint = new WeakMap<Session, string>()
+  /** True when `decisionStyle` changed and has not yet been emitted via a tail notice. */
+  private readonly dirtyDecisionStyle = new WeakSet<Session>()
+  /** Last `goalActive` boolean communicated to the planner via a tail notice. */
+  private readonly lastNotifiedGoalActive = new WeakMap<Session, boolean>()
 
   // ---- Decision telemetry (local-only, fail-open) ----------------------------
   /** One append-only file. Constructed once per plugin instance, with a live warn logger. */
@@ -1045,7 +1048,7 @@ export default class Orchestrator extends Service {
     agent: Agent,
     state: RoleUnitState,
     signal: AbortSignal,
-  ): Promise<{ gated: boolean, confidence: number | undefined, report: string }> {
+  ): Promise<{ gated: boolean, confidence: number | undefined, report: string, reviewHint?: string }> {
     const report = executorReportOf(state)
     const idle = { gated: false, confidence: undefined, report }
     const caller = this.caller()
@@ -1063,8 +1066,7 @@ export default class Orchestrator extends Service {
     const verdict = verdictAnswer?.kind === 'choice' ? verdictAnswer.value : undefined
     if (this.config.decisionReviewMode.get() === 'hint') {
       const hint = caller.reviewHint(result)
-      if (hint !== undefined) this.reviewHint.set(session, hint)
-      return { gated: false, confidence, report }
+      return { gated: false, confidence, report, ...(hint === undefined ? {} : { reviewHint: hint }) }
     }
     const threshold = this.config.decisionReviewThreshold.get()
     if (verdict !== 'accept' || confidence === undefined || confidence < threshold) {
@@ -1079,8 +1081,7 @@ export default class Orchestrator extends Service {
     const goal = this.goalViewOf(agent)
     if (goal?.phase === 'active' && goal.activation === 'armed') {
       const hint = caller.reviewHint(result)
-      if (hint !== undefined) this.reviewHint.set(session, hint)
-      return { gated: false, confidence, report }
+      return { gated: false, confidence, report, ...(hint === undefined ? {} : { reviewHint: hint }) }
     }
     const gatedPending = this.telemetryPending.get(session)?.review
     if (gatedPending !== undefined) {
@@ -1182,44 +1183,12 @@ export default class Orchestrator extends Service {
       text: (context) => {
         if (context.agent === undefined) return ''
         const session = context.agent.session
-        // A restarted active session has no `comboOfSession` yet: read the
-        // combination from the live selection so a named combo keeps its limits.
+        if (depthOf(session) !== 0) return ''
         const current = context.agent.model?.current()
-        // Both hints are read exactly once per assembled prompt, whichever
-        // branch renders it. A user turn is the first pass that most needs the
-        // goal hint, so the deferred-transition branch must consume it too.
-        const reviewHint = this.reviewHint.get(session)
-        this.reviewHint.delete(session)
-        // The session's decision style (which categories need the user's
-        // sign-off), rendered only once the first-plan ask happened.
-        const styleText = decisionStyleText(this.decisionStyle.get(session))
-        const pending = this.pendingUserRole.get(session)
-        if (pending !== undefined) {
-          return plannerSection({
-            plan: null,
-            reviewRound: 0,
-            maxReviewRounds: this.values(session, undefined, current).maxReviewRounds,
-            interrupted: pending.prev === 'executor',
-            planTruncated: false,
-            ...(reviewHint === undefined ? {} : { reviewHint }),
-            ...(styleText === '' ? {} : { decisionStyleText: styleText }),
-          })
-        }
-        const state = this.state(session)
-        if (state.role === 'planner') {
-          return plannerSection({
-            plan: state.plan,
-            reviewRound: state.reviewRound,
-            maxReviewRounds: this.values(session, undefined, current).maxReviewRounds,
-            interrupted: state.reason === 'user' && state.prev === 'executor',
-            planTruncated: state.planTruncated === true,
-            goalActive: this.goalViewOf(context.agent)?.phase === 'active',
-            ...(reviewHint === undefined ? {} : { reviewHint }),
-            ...(styleText === '' ? {} : { decisionStyleText: styleText }),
-          })
-        }
-        if (state.role === 'executor' && state.plan !== null) {
-          return executorSection(state.plan, state.notes, state.planTruncated === true)
+        if (this.state(session).role !== null
+          || this.pendingUserRole.has(session)
+          || (!this.userClosed(session) && (current?.provider === ROUTE || this.pendingActivate.has(session)) && this.canActivate(session, current))) {
+          return staticOrchestratorPrompt()
         }
         return ''
       },
@@ -1390,7 +1359,8 @@ export default class Orchestrator extends Service {
             this.transition(session, 'planner', 'done', { summary })
             return
           }
-          agent.steer(notice(NOTICES.review))
+          const reviewNotice = this.buildPlannerNotice(session, agent, values, NOTICES.review, screening.reviewHint)
+          agent.steer(notice(reviewNotice, NOTICES.review))
           return
         }
 
@@ -1465,7 +1435,12 @@ export default class Orchestrator extends Service {
               // the automatic path leaves no numbering gap on disk.
               this.persistHandoffStore(session, event, state.lastStepText)
               this.adapter.setRole(session, 'executor', this.routesOf(values))
-              agent.steer(notice(NOTICES.resume))
+              agent.steer(notice(executorStateNotice(
+                NOTICES.resume,
+                state.plan ?? '',
+                state.notes,
+                state.planTruncated === true,
+              ), 'Resume → EXECUTOR'))
               return
             }
           }
@@ -1610,7 +1585,7 @@ export default class Orchestrator extends Service {
         const answers = (value as Record<string, unknown>)['answers']
         if (!Array.isArray(answers)) return
         const style = styleFromAnswers(answers as AskUserQuestionAnswerItem[])
-        if (style !== undefined) this.decisionStyle.set(session, style)
+        if (style !== undefined) this.setDecisionStyle(session, style)
       } catch { /* telemetry-grade; never affects the tool outcome */ }
     })
 
@@ -1637,7 +1612,7 @@ export default class Orchestrator extends Service {
         if (batch?.kind !== 'answer_to_pending_question' || batch?.tool !== 'ask_user_question') return
         if (!Array.isArray(batch.answers)) return
         const style = styleFromAnswers(batch.answers as AskUserQuestionAnswerItem[])
-        if (style !== undefined) this.decisionStyle.set(session, style)
+        if (style !== undefined) this.setDecisionStyle(session, style)
       } catch { /* a malformed reply body must never break the session stream */ }
     })
 
@@ -1718,7 +1693,12 @@ export default class Orchestrator extends Service {
           // The step that follows continues the same assistant message, so the
           // role switch needs a user-side anchor: without it a model can read the
           // handoff as the planner's own last sentence and answer as the planner.
-          agent.steer(notice(NOTICES.handoff))
+          agent.steer(notice(executorStateNotice(
+            NOTICES.handoff,
+            event.plan ?? plan,
+            notes,
+            truncated,
+          ), NOTICES.handoff))
         } catch (error: unknown) {
           throw new Error(this.recordFailure(agent.session, 'handoff', error), { cause: error })
         }
@@ -2049,7 +2029,7 @@ export default class Orchestrator extends Service {
     if (signal?.aborted) return true
     const ask = this.ctx.get('userQuestions')
     if (ask === undefined) {
-      this.decisionStyle.set(session, decisionStyleUnanswered())
+      this.setDecisionStyle(session, decisionStyleUnanswered())
       return false
     }
     // The panel's own deadline, merged with the host's signal: the deadline
@@ -2068,7 +2048,7 @@ export default class Orchestrator extends Service {
       // Re-check the HOST's signal even after a normal return: the user may
       // have pressed Stop while the panel was up; that is not an answer.
       if (signal?.aborted) return true
-      this.decisionStyle.set(session, styleFromFirstAsk(answer.answers) ?? decisionStyleUnanswered())
+      this.setDecisionStyle(session, styleFromFirstAsk(answer.answers) ?? decisionStyleUnanswered())
       return false
     } catch (error: unknown) {
       // Distinguish the two failures: an aborted HOST signal is the user's
@@ -2076,7 +2056,7 @@ export default class Orchestrator extends Service {
       // no provider, UI error) is the no-response degrade.
       if (signal?.aborted) return true
       this.ctx.logger.warn('dsh-orchestrator: decision-style ask got no answer (%s); every category stays agent-decided', error instanceof Error ? error.message : String(error))
-      this.decisionStyle.set(session, decisionStyleUnanswered())
+      this.setDecisionStyle(session, decisionStyleUnanswered())
       return false
     }
   }
@@ -2199,7 +2179,8 @@ export default class Orchestrator extends Service {
     // any decision hint bound to the previous round is stale.
     this.autoResumedOnce.delete(session)
     this.resumedForQuestions.delete(session)
-    this.reviewHint.delete(session)
+    this.dirtyDecisionStyle.delete(session)
+    this.lastNotifiedGoalActive.delete(session)
     this.plannerTools.delete(session)
     this.pendingUserRole.delete(session)
     const state = this.state(session)
@@ -2216,6 +2197,49 @@ export default class Orchestrator extends Service {
       selection: pending.selection,
       ...(pending.restore === undefined ? {} : { restore: pending.restore }),
     })
+  }
+
+  /** True when the current selection/config has distinct, complete planner + executor routes and is enabled. */
+  private canActivate(session: Session, current: ModelSelection | undefined): boolean {
+    const combo = current?.provider === ROUTE && isVirtualModel(current.model) ? current.model : DEFAULT_COMBO
+    const values = this.values(session, combo)
+    const planner = routeOf(values.planner)
+    const executor = routeOf(values.executor)
+    return values.enabled
+      && planner !== undefined
+      && planner.provider !== ROUTE
+      && executor !== undefined
+      && !sameSelection(planner, executor)
+  }
+
+  private setDecisionStyle(session: Session, style: DecisionStyle): void {
+    this.decisionStyle.set(session, style)
+    this.dirtyDecisionStyle.add(session)
+  }
+
+  /** Render the tail planner state notice from the committed projection state and sync tracking flags. */
+  private buildPlannerNotice(
+    session: Session,
+    agent: Agent,
+    values: ConfigValues,
+    lead: string | undefined,
+    reviewHint?: string,
+  ): string {
+    const nextState = this.state(session)
+    const styleText = decisionStyleText(this.decisionStyle.get(session))
+    if (styleText !== '') this.dirtyDecisionStyle.delete(session)
+    const goalActive = this.goalViewOf(agent)?.phase === 'active'
+    this.lastNotifiedGoalActive.set(session, goalActive)
+    return plannerStateNotice({
+      plan: nextState.plan,
+      reviewRound: nextState.reviewRound,
+      maxReviewRounds: limit(values.maxReviewRounds, 1, 20),
+      interrupted: false,
+      planTruncated: nextState.planTruncated === true,
+      goalActive,
+      ...(reviewHint === undefined ? {} : { reviewHint }),
+      ...(styleText === '' ? {} : { decisionStyleText: styleText }),
+    }, lead)
   }
 
   /** All step-boundary rules (004 v2 decision table), in order. */
@@ -2285,13 +2309,10 @@ export default class Orchestrator extends Service {
     const values = this.values(session, undefined, agent.model.current())
     // A `goal` message is an automatic continuation the host's
     // `goal-round-driver` queued with `agent.followup()`, not a user reply — but
-    // for this loop it starts a round the same way a user turn does. Recording
-    // it as anything else leaves the step running under whatever role the
-    // previous round ended in, which is a read-only planner once the guard has
-    // stood down. The system prompt is assembled before this `pre-step` runs
-    // and is not recomputed afterwards, so the goal round's own step 1 still
-    // renders the previous round's review prompt with its plan; from step 2 the
-    // fresh user turn (plan null, reviewRound 0) flips it to a first pass.
+    // for this loop it starts a round the same way a user turn does. Deferring
+    // the role record anchors the Planner card below the user/goal message, and
+    // we enforce `stepRole = 'planner'` + tail `<orchestrator-state>` immediately
+    // on THIS step so the planner model sees the fresh first-pass state at once.
     if (messages.some(message => message.source.kind === 'user' || message.source.kind === 'goal')) {
       const planner = routeOf(values.planner)
       // Without a planner route the loop cannot continue: leave it inactive
@@ -2308,29 +2329,70 @@ export default class Orchestrator extends Service {
         prev: state.role,
         selection: planner,
       })
+      this.stepRole.set(session, 'planner')
       this.adapter.setRole(session, 'planner', this.routesOf(values))
       this.ensureVirtual(agent)
-      return decision
+      const goalActive = this.goalViewOf(agent)?.phase === 'active'
+      const isGoalTurn = messages.some(message => message.source.kind === 'goal')
+      const needsNotice = state.role === 'executor'
+        || state.plan !== null
+        || isGoalTurn
+        || this.dirtyDecisionStyle.has(session)
+        || goalActive
+      if (!needsNotice) return decision
+      const styleText = decisionStyleText(this.decisionStyle.get(session))
+      if (styleText !== '') this.dirtyDecisionStyle.delete(session)
+      this.lastNotifiedGoalActive.set(session, goalActive)
+      return withNotice(decision, plannerStateNotice({
+        plan: null,
+        reviewRound: 0,
+        maxReviewRounds: limit(values.maxReviewRounds, 1, 20),
+        interrupted: state.role === 'executor',
+        planTruncated: false,
+        goalActive,
+        ...(styleText === '' ? {} : { decisionStyleText: styleText }),
+      }), 'Orchestrator → PLANNER')
     }
     if (state.role === 'executor') {
       const planner = routeOf(values.planner)
       if (planner === undefined) return decision
-      // The next step's request reads the role in the adapter, so a hand back
-      // needs no model change — only the role and the review message.
+      // Hand back to the planner synchronously in THIS step: `withNotice` injects
+      // the review notice + `<orchestrator-state>` directly into `decision.messages`
+      // and `stepRole` flips to `'planner'` immediately, avoiding the two-step
+      // lag (planner running with executor prompt, then double cache miss).
       const failures = limit(values.toolFailThreshold, 1, 20)
       if (state.consecutiveFailures >= failures) {
+        const lead = NOTICES.failures(state.consecutiveFailures)
         this.transition(session, 'planner', 'tool-failures', { selection: planner })
         this.adapter.setRole(session, 'planner', this.routesOf(values))
-        agent.steer(notice(NOTICES.failures(state.consecutiveFailures)))
-        return decision
+        this.stepRole.set(session, 'planner')
+        return withNotice(decision, this.buildPlannerNotice(session, agent, values, lead), lead)
       }
-      const cap = limit(values.executorStepCap, 1, 500)
-      if (state.executorSteps >= cap) {
+      const cap = limit(values.executorStepCap, 0, 500)
+      if (cap > 0 && state.executorSteps >= cap) {
+        const lead = NOTICES.progress(state.executorSteps)
         this.transition(session, 'planner', 'progress', { selection: planner })
         this.adapter.setRole(session, 'planner', this.routesOf(values))
-        agent.steer(notice(NOTICES.progress(state.executorSteps)))
-        return decision
+        this.stepRole.set(session, 'planner')
+        return withNotice(decision, this.buildPlannerNotice(session, agent, values, lead), lead)
       }
+    }
+    if (state.role === 'planner') {
+      let nextDecision = decision
+      if (this.dirtyDecisionStyle.has(session)) {
+        this.dirtyDecisionStyle.delete(session)
+        const styleText = decisionStyleText(this.decisionStyle.get(session))
+        if (styleText !== '') {
+          nextDecision = withNotice(nextDecision, decisionStyleStateNotice(styleText), 'Orchestrator: decision style updated')
+        }
+      }
+      const goalActive = this.goalViewOf(agent)?.phase === 'active'
+      const prevGoalActive = this.lastNotifiedGoalActive.get(session)
+      if ((prevGoalActive !== undefined && prevGoalActive !== goalActive) || (prevGoalActive === undefined && goalActive)) {
+        this.lastNotifiedGoalActive.set(session, goalActive)
+        nextDecision = withNotice(nextDecision, goalStatusStateNotice(goalActive), 'Orchestrator: goal status updated')
+      }
+      return nextDecision
     }
     return decision
   }
@@ -2553,7 +2615,8 @@ export default class Orchestrator extends Service {
     const restore = this.state(session).restore
     this.autoResumedOnce.delete(session)
     this.resumedForQuestions.delete(session)
-    this.reviewHint.delete(session)
+    this.dirtyDecisionStyle.delete(session)
+    this.lastNotifiedGoalActive.delete(session)
     this.plannerTools.delete(session)
     this.telemetryPending.delete(session)
     this.pendingOff.delete(session)

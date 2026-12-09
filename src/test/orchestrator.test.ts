@@ -1778,18 +1778,14 @@ test('goal round enters as a planner turn after the guard stood down', async () 
     assert.equal(afterStop.role, 'planner')
     assert.equal(roleRecordsOf(session).filter(r => r.data.reason === 'done').length, 0, 'no done was written')
 
-    // 1b. What the goal round's step 1 actually runs with. The host assembles
-    //     the system prompt BEFORE `agent/pre-step` and never recomputes it, so
-    //     rendering here (before `preStep` runs) is the real step-1 text: the
-    //     previous round's REVIEW prompt, still carrying its plan.
-    const stepOne = env.roleSectionText(agent)
-    assert.match(stepOne, /## Current plan/, 'step 1 reopens the previous plan')
-    assert.ok(stepOne.includes(previousPlan), 'step 1 renders the previous plan text')
-    assert.doesNotMatch(stepOne, /## Requirement audit \(first pass\)/, 'step 1 is not the first pass')
+    // 1b. The system prompt stays byte-invariant across review and goal rounds
+    //     so the KV cache prefix never breaks.
+    const stepOneSys = env.roleSectionText(agent)
+    assert.doesNotMatch(stepOneSys, /## Current plan/)
 
     // 2. The driver then follows up with a goal-round message. It must be
-    //    admitted as a planner turn (a fresh user turn), not silently dropped:
-    //    `atStepStart` only recorded `source.kind === 'user'` before 0.6.0.
+    //    admitted as a planner turn (a fresh user turn) and IMMEDIATELY carry
+    //    the first-pass `<orchestrator-state>` notice on step 1 (no previous plan).
     const preStep = env.listeners.get('agent/pre-step')?.[0]
     assert.ok(preStep)
     const before = roleRecordsOf(session).length
@@ -1801,8 +1797,12 @@ test('goal round enters as a planner turn after the guard stood down', async () 
     const decision = await preStep(
       { agent, messages: [goalMessage], signal: new AbortController().signal },
       async () => ({ kind: 'enter', messages: [] }),
-    ) as { kind: string }
+    ) as { kind: string, messages: unknown[] }
     assert.equal(decision.kind, 'enter')
+    const goalNotice = JSON.stringify(noticeMessages(decision.messages))
+    assert.match(goalNotice, /mode=\\"first-pass\\"/)
+    assert.ok(!goalNotice.includes(previousPlan), 'step 1 already clears the previous plan via tail notice')
+    assert.doesNotMatch(goalNotice, /## Current plan/)
 
     // The role record is deferred until the message lands on the log, exactly
     // as for a user turn, so the planner card is anchored below the prompt.
@@ -1819,13 +1819,9 @@ test('goal round enters as a planner turn after the guard stood down', async () 
     assert.equal(added[0].data.reason, 'user')
     assert.notEqual(env.orchestrator.state(session).activeCard, null, 'the planner card is open for the goal round')
 
-    // 3. From step 2 the same goal round plans afresh: the committed user turn
-    //    drops the plan (plan null, reviewRound 0), so the assembled prompt
-    //    flips to the first-pass audit with no trace of the previous plan.
-    const stepTwo = env.roleSectionText(agent)
-    assert.match(stepTwo, /## Requirement audit \(first pass\)/, 'step 2 is a first pass')
-    assert.ok(!stepTwo.includes(previousPlan), 'step 2 no longer carries the previous plan')
-    assert.doesNotMatch(stepTwo, /## Current plan/)
+    // 3. System prompt remains byte-identical on step 2 too.
+    const stepTwoSys = env.roleSectionText(agent)
+    assert.equal(stepTwoSys, stepOneSys)
   } finally {
     await env.dispose()
   }

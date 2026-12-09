@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { modelQuestions, opsFromAnswers, parseRoutePick, pick, routeQuestions } from '../wizard.js'
 import type { LlmCatalog, WizardValues } from '../wizard.js'
-import { executorSection, plannerSection } from '../prompts.js'
+import { NOTICES, executorStateNotice, plannerStateNotice, staticOrchestratorPrompt } from '../prompts.js'
 
 const current: WizardValues = {
   planner: { provider: 'opencode-go', model: 'hy4-flash-free', effort: 'high' },
@@ -80,7 +80,10 @@ test('opsFromAnswers: skipped items keep the current value; custom provider/mode
 
 test('opsFromAnswers rejects a malformed route and an out-of-range count', () => {
   assert.ok('error' in opsFromAnswers(current, [answer('planner-route', [], '/x'), answer('executor-route')], []))
-  assert.ok('error' in opsFromAnswers(current, [answer('planner-route'), answer('executor-route')], [answer('step-cap', [], '0'), answer('fail-threshold'), answer('review-rounds')]))
+  assert.ok('error' in opsFromAnswers(current, [answer('planner-route'), answer('executor-route')], [answer('step-cap', [], '-1'), answer('fail-threshold'), answer('review-rounds')]))
+  const off = opsFromAnswers(current, [answer('planner-route'), answer('executor-route')], [answer('step-cap', ['0']), answer('fail-threshold'), answer('review-rounds')])
+  assert.ok(!('error' in off))
+  assert.equal(Object.fromEntries(off.ops.map(o => [o.path.join('.'), o.value]))['executorStepCap'], 0)
 })
 
 test('pick: custom wins over selection; empty means skipped', () => {
@@ -93,102 +96,108 @@ test('pick: custom wins over selection; empty means skipped', () => {
 // ---- prompts (ticket 003 after agy review) ----
 
 test('planner first pass has no review instructions; review pass shows the round and forbids handoff when exhausted', () => {
-  const first = plannerSection({ plan: null, reviewRound: 0, maxReviewRounds: 2, interrupted: false, planTruncated: false })
-  assert.match(first, /orchestrator_handoff\(plan\)/)
+  const sys = staticOrchestratorPrompt()
+  assert.match(sys, /orchestrator_handoff\(plan\)/)
+  const first = plannerStateNotice({ plan: null, reviewRound: 0, maxReviewRounds: 2, interrupted: false, planTruncated: false })
+  assert.match(first, /mode="first-pass"/)
   assert.doesNotMatch(first, /send back|Review round/)
-  const review = plannerSection({ plan: '# P', reviewRound: 1, maxReviewRounds: 2, interrupted: false, planTruncated: false })
+  const review = plannerStateNotice({ plan: '# P', reviewRound: 1, maxReviewRounds: 2, interrupted: false, planTruncated: false })
   assert.match(review, /Review round 1\/2/)
   assert.match(review, /send back/)
   assert.match(review, /<plan>\n# P\n<\/plan>/)
-  const done = plannerSection({ plan: '# P', reviewRound: 2, maxReviewRounds: 2, interrupted: false, planTruncated: true })
+  const done = plannerStateNotice({ plan: '# P', reviewRound: 2, maxReviewRounds: 2, interrupted: false, planTruncated: true })
   assert.match(done, /rounds exhausted/)
   assert.match(done, /truncated/)
   assert.doesNotMatch(done, /send back/i)
 })
 
 test('review intro states the silent-stop rule, and goalActive adds the goal line', () => {
-  const review = plannerSection({ plan: '# P', reviewRound: 1, maxReviewRounds: 3, interrupted: false, planTruncated: false })
+  const sys = staticOrchestratorPrompt()
   // The rule the 0.5.2 guard enforces must be visible to the model, not implicit.
+  assert.match(sys, /no tool call at all/)
+  assert.match(sys, /treats a silent stop as/)
+  assert.match(sys, /update_goal complete/)
+
+  const review = plannerStateNotice({ plan: '# P', reviewRound: 1, maxReviewRounds: 3, interrupted: false, planTruncated: false })
   assert.match(review, /no tool call at all/)
-  assert.match(review, /treated a silent stop as|treats a silent stop as/)
-  assert.match(review, /update_goal complete/)
   assert.doesNotMatch(review, /Session goal is still open/)
 
-  const withGoal = plannerSection({ plan: '# P', reviewRound: 1, maxReviewRounds: 3, interrupted: false, planTruncated: false, goalActive: true })
+  const withGoal = plannerStateNotice({ plan: '# P', reviewRound: 1, maxReviewRounds: 3, interrupted: false, planTruncated: false, goalActive: true })
   assert.match(withGoal, /Session goal is still open/)
-  // The first pass must not claim a goal is open before one exists.
-  const first = plannerSection({ plan: null, reviewRound: 0, maxReviewRounds: 3, interrupted: false, planTruncated: false })
+  // The first pass without a goal must not claim a goal is open.
+  const first = plannerStateNotice({ plan: null, reviewRound: 0, maxReviewRounds: 3, interrupted: false, planTruncated: false })
   assert.doesNotMatch(first, /Session goal is still open/)
 })
 
-test('the first pass documents the session goal workflow (ask, then create_goal)', () => {
-  const first = plannerSection({ plan: null, reviewRound: 0, maxReviewRounds: 3, interrupted: false, planTruncated: false })
-  assert.match(first, /## Session goal/)
-  assert.match(first, /create_goal/)
-  assert.match(first, /ask_user_question/)
+test('the static prompt documents the session goal workflow (ask, then create_goal)', () => {
+  const sys = staticOrchestratorPrompt()
+  assert.match(sys, /## Session goal/)
+  assert.match(sys, /create_goal/)
+  assert.match(sys, /ask_user_question/)
   // Skipping the confirmation means no goal at all, so the loop still terminates.
-  assert.match(first, /skips the question, do not create a goal/)
+  assert.match(sys, /skips the question, do not create a goal/)
 })
 
 test('planner prompt lists the full allowlist and never claims trivial changes are done in-role', () => {
-  const first = plannerSection({ plan: null, reviewRound: 0, maxReviewRounds: 2, interrupted: false, planTruncated: false })
-  for (const tool of ['read', 'grep', 'glob', 'read_image', 'web_search', 'web_fetch', 'ask_user_question', 'orchestrator_handoff']) assert.ok(first.includes(tool), tool)
-  assert.match(first, /however small/)
-  assert.doesNotMatch(first, /model-switch notice/)
+  const sys = staticOrchestratorPrompt()
+  for (const tool of ['read', 'grep', 'glob', 'read_image', 'web_search', 'web_fetch', 'ask_user_question', 'orchestrator_handoff']) assert.ok(sys.includes(tool), tool)
+  assert.match(sys, /however small/)
+  assert.doesNotMatch(sys, /model-switch notice/)
 })
 
 test('planner search discipline renders regex-safe examples and real tool error text', () => {
-  const first = plannerSection({ plan: null, reviewRound: 0, maxReviewRounds: 2, interrupted: false, planTruncated: false })
+  const sys = staticOrchestratorPrompt()
   // Source \\( renders as \( once; a second backslash would break the ripgrep example.
-  for (const example of ['plannerSection\\(', 'try \\{', 'catch \\(']) assert.ok(first.includes(example), example)
-  assert.doesNotMatch(first, /plannerSection\\\\\(/)
-  assert.ok(first.includes('search failed (exit 2): <stderr>'))
-  assert.ok(first.includes('was aborted before completion'))
-  assert.ok(first.includes('No matches found'))
-  assert.ok(first.includes('cwd: "<repo>"'))
-  assert.ok(first.includes('--cached", "--others", "--exclude-standard'))
-  assert.doesNotMatch(first, /SEARCH_FAILED|SEARCH_ABORTED/)
-  assert.doesNotMatch(first, /sampled across top-level entries/)
+  for (const example of ['plannerSection\\(', 'try \\{', 'catch \\(']) assert.ok(sys.includes(example), example)
+  assert.doesNotMatch(sys, /plannerSection\\\\\(/)
+  assert.ok(sys.includes('search failed (exit 2): <stderr>'))
+  assert.ok(sys.includes('was aborted before completion'))
+  assert.ok(sys.includes('No matches found'))
+  assert.ok(sys.includes('cwd: "<repo>"'))
+  assert.ok(sys.includes('--cached", "--others", "--exclude-standard'))
+  assert.doesNotMatch(sys, /SEARCH_FAILED|SEARCH_ABORTED/)
+  assert.doesNotMatch(sys, /sampled across top-level entries/)
 })
 
 test('the planner first pass audits the requirement with injected skills, translates questions, and avoids subagent', () => {
-  const first = plannerSection({ plan: null, reviewRound: 0, maxReviewRounds: 2, interrupted: false, planTruncated: false })
-  assert.match(first, /Requirement audit/)
-  assert.match(first, /injected below as skill-invocation messages/)
-  assert.doesNotMatch(first, /load the `grilling` and `domain-modeling` skills with the `skill` tool/)
-  assert.match(first, /MUST call `ask_user_question`/)
-  assert.match(first, /never print questions in your reply body/)
-  assert.match(first, /do not call `subagent`/)
-  assert.match(first, /executor reads it/)
-  // The audit belongs to the first pass only: a review round re-states the plan.
-  const review = plannerSection({ plan: '# P', reviewRound: 1, maxReviewRounds: 2, interrupted: false, planTruncated: false })
+  const sys = staticOrchestratorPrompt()
+  assert.match(sys, /Requirement audit/)
+  assert.match(sys, /injected below as skill-invocation messages/)
+  assert.doesNotMatch(sys, /load the `grilling` and `domain-modeling` skills with the `skill` tool/)
+  assert.match(sys, /MUST call `ask_user_question`/)
+  assert.match(sys, /never print questions in your reply body/)
+  assert.match(sys, /do not call `subagent`/)
+  assert.match(sys, /executor reads it/)
+  // The audit belongs to the first pass only: a review notice re-states the plan, not the audit.
+  const review = plannerStateNotice({ plan: '# P', reviewRound: 1, maxReviewRounds: 2, interrupted: false, planTruncated: false })
   assert.doesNotMatch(review, /Requirement audit/)
 })
 
-test('executorSection renders the proof-it-works gate only when the plan declares proof', () => {
-  const withProof = executorSection('# P\n## Proof\nrequired', null, false)
+test('executorStateNotice renders the proof-it-works gate only when the plan declares proof', () => {
+  const withProof = executorStateNotice(NOTICES.handoff, '# P\n## Proof\nrequired', null, false)
   assert.match(withProof, /proof-it-works/)
-  assert.match(withProof, /do NOT call ask_user_question/)
-  const withoutProof = executorSection('# P\n## Acceptance criteria\n- works', null, false)
+  assert.match(withProof, /do NOT call `ask_user_question`/)
+  const withoutProof = executorStateNotice(NOTICES.handoff, '# P\n## Acceptance criteria\n- works', null, false)
   assert.doesNotMatch(withoutProof, /proof-it-works/)
   // The placeholder plan template (NOTICE-style `<required | none — …>`) must not trigger.
-  assert.doesNotMatch(executorSection('# P\n## Proof\n<required | none — required when the change has a runtime surface>', null, false), /proof-it-works/)
-  const review = plannerSection({ plan: '# P\n## Proof\nrequired', reviewRound: 1, maxReviewRounds: 2, interrupted: false, planTruncated: false })
+  assert.doesNotMatch(executorStateNotice(NOTICES.handoff, '# P\n## Proof\n<required | none — required when the change has a runtime surface>', null, false), /proof-it-works/)
+  const review = plannerStateNotice({ plan: '# P\n## Proof\nrequired', reviewRound: 1, maxReviewRounds: 2, interrupted: false, planTruncated: false })
   assert.match(review, /evidence files under the proof root/)
 })
 
 test('interrupted executor leaves a hint; executor notes render outside <plan> with the no-replan rule', () => {
-  const p = plannerSection({ plan: null, reviewRound: 0, maxReviewRounds: 2, interrupted: true, planTruncated: false })
+  const p = plannerStateNotice({ plan: null, reviewRound: 0, maxReviewRounds: 2, interrupted: true, planTruncated: false })
   assert.match(p, /interrupted the executor/)
-  const e = executorSection('# P', 'fix the test', false)
-  assert.match(e, /Never re-plan on your own/)
-  assert.match(e, /Do not call `orchestrator_handoff`/)
+  const sys = staticOrchestratorPrompt()
+  assert.match(sys, /Never re-plan on your own/)
+  assert.match(sys, /Do not call `orchestrator_handoff`/)
   // The executor never asks the user: missing information goes back to the
   // planner through the final report (dialogue-boundary rule 5).
-  assert.match(e, /ask_user_question/)
-  assert.match(e, /report the missing information/)
+  assert.match(sys, /ask_user_question/)
+  assert.match(sys, /report the missing information/)
+  const e = executorStateNotice(NOTICES.handoff, '# P', 'fix the test', false)
   assert.match(e, /<\/plan>\n\n## Review notes from the planner\n<review_notes>\nfix the test\n<\/review_notes>/)
-  assert.doesNotMatch(executorSection('# P', null, false), /review_notes/)
+  assert.doesNotMatch(executorStateNotice(NOTICES.handoff, '# P', null, false), /review_notes/)
 })
 
 test('a new provider without a model clears the stale model, and a self-reference is rejected', () => {
