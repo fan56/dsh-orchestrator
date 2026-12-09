@@ -137,6 +137,20 @@ test('planner prompt lists the full allowlist and never claims trivial changes a
   assert.doesNotMatch(first, /model-switch notice/)
 })
 
+test('planner search discipline renders regex-safe examples and real tool error text', () => {
+  const first = plannerSection({ plan: null, reviewRound: 0, maxReviewRounds: 2, interrupted: false, planTruncated: false })
+  // Source \\( renders as \( once; a second backslash would break the ripgrep example.
+  for (const example of ['plannerSection\\(', 'try \\{', 'catch \\(']) assert.ok(first.includes(example), example)
+  assert.doesNotMatch(first, /plannerSection\\\\\(/)
+  assert.ok(first.includes('search failed (exit 2): <stderr>'))
+  assert.ok(first.includes('was aborted before completion'))
+  assert.ok(first.includes('No matches found'))
+  assert.ok(first.includes('cwd: "<repo>"'))
+  assert.ok(first.includes('--cached", "--others", "--exclude-standard'))
+  assert.doesNotMatch(first, /SEARCH_FAILED|SEARCH_ABORTED/)
+  assert.doesNotMatch(first, /sampled across top-level entries/)
+})
+
 test('the planner first pass audits the requirement with injected skills, translates questions, and avoids subagent', () => {
   const first = plannerSection({ plan: null, reviewRound: 0, maxReviewRounds: 2, interrupted: false, planTruncated: false })
   assert.match(first, /Requirement audit/)
