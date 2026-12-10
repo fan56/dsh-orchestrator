@@ -4,6 +4,22 @@ Release notes that used to live in the README. For everything before 0.5.2, see 
 
 发布说明曾放在 README 里，现在搬到这里。0.5.2 之前的版本见 git 历史与 GitHub Releases。每个版本的中文原文紧跟在英文之后。
 
+## What changed in 1.2.1
+
+- **The live phase card now shows activity while it runs.** A live card reads the current phase counters straight from the wired projection (`liveView.phase`, folded on every tool/call and assistant/message) instead of waiting for the closed snapshot. Two coloured counters — thinking blocks and tool calls — are rendered with a light-sweep animation and jump once when their number changes; a closed card keeps the quiet metrics row and stops the animation. Previously `phase = closed ? phaseOf(data) : null`, so a long planner turn showed no counter at all and looked frozen.
+- **The latest LLM reply preview is clamped to two lines** (`-webkit-line-clamp: 2`) instead of one dotted line; clicking still expands the full reply unchanged.
+- **Closed phase cards get a soft role tint**: Planner pale blue, Executor pale green, no longer grey. Only `[data-closed="1"]` cards are affected — live and final cards are unchanged.
+- The new animations honour `prefers-reduced-motion`.
+- Client-only fix: `src/` production code is unchanged and projection `stateVersion` stays 11. Regression tests added in `src/test/client.test.ts` and `src/test/projection.test.ts`; sample animations and a standalone preview page under `docs/research/`.
+
+## 1.2.1 变更（中文）
+
+- **live 阶段卡片在运行期间显示活动计数。** live 卡片直接从 wire 投影（`liveView.phase`，随每次 tool/call 与 assistant/message 折叠更新）读取当前计数，不再等关闭后的快照：思考块与命令两个彩色计数带流光扫描条，数字变化时跳一下；关闭后回到静态指标行，动画停止。此前 `phase = closed ? phaseOf(data) : null`，planner 长时间规划时卡片没有任何计数更新，看起来像卡死。
+- **最新 LLM 回复预览由单行省略改为两行截断**（`-webkit-line-clamp: 2`）；点击展开全文不变。
+- **结束态阶段卡片按角色浅色底**：Planner 淡蓝、Executor 淡绿，不再灰色；只命中 `[data-closed="1"]`，live 与 final 卡片不受影响。
+- 新动画遵守 `prefers-reduced-motion`。
+- 纯客户端修复：`src/` 生产源码零改动，投影 `stateVersion` 仍为 11；`src/test/client.test.ts` 与 `src/test/projection.test.ts` 新增回归用例，样张与独立预览页放在 `docs/research/`。
+
 ## What changed in 1.2.0
 
 - **Slash gesture runs a user-only skill directly in the executor.** On a planner first pass, `/<user-only-skill>` now skips slow planning: the plugin commits a compliant minimal plan (single step, `Proof: none`) that carries the injected skill body, then hands off to the executor through the ordinary handoff path. The host-injected `<skill_content>` stays in the step so the executor follows the skill; later review rounds still go through the planner. No decision-style first question is asked on this explicit shortcut.
