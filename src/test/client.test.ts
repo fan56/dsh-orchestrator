@@ -1939,6 +1939,60 @@ describe('the dock displays whole-session state and phase cards live in the tran
     assert.equal(propsOf(closedEl, 'dsh-orc-nodeMetric').filter(p => p['data-warn'] === '1').length, 1)
   })
 
+  it('live phase card renders coloured think/tool counters from the projection, closed card does not', () => {
+    resetFakeState()
+    const open = {
+      seq: 42, time: 1_700_000_010_000, closeTime: null,
+      role: 'planner', prev: 'executor', reason: 'review', reviewRound: 1,
+      plan: '# P', model: 'glm · high', closed: false, closedReason: '', closedCard: null,
+      phase: null, phaseSteps: null,
+    }
+    const liveView = {
+      activeCard: {
+        openSeq: 42, role: 'planner', startedAt: 1_700_000_010_000,
+        latestTool: null, asks: [], todos: [], replies: [],
+      },
+      phase: { toolCalls: 7, toolFailures: 0, reasoningBlocks: 3, byTool: {} },
+    }
+    const liveEl = renderWithState(() => __test.OrchestratorPhaseCard({
+      t: tWithParams, node: { data: open }, useProjection: () => liveView,
+    }))
+    assert.equal(propsOf(liveEl, 'dsh-orc-activity').length, 1, 'live card renders the activity row')
+    const cells = propsOf(liveEl, 'dsh-orc-actCell')
+    assert.deepEqual(cells.map(p => p['data-kind']), ['think', 'tool'])
+    assert.deepEqual(cells.map(p => p['data-tone']), ['accent', 'accent'], 'planner uses accent for both cells')
+    const texts = textsOf(liveEl)
+    assert.ok(texts.includes('3') && texts.includes('7'), 'counter numbers come from liveView.phase')
+
+    resetFakeState()
+    const executorOpen = { ...open, role: 'executor' }
+    const execEl = renderWithState(() => __test.OrchestratorPhaseCard({
+      t: tWithParams, node: { data: executorOpen }, useProjection: () => liveView,
+    }))
+    assert.deepEqual(propsOf(execEl, 'dsh-orc-actCell').map(p => p['data-tone']), ['accent', 'ok'], 'executor tool cell is green')
+
+    resetFakeState()
+    const noViewEl = renderWithState(() => __test.OrchestratorPhaseCard({ t: tWithParams, node: { data: open } }))
+    assert.equal(propsOf(noViewEl, 'dsh-orc-activity').length, 0, 'no projection means no activity row')
+
+    resetFakeState()
+    const noPhaseEl = renderWithState(() => __test.OrchestratorPhaseCard({
+      t: tWithParams, node: { data: open }, useProjection: () => ({ activeCard: null }),
+    }))
+    assert.equal(propsOf(noPhaseEl, 'dsh-orc-activity').length, 0, 'missing phase degrades quietly')
+
+    resetFakeState()
+    const closed = {
+      ...open, closed: true, closeTime: 1_700_000_020_000, closedReason: 'review',
+      closedCard: liveView.activeCard,
+      phase: { toolCalls: 7, toolFailures: 0, reasoningBlocks: 3 }, phaseSteps: 2,
+    }
+    const closedEl = renderWithState(() => __test.OrchestratorPhaseCard({ t: tWithParams, node: { data: closed } }))
+    assert.equal(propsOf(closedEl, 'dsh-orc-activity').length, 0, 'closed card keeps the quiet metrics row')
+    assert.ok(propsOf(closedEl, 'dsh-orc-nodeMetric').length > 0, 'frozen counters still render')
+    assert.equal(classNamesOf(closedEl).includes('dsh-orc-actSpark'), false, 'no animation on a closed card')
+  })
+
   it('collapses phase card LLM replies to the latest 2 by default and expands/collapses on click', () => {
     resetFakeState()
     const manyReplies = [
@@ -2171,7 +2225,15 @@ describe('the dock displays whole-session state and phase cards live in the tran
     assert.match(__test.DOCK_CSS, /@keyframes dsh-orc-spin/)
     assert.match(__test.DOCK_CSS, /@keyframes dsh-orc-barSweep/)
     assert.match(__test.DOCK_CSS, /@media \(prefers-reduced-motion:reduce\)\{[^}]*\.dsh-orc-spinner/)
-    assert.match(__test.DOCK_CSS, /\.dsh-orc-replyPreview\{[^}]*white-space:nowrap[^}]*overflow:hidden[^}]*text-overflow:ellipsis/)
+    // Live activity row: sweep animation + role-tinted closed cards, scoped to closed cards only.
+    assert.match(__test.DOCK_CSS, /@keyframes dsh-orc-actSweep/)
+    assert.match(__test.DOCK_CSS, /\.dsh-orc-card\[data-closed="1"\]\[data-role="planner"\]\{[^}]*--orc-accent-soft/)
+    assert.match(__test.DOCK_CSS, /\.dsh-orc-card\[data-closed="1"\]\[data-role="executor"\]\{[^}]*--orc-ok-soft/)
+    assert.match(__test.DOCK_CSS, /@media \(prefers-reduced-motion:reduce\)\{[^}]*\.dsh-orc-actSpark/)
+    // Requirement change (card live activity): reply previews now clamp to two
+    // lines instead of one ellipsised line. Old assertion verbatim was:
+    //   assert.match(__test.DOCK_CSS, /\.dsh-orc-replyPreview\{[^}]*white-space:nowrap[^}]*overflow:hidden[^}]*text-overflow:ellipsis/)
+    assert.match(__test.DOCK_CSS, /\.dsh-orc-replyPreview\{[^}]*display:-webkit-box[^}]*-webkit-line-clamp:2[^}]*-webkit-box-orient:vertical[^}]*white-space:normal[^}]*overflow:hidden/)
     assert.match(__test.DOCK_CSS, /\.dsh-orc-toolContent\{[^}]*white-space:nowrap[^}]*overflow:hidden[^}]*text-overflow:ellipsis/)
     assert.match(__test.DOCK_CSS, /\.dsh-orc-right\{[^}]*flex:1 1 0%[^}]*min-width:0/)
     assert.match(__test.DOCK_CSS, /\.dsh-orc-model\{[^}]*text-overflow:ellipsis;white-space:nowrap;overflow:hidden/)

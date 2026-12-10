@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="120" viewBox="0 0 480 120" role="img" aria-label="B 打字机三点动效样张">
+  <title>卡片活动动画候选 B · 打字机三点</title>
+  <style>
+    .cell{fill:#eef1f7;stroke:rgba(20,22,26,.10)}
+    .label{fill:#555b66;font:600 14px -apple-system,"PingFang SC",sans-serif}
+    .num{fill:#3d63e0;font:700 17px ui-monospace,Menlo,monospace}
+    .dot{fill:#3d63e0;animation:blink 1.2s ease-in-out infinite}
+    .dot:nth-of-type(2){animation-delay:.2s}
+    .dot:nth-of-type(3){animation-delay:.4s}
+    @keyframes blink{0%,60%,100%{opacity:.25;transform:translateY(0)}30%{opacity:1;transform:translateY(-3px)}}
+    @media (prefers-reduced-motion:reduce){.dot{animation:none;opacity:.75}}
+    @media (prefers-color-scheme:dark){
+      .cell{fill:#232830;stroke:rgba(255,255,255,.10)}
+      .label{fill:#b6bcc8}
+      .num,.dot{fill:#8aa2ff}
+    }
+  </style>
+  <text x="16" y="22" class="label">B · 打字机三点（think / tool 两格）</text>
+  <g transform="translate(16,38)">
+    <rect class="cell" x="0" y="0" width="176" height="42" rx="21"/>
+    <g transform="translate(14,21)">
+      <circle class="dot" cx="0" cy="0" r="3.5"/>
+      <circle class="dot" cx="10" cy="0" r="3.5"/>
+      <circle class="dot" cx="20" cy="0" r="3.5"/>
+    </g>
+    <text class="label" x="46" y="27">思考块</text>
+    <text class="num" x="122" y="28">7</text>
+  </g>
+  <g transform="translate(208,38)">
+    <rect class="cell" x="0" y="0" width="176" height="42" rx="21"/>
+    <g transform="translate(14,21)">
+      <circle class="dot" cx="0" cy="0" r="3.5"/>
+      <circle class="dot" cx="10" cy="0" r="3.5"/>
+      <circle class="dot" cx="20" cy="0" r="3.5"/>
+    </g>
+    <text class="label" x="46" y="27">命令</text>
+    <text class="num" x="122" y="28">12</text>
+  </g>
+  <text x="16" y="106" class="label" opacity=".75">数字不变时三点仍依次亮灭 · 零外部资源 · 遵守减少动态效果</text>
+</svg>

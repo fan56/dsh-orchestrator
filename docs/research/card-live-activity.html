@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>卡片 live 活动显示 · 动效样张</title>
+<style>
+  :root{
+    --bg:#eef0f4; --panel:#fff; --panel-2:#f6f7f9; --stage:#e9ecf3; --fx:#1b1c1f; --fx-2:#555b66;
+    --muted:#7c8290; --border:rgba(20,22,26,.10); --border-soft:rgba(20,22,26,.08);
+    --accent:#3d63e0; --accent-soft:rgba(61,99,224,.11); --accent-line:rgba(61,99,224,.28);
+    --ok:#1a8f5b; --ok-soft:rgba(26,143,91,.12); --ok-line:rgba(26,143,91,.28);
+    --blue-bg:#eaf1ff; --green-bg:#e9f7ef; --chip:rgba(20,22,26,.05);
+    --shadow:0 1px 2px rgba(16,20,30,.05),0 6px 20px rgba(16,20,30,.06);
+  }
+  [data-theme="dark"]{
+    --bg:#0c0e12; --panel:#1a1d23; --panel-2:#20242b; --stage:#11141a; --fx:#e9ecf2; --fx-2:#b6bcc8;
+    --muted:#8b92a1; --border:rgba(255,255,255,.10); --border-soft:rgba(255,255,255,.08);
+    --accent:#8aa2ff; --accent-soft:rgba(138,162,255,.18); --accent-line:rgba(138,162,255,.34);
+    --ok:#66d19e; --ok-soft:rgba(102,209,100,.17); --ok-line:rgba(102,209,158,.34);
+    --blue-bg:#1b2942; --green-bg:#173326; --chip:rgba(255,255,255,.07);
+    --shadow:0 1px 3px rgba(0,0,0,.34),0 10px 30px rgba(0,0,0,.30);
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fx);
+    font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB",sans-serif;-webkit-font-smoothing:antialiased}
+  button{font:inherit;color:inherit}
+  .page{max-width:1260px;margin:0 auto;padding:20px 18px 60px}
+  .head{display:flex;align-items:flex-end;gap:14px;flex-wrap:wrap;margin-bottom:12px}
+  .head h1{margin:0;font-size:19px;font-weight:650}
+  .head p{margin:4px 0 0;color:var(--muted);font-size:12.5px}
+  .spacer{flex:1}
+  .themeBtn{border:1px solid var(--border);background:var(--panel);border-radius:8px;padding:6px 12px;cursor:pointer;font-size:12.5px}
+  .notice{border:1px solid var(--accent-line);background:var(--accent-soft);border-radius:10px;
+    padding:9px 14px;font-size:12.5px;line-height:1.65;margin-bottom:18px;color:var(--fx-2)}
+  .notice b{color:var(--accent)}
+  h2.sec{font-size:14px;font-weight:650;margin:0 0 10px;display:flex;align-items:center;gap:8px}
+  h2.sec small{font-weight:400;color:var(--muted);font-size:12px}
+
+  /* three candidates same horizontal band */
+  .candRow{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;align-items:start}
+  @media(max-width:1000px){.candRow{grid-template-columns:1fr;}}
+  .cand{background:var(--panel);border:1px solid var(--border);border-radius:12px;
+    padding:11px 12px 12px;box-shadow:var(--shadow);min-width:0}
+  .candHead{display:flex;align-items:center;gap:7px;margin-bottom:9px;font-size:12.5px;font-weight:650}
+  .candHead .key{font-family:ui-monospace,Menlo,monospace;font-size:11px;padding:1px 7px;border-radius:5px;
+    background:var(--chip);color:var(--muted)}
+  .candHead .desc{font-weight:400;color:var(--muted);font-size:11px;margin-left:auto;text-align:right}
+
+  /* big sample stage: ~2x real size */
+  .stage{border:1px solid var(--border);border-radius:10px;background:var(--stage);
+    padding:22px 16px;min-height:104px;display:flex;align-items:center;justify-content:center}
+  .act{display:flex;align-items:center;gap:16px;flex-wrap:nowrap}
+  .actCell{position:relative;display:inline-flex;align-items:center;gap:8px;padding:8px 15px;
+    border-radius:999px;border:1px solid var(--border-soft);background:var(--panel);
+    font-size:15px;line-height:24px;white-space:nowrap;overflow:hidden;box-shadow:var(--shadow)}
+  .actCell[data-tone="accent"]{color:var(--accent)}
+  .actCell[data-tone="ok"]{color:var(--ok)}
+  .actLabel{font-weight:600;opacity:.9}
+  .actNum{font-variant-numeric:tabular-nums;font-weight:700;font-size:17px;display:inline-block}
+  .actNum.bump{animation:numBump .35s ease-out}
+  @keyframes numBump{0%{transform:scale(1)}35%{transform:scale(1.4);filter:brightness(1.4)}100%{transform:scale(1)}}
+
+  /* A: sweep bar */
+  .actCell[data-anim="sweep"]:after{content:"";position:absolute;left:8px;right:8px;bottom:4px;height:3px;
+    border-radius:3px;background:linear-gradient(90deg,transparent,currentColor,transparent);
+    background-size:200% 100%;animation:sweep 1.8s linear infinite}
+  @keyframes sweep{0%{background-position:0% 50%}100%{background-position:200% 50%}}
+
+  /* B: typing dots */
+  .dots{display:inline-flex;align-items:center;gap:4px}
+  .dots i{width:6px;height:6px;border-radius:50%;background:currentColor;display:block;animation:dot 1.2s ease-in-out infinite}
+  .dots i:nth-child(2){animation-delay:.2s}
+  .dots i:nth-child(3){animation-delay:.4s}
+  @keyframes dot{0%,60%,100%{opacity:.25;transform:translateY(0)}30%{opacity:1;transform:translateY(-3px)}}
+
+  /* C: pulsing underline on the number */
+  .actCell[data-anim="ring"] .actNum{text-decoration:underline;text-decoration-color:currentColor;
+    text-underline-offset:4px;text-decoration-thickness:3px;animation:ringPulse 1.3s ease-in-out infinite}
+  @keyframes ringPulse{50%{opacity:.45;text-decoration-thickness:1px}}
+
+  .pauseBtn{display:block;width:100%;margin-top:8px;padding:5px 10px;border:1px solid var(--border);
+    border-radius:7px;background:var(--panel-2);color:var(--muted);font-size:11.5px;cursor:pointer}
+  .pauseBtn:hover{color:var(--fx-2);border-color:var(--accent-line)}
+  .paused .actCell *, .paused .actCell:after{animation-play-state:paused!important}
+  .paused .dots i{animation-play-state:paused!important}
+
+  /* long-thinking sample + closed colors */
+  .lower{display:grid;grid-template-columns:1.35fr 1fr;gap:12px;margin-top:18px;align-items:start}
+  @media(max-width:1000px){.lower{grid-template-columns:1fr}}
+  .longThink .stage{justify-content:flex-start;gap:18px}
+  .longThink .actCell{font-size:14px;padding:7px 14px}
+  .longLabel{font-size:11.5px;color:var(--muted);margin:0 0 8px}
+  .closedRow{display:flex;gap:10px;flex-wrap:wrap}
+  .miniCard{flex:1 1 0;min-width:150px;border-radius:9px;border:1px solid var(--border);
+    border-left:3px solid var(--accent);padding:9px 11px;font-size:12px;line-height:18px}
+  .miniCard[data-role="executor"]{border-left-color:var(--ok)}
+  .miniCard[data-closed="blue"]{background:var(--blue-bg)}
+  .miniCard[data-closed="green"]{background:var(--green-bg)}
+  .miniCard .mcHead{font-weight:650;font-size:11.5px;margin-bottom:6px;color:var(--fx-2)}
+  .miniCard .mcAct{display:flex;gap:6px;flex-wrap:wrap}
+  .miniChip{display:inline-flex;gap:5px;align-items:center;padding:1px 8px;border-radius:999px;
+    background:var(--panel);border:1px solid var(--border-soft);font-size:11px;font-variant-numeric:tabular-nums}
+  .miniChip[data-tone="accent"]{color:var(--accent)}
+  .miniChip[data-tone="ok"]{color:var(--ok)}
+  .hint{font-size:11.5px;color:var(--muted);margin-top:16px}
+
+  @media (prefers-reduced-motion:reduce){
+    .actNum.bump,.actCell[data-anim="sweep"]:after,.dots i,.actCell[data-anim="ring"] .actNum{animation:none}
+  }
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="head">
+    <div>
+      <h1>卡片 live 活动显示 · 动效样张</h1>
+      <p>三个候选同屏并排对比；点击「暂停动画」可逐帧看。结束态配色已定，不作为候选。</p>
+    </div>
+    <span class="spacer"></span>
+    <button class="themeBtn" id="themeBtn">深色</button>
+  </div>
+
+  <div class="notice">
+    <b>数据的极限：</b>思考块数只在每条 assistant 消息落盘时 <b>+1</b>，一个 step 通常只加一次；
+    长思考（几分钟）期间数字<b>不动</b>，只有动画在转。工具命令数每次工具调用 <b>+1</b>，planner 一轮十几次，会明显跳。
+    本页工具每 0.8s +1、思考每 4s +1，只为演示节奏。
+  </div>
+
+  <h2 class="sec">三个动画候选 <small>· 同屏并排，think 格 + tool 格</small></h2>
+  <div class="candRow">
+    <div class="cand" data-cand="A">
+      <div class="candHead"><span class="key">A</span> 流光扫描条 <span class="desc">复用 dock 的 barSweep</span></div>
+      <div class="stage">
+        <div class="act">
+          <span class="actCell" data-tone="accent" data-anim="sweep"><span class="actLabel">思考块</span><span class="actNum" data-counter="think">1</span></span>
+          <span class="actCell" data-tone="accent" data-anim="sweep"><span class="actLabel">命令</span><span class="actNum" data-counter="tool">3</span></span>
+        </div>
+      </div>
+      <button class="pauseBtn" type="button">暂停动画</button>
+    </div>
+
+    <div class="cand" data-cand="B">
+      <div class="candHead"><span class="key">B</span> 打字机三点 <span class="desc">依次亮灭，动静最明显</span></div>
+      <div class="stage">
+        <div class="act">
+          <span class="actCell" data-tone="accent"><span class="dots"><i></i><i></i><i></i></span><span class="actLabel">思考块</span><span class="actNum" data-counter="think">1</span></span>
+          <span class="actCell" data-tone="accent"><span class="dots"><i></i><i></i><i></i></span><span class="actLabel">命令</span><span class="actNum" data-counter="tool">3</span></span>
+        </div>
+      </div>
+      <button class="pauseBtn" type="button">暂停动画</button>
+    </div>
+
+    <div class="cand" data-cand="C">
+      <div class="candHead"><span class="key">C</span> 数字跳动 <span class="desc">下划线呼吸 + 数字闪</span></div>
+      <div class="stage">
+        <div class="act">
+          <span class="actCell" data-tone="accent" data-anim="ring"><span class="actLabel">思考块</span><span class="actNum" data-counter="think">1</span></span>
+          <span class="actCell" data-tone="accent" data-anim="ring"><span class="actLabel">命令</span><span class="actNum" data-counter="tool">3</span></span>
+        </div>
+      </div>
+      <button class="pauseBtn" type="button">暂停动画</button>
+    </div>
+  </div>
+
+  <div class="lower">
+    <div class="cand longThink">
+      <div class="longLabel"><b>长思考模拟</b> · 数字不动，只有动画在转（真实场景最常见的窗口）</div>
+      <div class="stage">
+        <div class="act">
+          <span class="actCell" data-tone="accent" data-anim="sweep"><span class="actLabel">思考块</span><span class="actNum">7</span></span>
+          <span class="actCell" data-tone="accent"><span class="dots"><i></i><i></i><i></i></span><span class="actLabel">思考块</span><span class="actNum">7</span></span>
+          <span class="actCell" data-tone="accent" data-anim="ring"><span class="actLabel">思考块</span><span class="actNum">7</span></span>
+        </div>
+      </div>
+      <p class="longLabel" style="margin:8px 0 0">左=A 流光 / 中=B 三点 / 右=C 下划线呼吸 · 数字固定 7，看哪个仍明显「在动」</p>
+    </div>
+
+    <div class="cand">
+      <h2 class="sec" style="font-size:12.5px;margin-bottom:8px">已定 · 结束态按角色分色</h2>
+      <div class="closedRow">
+        <div class="miniCard" data-role="planner" data-closed="blue">
+          <div class="mcHead">Planner · 淡蓝</div>
+          <div class="mcAct"><span class="miniChip" data-tone="accent">思考块 3</span><span class="miniChip" data-tone="accent">命令 12</span></div>
+        </div>
+        <div class="miniCard" data-role="executor" data-closed="green">
+          <div class="mcHead">Executor · 淡绿</div>
+          <div class="mcAct"><span class="miniChip" data-tone="accent">思考块 2</span><span class="miniChip" data-tone="ok">命令 8</span></div>
+        </div>
+      </div>
+      <p class="longLabel" style="margin:8px 0 0">动画停、计数保留。此项已定，无需挑选。</p>
+    </div>
+  </div>
+
+  <p class="hint">点击右上角「深色」切换主题（快捷键 <b>t</b>）。所有动画遵守系统「减少动态效果」设置。</p>
+</div>
+
+<script>
+  const toolNodes = [...document.querySelectorAll('[data-counter="tool"]')]
+  const thinkNodes = [...document.querySelectorAll('[data-counter="think"]')]
+  function bump(node, value) {
+    node.textContent = String(value)
+    node.classList.remove('bump')
+    void node.offsetWidth
+    node.classList.add('bump')
+  }
+  let tools = 3, thinks = 1
+  setInterval(() => { tools += 1; toolNodes.forEach(n => bump(n, tools)) }, 800)
+  setInterval(() => { thinks += 1; thinkNodes.forEach(n => bump(n, thinks)) }, 4000)
+
+  document.querySelectorAll('.pauseBtn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const cand = btn.closest('.cand')
+      const paused = cand.classList.toggle('paused')
+      btn.textContent = paused ? '继续动画' : '暂停动画'
+    })
+  })
+
+  const themeBtn = document.getElementById('themeBtn')
+  function applyTheme(name) {
+    document.documentElement.dataset.theme = name
+    themeBtn.textContent = name === 'dark' ? '浅色' : '深色'
+    try { localStorage.setItem('orch-card-theme', name) } catch {}
+  }
+  themeBtn.addEventListener('click', () => applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'))
+  try { applyTheme(localStorage.getItem('orch-card-theme') || 'light') } catch { applyTheme('light') }
+  document.addEventListener('keydown', (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return
+    if (e.key === 't' || e.key === 'T') themeBtn.click()
+  })
+</script>
+</body>
+</html>
