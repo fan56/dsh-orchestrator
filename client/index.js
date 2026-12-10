@@ -172,6 +172,8 @@ window.__ModuleLoader__.load({
         cardCommands: '命令 {count}',
         cardFailures: '失败 {count}',
         cardThinkBlocks: '思考块 {count}',
+        actThink: '思考块',
+        actTool: '命令',
         activityTitle: '本次输入以来',
         activityTotal: '命令 {commands} · 失败 {failures} · 思考块 {blocks}',
         activityByTool: '按工具',
@@ -399,6 +401,8 @@ window.__ModuleLoader__.load({
         cardCommands: '{count} commands',
         cardFailures: '{count} failed',
         cardThinkBlocks: '{count} thinking blocks',
+        actThink: 'Thinking',
+        actTool: 'Tools',
         activityTitle: 'Since your last message',
         activityTotal: '{commands} commands · {failures} failed · {blocks} thinking blocks',
         activityByTool: 'By tool',
@@ -3056,11 +3060,11 @@ window.__ModuleLoader__.load({
         },
         h('span', { className: 'dsh-orc-actTrack', 'aria-hidden': 'true' }),
         h('span', { className: 'dsh-orc-actSpark', 'aria-hidden': 'true' }),
-        h('span', { className: 'dsh-orc-actLabel' }, String(t(labelKey, { count: '' })).replace(/\{count\}|\s+/g, '').trim() || labelKey),
+        h('span', { className: 'dsh-orc-actLabel' }, t(labelKey)),
         h('b', { className: `dsh-orc-actNum${bumpOf(kind, value)}` }, String(value)))
         activityNode = h('div', { className: 'dsh-orc-activity', 'data-running': '1' },
-          cell('think', 'cardThinkBlocks', phase.reasoningBlocks, 'accent'),
-          cell('tool', 'cardCommands', phase.toolCalls, isExecutor ? 'ok' : 'accent'))
+          cell('think', 'actThink', phase.reasoningBlocks, 'accent'),
+          cell('tool', 'actTool', phase.toolCalls, isExecutor ? 'ok' : 'accent'))
       }
 
       return h('div', {

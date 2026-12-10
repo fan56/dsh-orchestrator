@@ -1939,52 +1939,111 @@ describe('the dock displays whole-session state and phase cards live in the tran
     assert.equal(propsOf(closedEl, 'dsh-orc-nodeMetric').filter(p => p['data-warn'] === '1').length, 1)
   })
 
-  it('live phase card renders coloured think/tool counters from the projection, closed card does not', () => {
+  // Shared fixtures for the four live-activity card cases below.
+  const liveOpen = {
+    seq: 42, time: 1_700_000_010_000, closeTime: null,
+    role: 'planner', prev: 'executor', reason: 'review', reviewRound: 1,
+    plan: '# P', model: 'glm · high', closed: false, closedReason: '', closedCard: null,
+    phase: null, phaseSteps: null,
+  }
+  const liveProjection = (toolCalls: number, reasoningBlocks: number) => ({
+    activeCard: {
+      openSeq: 42, role: 'planner' as const, startedAt: 1_700_000_010_000,
+      latestTool: null, asks: [], todos: [], replies: [],
+    },
+    phase: { toolCalls, toolFailures: 0, reasoningBlocks, byTool: {} },
+  })
+  const numberTextsOf = (node: unknown): string[] => {
+    const flat: string[] = []
+    const walk = (n: unknown) => {
+      if (n === null || n === undefined || typeof n !== 'object') return
+      if (Array.isArray(n)) { n.forEach(walk); return }
+      const el = n as { props?: { className?: unknown }, children?: unknown[] }
+      if (el.props?.className === 'dsh-orc-actNum' && Array.isArray(el.children)) {
+        for (const child of el.children) {
+          if (typeof child === 'string' || typeof child === 'number') flat.push(String(child))
+        }
+        return
+      }
+      if (Array.isArray(el.children)) el.children.forEach(walk)
+    }
+    walk(node)
+    return flat
+  }
+  const labelTextsOf = (node: unknown): string[] => {
+    const flat: string[] = []
+    const walk = (n: unknown) => {
+      if (n === null || n === undefined || typeof n !== 'object') return
+      if (Array.isArray(n)) { n.forEach(walk); return }
+      const el = n as { props?: { className?: unknown }, children?: unknown[] }
+      if (el.props?.className === 'dsh-orc-actLabel' && Array.isArray(el.children)) {
+        for (const child of el.children) {
+          if (typeof child === 'string') flat.push(child)
+        }
+        return
+      }
+      if (Array.isArray(el.children)) el.children.forEach(walk)
+    }
+    walk(node)
+    return flat
+  }
+
+  it('live planner card shows think/tool counters whose numbers come from liveView.phase', () => {
     resetFakeState()
-    const open = {
-      seq: 42, time: 1_700_000_010_000, closeTime: null,
-      role: 'planner', prev: 'executor', reason: 'review', reviewRound: 1,
-      plan: '# P', model: 'glm · high', closed: false, closedReason: '', closedCard: null,
-      phase: null, phaseSteps: null,
-    }
-    const liveView = {
-      activeCard: {
-        openSeq: 42, role: 'planner', startedAt: 1_700_000_010_000,
-        latestTool: null, asks: [], todos: [], replies: [],
-      },
-      phase: { toolCalls: 7, toolFailures: 0, reasoningBlocks: 3, byTool: {} },
-    }
     const liveEl = renderWithState(() => __test.OrchestratorPhaseCard({
-      t: tWithParams, node: { data: open }, useProjection: () => liveView,
+      t: tWithParams, node: { data: liveOpen }, useProjection: () => liveProjection(7, 3),
     }))
     assert.equal(propsOf(liveEl, 'dsh-orc-activity').length, 1, 'live card renders the activity row')
     const cells = propsOf(liveEl, 'dsh-orc-actCell')
     assert.deepEqual(cells.map(p => p['data-kind']), ['think', 'tool'])
     assert.deepEqual(cells.map(p => p['data-tone']), ['accent', 'accent'], 'planner uses accent for both cells')
-    const texts = textsOf(liveEl)
-    assert.ok(texts.includes('3') && texts.includes('7'), 'counter numbers come from liveView.phase')
+    assert.deepEqual(numberTextsOf(liveEl), ['3', '7'], 'numbers are exactly reasoningBlocks then toolCalls')
 
+    // Reverse: change only the projection's phase; both numbers must follow.
     resetFakeState()
-    const executorOpen = { ...open, role: 'executor' }
-    const execEl = renderWithState(() => __test.OrchestratorPhaseCard({
-      t: tWithParams, node: { data: executorOpen }, useProjection: () => liveView,
+    const changed = renderWithState(() => __test.OrchestratorPhaseCard({
+      t: tWithParams, node: { data: liveOpen }, useProjection: () => liveProjection(9, 4),
     }))
-    assert.deepEqual(propsOf(execEl, 'dsh-orc-actCell').map(p => p['data-tone']), ['accent', 'ok'], 'executor tool cell is green')
+    assert.deepEqual(numberTextsOf(changed), ['4', '9'], 'numbers track liveView.phase, not stale state')
+  })
 
+  it('live activity labels use plain dictionary keys, not a stripped sentence template (zh/en)', () => {
+    const tReal = (locale: 'zh' | 'en'): Translate => (key, _params) => __test.dictionaries[locale]?.[key] ?? key
+    for (const [locale, labels] of [['zh', ['思考块', '命令']], ['en', ['Thinking', 'Tools']]] as const) {
+      resetFakeState()
+      const el = renderWithState(() => __test.OrchestratorPhaseCard({
+        t: tReal(locale), node: { data: liveOpen }, useProjection: () => liveProjection(7, 3),
+      }))
+      const labelTexts = labelTextsOf(el)
+      assert.deepEqual(labelTexts, [...labels], `${locale} activity labels are clean, not concatenated`)
+      assert.ok(!labelTexts.some(x => /thinkingblocks|\{count\}/.test(x)), `${locale} has no glued word or leftover placeholder`)
+    }
+  })
+
+  it('live executor card tones the tool counter green while thinking stays accent', () => {
     resetFakeState()
-    const noViewEl = renderWithState(() => __test.OrchestratorPhaseCard({ t: tWithParams, node: { data: open } }))
-    assert.equal(propsOf(noViewEl, 'dsh-orc-activity').length, 0, 'no projection means no activity row')
+    const execEl = renderWithState(() => __test.OrchestratorPhaseCard({
+      t: tWithParams, node: { data: { ...liveOpen, role: 'executor' } }, useProjection: () => liveProjection(7, 3),
+    }))
+    assert.deepEqual(propsOf(execEl, 'dsh-orc-actCell').map(p => p['data-tone']), ['accent', 'ok'])
+  })
 
+  it('missing projection or missing phase renders no activity row without throwing', () => {
+    resetFakeState()
+    const noViewEl = renderWithState(() => __test.OrchestratorPhaseCard({ t: tWithParams, node: { data: liveOpen } }))
+    assert.equal(propsOf(noViewEl, 'dsh-orc-activity').length, 0, 'no projection means no activity row')
     resetFakeState()
     const noPhaseEl = renderWithState(() => __test.OrchestratorPhaseCard({
-      t: tWithParams, node: { data: open }, useProjection: () => ({ activeCard: null }),
+      t: tWithParams, node: { data: liveOpen }, useProjection: () => ({ activeCard: null }),
     }))
     assert.equal(propsOf(noPhaseEl, 'dsh-orc-activity').length, 0, 'missing phase degrades quietly')
+  })
 
+  it('closed card keeps frozen metrics and drops the activity row and animation', () => {
     resetFakeState()
     const closed = {
-      ...open, closed: true, closeTime: 1_700_000_020_000, closedReason: 'review',
-      closedCard: liveView.activeCard,
+      ...liveOpen, closed: true, closeTime: 1_700_000_020_000, closedReason: 'review',
+      closedCard: liveProjection(7, 3).activeCard,
       phase: { toolCalls: 7, toolFailures: 0, reasoningBlocks: 3 }, phaseSteps: 2,
     }
     const closedEl = renderWithState(() => __test.OrchestratorPhaseCard({ t: tWithParams, node: { data: closed } }))
