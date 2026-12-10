@@ -1939,6 +1939,119 @@ describe('the dock displays whole-session state and phase cards live in the tran
     assert.equal(propsOf(closedEl, 'dsh-orc-nodeMetric').filter(p => p['data-warn'] === '1').length, 1)
   })
 
+  // Shared fixtures for the four live-activity card cases below.
+  const liveOpen = {
+    seq: 42, time: 1_700_000_010_000, closeTime: null,
+    role: 'planner', prev: 'executor', reason: 'review', reviewRound: 1,
+    plan: '# P', model: 'glm · high', closed: false, closedReason: '', closedCard: null,
+    phase: null, phaseSteps: null,
+  }
+  const liveProjection = (toolCalls: number, reasoningBlocks: number) => ({
+    activeCard: {
+      openSeq: 42, role: 'planner' as const, startedAt: 1_700_000_010_000,
+      latestTool: null, asks: [], todos: [], replies: [],
+    },
+    phase: { toolCalls, toolFailures: 0, reasoningBlocks, byTool: {} },
+  })
+  const numberTextsOf = (node: unknown): string[] => {
+    const flat: string[] = []
+    const walk = (n: unknown) => {
+      if (n === null || n === undefined || typeof n !== 'object') return
+      if (Array.isArray(n)) { n.forEach(walk); return }
+      const el = n as { props?: { className?: unknown }, children?: unknown[] }
+      if (el.props?.className === 'dsh-orc-actNum' && Array.isArray(el.children)) {
+        for (const child of el.children) {
+          if (typeof child === 'string' || typeof child === 'number') flat.push(String(child))
+        }
+        return
+      }
+      if (Array.isArray(el.children)) el.children.forEach(walk)
+    }
+    walk(node)
+    return flat
+  }
+  const labelTextsOf = (node: unknown): string[] => {
+    const flat: string[] = []
+    const walk = (n: unknown) => {
+      if (n === null || n === undefined || typeof n !== 'object') return
+      if (Array.isArray(n)) { n.forEach(walk); return }
+      const el = n as { props?: { className?: unknown }, children?: unknown[] }
+      if (el.props?.className === 'dsh-orc-actLabel' && Array.isArray(el.children)) {
+        for (const child of el.children) {
+          if (typeof child === 'string') flat.push(child)
+        }
+        return
+      }
+      if (Array.isArray(el.children)) el.children.forEach(walk)
+    }
+    walk(node)
+    return flat
+  }
+
+  it('live planner card shows think/tool counters whose numbers come from liveView.phase', () => {
+    resetFakeState()
+    const liveEl = renderWithState(() => __test.OrchestratorPhaseCard({
+      t: tWithParams, node: { data: liveOpen }, useProjection: () => liveProjection(7, 3),
+    }))
+    assert.equal(propsOf(liveEl, 'dsh-orc-activity').length, 1, 'live card renders the activity row')
+    const cells = propsOf(liveEl, 'dsh-orc-actCell')
+    assert.deepEqual(cells.map(p => p['data-kind']), ['think', 'tool'])
+    assert.deepEqual(cells.map(p => p['data-tone']), ['accent', 'accent'], 'planner uses accent for both cells')
+    assert.deepEqual(numberTextsOf(liveEl), ['3', '7'], 'numbers are exactly reasoningBlocks then toolCalls')
+
+    // Reverse: change only the projection's phase; both numbers must follow.
+    resetFakeState()
+    const changed = renderWithState(() => __test.OrchestratorPhaseCard({
+      t: tWithParams, node: { data: liveOpen }, useProjection: () => liveProjection(9, 4),
+    }))
+    assert.deepEqual(numberTextsOf(changed), ['4', '9'], 'numbers track liveView.phase, not stale state')
+  })
+
+  it('live activity labels use plain dictionary keys, not a stripped sentence template (zh/en)', () => {
+    const tReal = (locale: 'zh' | 'en'): Translate => (key, _params) => __test.dictionaries[locale]?.[key] ?? key
+    for (const [locale, labels] of [['zh', ['思考块', '命令']], ['en', ['Thinking', 'Tools']]] as const) {
+      resetFakeState()
+      const el = renderWithState(() => __test.OrchestratorPhaseCard({
+        t: tReal(locale), node: { data: liveOpen }, useProjection: () => liveProjection(7, 3),
+      }))
+      const labelTexts = labelTextsOf(el)
+      assert.deepEqual(labelTexts, [...labels], `${locale} activity labels are clean, not concatenated`)
+      assert.ok(!labelTexts.some(x => /thinkingblocks|\{count\}/.test(x)), `${locale} has no glued word or leftover placeholder`)
+    }
+  })
+
+  it('live executor card tones the tool counter green while thinking stays accent', () => {
+    resetFakeState()
+    const execEl = renderWithState(() => __test.OrchestratorPhaseCard({
+      t: tWithParams, node: { data: { ...liveOpen, role: 'executor' } }, useProjection: () => liveProjection(7, 3),
+    }))
+    assert.deepEqual(propsOf(execEl, 'dsh-orc-actCell').map(p => p['data-tone']), ['accent', 'ok'])
+  })
+
+  it('missing projection or missing phase renders no activity row without throwing', () => {
+    resetFakeState()
+    const noViewEl = renderWithState(() => __test.OrchestratorPhaseCard({ t: tWithParams, node: { data: liveOpen } }))
+    assert.equal(propsOf(noViewEl, 'dsh-orc-activity').length, 0, 'no projection means no activity row')
+    resetFakeState()
+    const noPhaseEl = renderWithState(() => __test.OrchestratorPhaseCard({
+      t: tWithParams, node: { data: liveOpen }, useProjection: () => ({ activeCard: null }),
+    }))
+    assert.equal(propsOf(noPhaseEl, 'dsh-orc-activity').length, 0, 'missing phase degrades quietly')
+  })
+
+  it('closed card keeps frozen metrics and drops the activity row and animation', () => {
+    resetFakeState()
+    const closed = {
+      ...liveOpen, closed: true, closeTime: 1_700_000_020_000, closedReason: 'review',
+      closedCard: liveProjection(7, 3).activeCard,
+      phase: { toolCalls: 7, toolFailures: 0, reasoningBlocks: 3 }, phaseSteps: 2,
+    }
+    const closedEl = renderWithState(() => __test.OrchestratorPhaseCard({ t: tWithParams, node: { data: closed } }))
+    assert.equal(propsOf(closedEl, 'dsh-orc-activity').length, 0, 'closed card keeps the quiet metrics row')
+    assert.ok(propsOf(closedEl, 'dsh-orc-nodeMetric').length > 0, 'frozen counters still render')
+    assert.equal(classNamesOf(closedEl).includes('dsh-orc-actSpark'), false, 'no animation on a closed card')
+  })
+
   it('collapses phase card LLM replies to the latest 2 by default and expands/collapses on click', () => {
     resetFakeState()
     const manyReplies = [
@@ -2171,7 +2284,15 @@ describe('the dock displays whole-session state and phase cards live in the tran
     assert.match(__test.DOCK_CSS, /@keyframes dsh-orc-spin/)
     assert.match(__test.DOCK_CSS, /@keyframes dsh-orc-barSweep/)
     assert.match(__test.DOCK_CSS, /@media \(prefers-reduced-motion:reduce\)\{[^}]*\.dsh-orc-spinner/)
-    assert.match(__test.DOCK_CSS, /\.dsh-orc-replyPreview\{[^}]*white-space:nowrap[^}]*overflow:hidden[^}]*text-overflow:ellipsis/)
+    // Live activity row: sweep animation + role-tinted closed cards, scoped to closed cards only.
+    assert.match(__test.DOCK_CSS, /@keyframes dsh-orc-actSweep/)
+    assert.match(__test.DOCK_CSS, /\.dsh-orc-card\[data-closed="1"\]\[data-role="planner"\]\{[^}]*--orc-accent-soft/)
+    assert.match(__test.DOCK_CSS, /\.dsh-orc-card\[data-closed="1"\]\[data-role="executor"\]\{[^}]*--orc-ok-soft/)
+    assert.match(__test.DOCK_CSS, /@media \(prefers-reduced-motion:reduce\)\{[^}]*\.dsh-orc-actSpark/)
+    // Requirement change (card live activity): reply previews now clamp to two
+    // lines instead of one ellipsised line. Old assertion verbatim was:
+    //   assert.match(__test.DOCK_CSS, /\.dsh-orc-replyPreview\{[^}]*white-space:nowrap[^}]*overflow:hidden[^}]*text-overflow:ellipsis/)
+    assert.match(__test.DOCK_CSS, /\.dsh-orc-replyPreview\{[^}]*display:-webkit-box[^}]*-webkit-line-clamp:2[^}]*-webkit-box-orient:vertical[^}]*white-space:normal[^}]*overflow:hidden/)
     assert.match(__test.DOCK_CSS, /\.dsh-orc-toolContent\{[^}]*white-space:nowrap[^}]*overflow:hidden[^}]*text-overflow:ellipsis/)
     assert.match(__test.DOCK_CSS, /\.dsh-orc-right\{[^}]*flex:1 1 0%[^}]*min-width:0/)
     assert.match(__test.DOCK_CSS, /\.dsh-orc-model\{[^}]*text-overflow:ellipsis;white-space:nowrap;overflow:hidden/)

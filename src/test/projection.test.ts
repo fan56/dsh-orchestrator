@@ -264,6 +264,17 @@ test('reasoning counts the reasoning blocks inside one message, not the message'
   assert.equal(state.activity.reasoningBlocks, 2)
 })
 
+test('live phase counters grow with tool calls and reasoning (card activity data source)', () => {
+  let state = fold([roleEv({ role: 'planner', reason: 'activate', plan: null, notes: null, reviewRound: 0, prev: null, selection: PLANNER })])
+  assert.deepEqual(state.phase, { toolCalls: 0, toolFailures: 0, reasoningBlocks: 0, byTool: {} })
+  state = fold([ev('tool/call', { turn: 1, step: 1, name: 'grep', callId: 'c1', arguments: '{}' })], state)
+  assert.equal(state.phase.toolCalls, 1, 'phase follows tool/call so the live card can show it')
+  state = fold([ev('assistant/message', { message: { role: 'assistant', content: [{ type: 'reasoning', text: 'r' }] } }, 'append')], state)
+  assert.equal(state.phase.reasoningBlocks, 1)
+  state = fold([ev('tool/call', { turn: 1, step: 1, name: 'read', callId: 'c2', arguments: '{}' })], state)
+  assert.equal(state.phase.toolCalls, 2, 'a second tool call bumps the same phase counter')
+})
+
 test('a user message resets activity; a handoff or review keeps it', () => {
   let state = fold([roleEv({ role: 'planner', reason: 'activate', plan: null, notes: null, reviewRound: 0, prev: null, selection: PLANNER })])
   state = fold([

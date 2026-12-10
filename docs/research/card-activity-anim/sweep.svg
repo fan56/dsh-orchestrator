@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="120" viewBox="0 0 480 120" role="img" aria-label="A 流光扫描条动效样张">
+  <title>卡片活动动画候选 A · 流光扫描条</title>
+  <style>
+    .cell{fill:#eef1f7;stroke:rgba(20,22,26,.10)}
+    .label{fill:#555b66;font:600 14px -apple-system,"PingFang SC",sans-serif}
+    .num{fill:#3d63e0;font:700 17px ui-monospace,Menlo,monospace}
+    .track{fill:#3d63e0;fill-opacity:.14}
+    .spark{fill:#3d63e0;transform-box:fill-box;transform-origin:left center;animation:slide 1.8s cubic-bezier(.4,0,.2,1) infinite}
+    @keyframes slide{0%{transform:translateX(0)}75%,100%{transform:translateX(130px)}}
+    @media (prefers-reduced-motion:reduce){.spark{animation:none;transform:translateX(0)}}
+    @media (prefers-color-scheme:dark){
+      .cell{fill:#232830;stroke:rgba(255,255,255,.10)}
+      .label{fill:#b6bcc8}
+      .num,.spark{fill:#8aa2ff}
+      .track{fill:#8aa2ff;fill-opacity:.18}
+    }
+  </style>
+  <text x="16" y="22" class="label">A · 流光扫描条（think / tool 两格）</text>
+
+  <g transform="translate(16,38)">
+    <rect class="cell" x="0" y="0" width="176" height="42" rx="21"/>
+    <text class="label" x="16" y="27">思考块</text>
+    <text class="num" x="122" y="28">7</text>
+    <rect class="track" x="12" y="36" width="152" height="3" rx="1.5"/>
+    <rect class="spark" x="12" y="36" width="22" height="3" rx="1.5"/>
+  </g>
+
+  <g transform="translate(208,38)">
+    <rect class="cell" x="0" y="0" width="176" height="42" rx="21"/>
+    <text class="label" x="16" y="27">命令</text>
+    <text class="num" x="122" y="28">12</text>
+    <rect class="track" x="12" y="36" width="152" height="3" rx="1.5"/>
+    <rect class="spark" x="12" y="36" width="22" height="3" rx="1.5"/>
+  </g>
+
+  <text x="16" y="106" class="label" opacity=".75">数字不变时仍有一条光在扫 · 零外部资源 · 遵守减少动态效果</text>
+</svg>

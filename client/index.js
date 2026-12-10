@@ -172,6 +172,8 @@ window.__ModuleLoader__.load({
         cardCommands: '命令 {count}',
         cardFailures: '失败 {count}',
         cardThinkBlocks: '思考块 {count}',
+        actThink: '思考块',
+        actTool: '命令',
         activityTitle: '本次输入以来',
         activityTotal: '命令 {commands} · 失败 {failures} · 思考块 {blocks}',
         activityByTool: '按工具',
@@ -399,6 +401,8 @@ window.__ModuleLoader__.load({
         cardCommands: '{count} commands',
         cardFailures: '{count} failed',
         cardThinkBlocks: '{count} thinking blocks',
+        actThink: 'Thinking',
+        actTool: 'Tools',
         activityTitle: 'Since your last message',
         activityTotal: '{commands} commands · {failures} failed · {blocks} thinking blocks',
         activityByTool: 'By tool',
@@ -2902,6 +2906,8 @@ window.__ModuleLoader__.load({
       const [openReplies, setOpenReplies] = useState({})
       const [showAllReplies, setShowAllReplies] = useState(false)
       const [showReport, setShowReport] = useState(false)
+      // Last rendered live counter values, so a changed number can flash once.
+      const lastActivity = useRef({ think: 0, tool: 0 })
       // Same catalog as the settings picker; the model name is resolved at
       // render time so a catalog that loads after the timeline state froze
       // still upgrades the card text. `catalogStore` may be null (tests,
@@ -2941,7 +2947,16 @@ window.__ModuleLoader__.load({
         ? replies.slice(-RECENT_REPLIES_LIMIT)
         : replies
       const hiddenRepliesCount = replies.length - visibleReplies.length
-      const phase = closed ? phaseOf(data) : null
+      // Live cards read the current phase counters straight from the wired
+      // projection (folded on every tool/call and assistant/message), while a
+      // closed card keeps the frozen snapshot in its role record. Without
+      // this, the card showed no counters at all until it closed — the user
+      // saw a frozen card during long planner turns.
+      const livePhaseRaw = closed ? undefined : liveView && liveView.phase
+      const livePhase = livePhaseRaw !== null && typeof livePhaseRaw === 'object'
+        ? normalizeActivity(livePhaseRaw)
+        : null
+      const phase = closed ? phaseOf(data) : livePhase
       const hasBody = todos.length > 0 || latestTool !== null || asks.length > 0 || replies.length > 0 || phase !== null
       // Hide idle pre-prompt activation cards until a turn actually starts or produces work.
       if (!closed && data.reason === 'activate' && !hasBody && !(liveView && liveView.running === true)) {
@@ -3029,6 +3044,29 @@ window.__ModuleLoader__.load({
           }))
       }
 
+      // Live activity row: two coloured, animated counters (think / tool).
+      // Closed cards keep the quiet metrics row instead, so history stays calm.
+      let activityNode = null
+      if (!closed && phase !== null) {
+        const bumpOf = (kind, value) => {
+          const previous = lastActivity.current[kind]
+          lastActivity.current[kind] = value
+          return value !== previous && previous !== 0 ? ' dsh-orc-actBump' : ''
+        }
+        const cell = (kind, labelKey, value, tone) => h('span', {
+          className: 'dsh-orc-actCell',
+          'data-kind': kind,
+          'data-tone': tone,
+        },
+        h('span', { className: 'dsh-orc-actTrack', 'aria-hidden': 'true' }),
+        h('span', { className: 'dsh-orc-actSpark', 'aria-hidden': 'true' }),
+        h('span', { className: 'dsh-orc-actLabel' }, t(labelKey)),
+        h('b', { className: `dsh-orc-actNum${bumpOf(kind, value)}` }, String(value)))
+        activityNode = h('div', { className: 'dsh-orc-activity', 'data-running': '1' },
+          cell('think', 'actThink', phase.reasoningBlocks, 'accent'),
+          cell('tool', 'actTool', phase.toolCalls, isExecutor ? 'ok' : 'accent'))
+      }
+
       return h('div', {
         className: 'dsh-orc-card',
         'data-role': role,
@@ -3048,6 +3086,7 @@ window.__ModuleLoader__.load({
           }, part)))),
       hasBody
         ? h('div', { className: 'dsh-orc-cardBody' },
+          activityNode,
           todos.length > 0
             ? h('div', { className: 'dsh-orc-todoBox' },
               h('div', { className: 'dsh-orc-todoHead' },
@@ -3159,6 +3198,10 @@ body[data-ds-dark-theme]{--orc-surface:var(--dsw-alias-bg-layer-1);--orc-surface
 .dsh-orc-card[data-role="planner"]{border-left:3px solid var(--orc-accent)}
 .dsh-orc-card[data-role="executor"]{border-left:3px solid var(--orc-ok)}
 .dsh-orc-card[data-role="final"]{border-left:3px solid var(--orc-ok);background:linear-gradient(180deg,var(--orc-final-top) 0%,var(--orc-surface) 54px)}
+/* Closed phase cards get a soft role tint (never grey): planner blue, executor green. */
+.dsh-orc-card[data-closed="1"][data-role="planner"]{background:color-mix(in srgb,var(--orc-accent-soft) 55%,var(--orc-surface))}
+.dsh-orc-card[data-closed="1"][data-role="executor"]{background:color-mix(in srgb,var(--orc-ok-soft) 55%,var(--orc-surface))}
+.dsh-orc-card[data-closed="1"] .dsh-orc-cardHead{background:transparent}
 .dsh-orc-cardHead{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 12px;border-bottom:1px solid var(--orc-border-soft);background:var(--orc-surface-sub)}
 .dsh-orc-badge{display:inline-flex;align-items:center;gap:5px;padding:1px 8px;border-radius:999px;font-size:11px;font-weight:600;line-height:18px;flex:none;border:1px solid transparent}
 .dsh-orc-badge[data-role="planner"]{background:var(--orc-accent-soft);border-color:var(--orc-accent-line);color:var(--orc-accent)}
@@ -3189,6 +3232,18 @@ body[data-ds-dark-theme]{--orc-surface:var(--dsw-alias-bg-layer-1);--orc-surface
 .dsh-orc-todoItem[data-state="done"] .dsh-orc-todoTag{color:var(--orc-ok);background:var(--orc-ok-soft)}
 .dsh-orc-todoItem[data-state="live"] .dsh-orc-todoTag{color:var(--orc-accent);background:var(--orc-accent-soft);font-weight:600}
 .dsh-orc-todoItem[data-state="pending"] .dsh-orc-todoTag{color:var(--dsw-alias-label-tertiary);background:var(--orc-chip-bg)}
+/* Live activity row: two coloured counters with the A sweep animation. */
+.dsh-orc-activity{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.dsh-orc-actCell{position:relative;display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:999px;border:1px solid var(--orc-border-soft);background:var(--orc-surface-sub);min-width:0;font-size:11.5px;line-height:18px;white-space:nowrap;overflow:hidden}
+.dsh-orc-actCell[data-tone="accent"]{color:var(--orc-accent)}
+.dsh-orc-actCell[data-tone="ok"]{color:var(--orc-ok)}
+.dsh-orc-actLabel{opacity:.85}
+.dsh-orc-actNum{font-variant-numeric:tabular-nums;font-weight:700;font-size:12.5px;display:inline-block}
+.dsh-orc-actNum.dsh-orc-actBump{animation:dsh-orc-actBump .35s ease-out}
+@keyframes dsh-orc-actBump{0%{transform:scale(1)}35%{transform:scale(1.4);filter:brightness(1.35)}100%{transform:scale(1)}}
+.dsh-orc-actTrack{position:absolute;left:7px;right:7px;bottom:3px;height:2px;border-radius:2px;background:currentColor;opacity:.16}
+.dsh-orc-actSpark{position:absolute;left:7px;bottom:3px;width:20px;height:2px;border-radius:2px;background:currentColor;animation:dsh-orc-actSweep 1.8s cubic-bezier(.4,0,.2,1) infinite}
+@keyframes dsh-orc-actSweep{0%{transform:translateX(0)}75%,100%{transform:translateX(64px)}}
 .dsh-orc-tool{display:flex;align-items:center;gap:7px;padding:5px 9px;border-radius:8px;background:var(--orc-surface-sub);border:1px solid var(--orc-border-soft);min-width:0;font-size:12px;line-height:18px}
 .dsh-orc-toolIcon{flex:none;display:inline-flex;align-items:center;color:var(--orc-accent)}
 .dsh-orc-card[data-role="executor"] .dsh-orc-toolIcon{color:var(--orc-ok)}
@@ -3214,15 +3269,15 @@ body[data-ds-dark-theme]{--orc-surface:var(--dsw-alias-bg-layer-1);--orc-surface
 .dsh-orc-repliesSummary{flex:1 1 0%;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .dsh-orc-reply{border:1px solid var(--orc-border-soft);border-radius:8px;background:var(--orc-surface);min-width:0;overflow:hidden}
 body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
-.dsh-orc-replyBtn{width:100%;display:flex;align-items:center;gap:7px;padding:6px 9px;border:0;background:transparent;cursor:pointer;text-align:left;color:inherit;font:inherit;min-width:0;white-space:nowrap}
+.dsh-orc-replyBtn{width:100%;display:flex;align-items:center;gap:7px;padding:6px 9px;border:0;background:transparent;cursor:pointer;text-align:left;color:inherit;font:inherit;min-width:0}
 .dsh-orc-replyBtn:hover{background:var(--dsw-alias-interactive-bg-hover)}
 .dsh-orc-replyBtn:focus-visible{outline:2px solid var(--dsw-alias-state-focus-border);outline-offset:-2px}
-.dsh-orc-replyChev{flex:none;display:inline-flex;align-items:center;color:var(--dsw-alias-label-tertiary);transition:transform .15s ease}
+.dsh-orc-replyChev{flex:none;display:inline-flex;align-items:center;color:var(--dsw-alias-label-tertiary);transition:transform .15s ease;white-space:nowrap}
 .dsh-orc-reply[data-open="1"] .dsh-orc-replyChev{transform:rotate(90deg);color:var(--orc-accent)}
-.dsh-orc-replyTag{flex:none;font-size:11px;font-weight:600;color:var(--dsw-alias-label-tertiary)}
-.dsh-orc-replyPreview{flex:1 1 0%;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12.5px;line-height:18px;color:var(--dsw-alias-label-secondary)}
+.dsh-orc-replyTag{flex:none;font-size:11px;font-weight:600;color:var(--dsw-alias-label-tertiary);white-space:nowrap}
+.dsh-orc-replyPreview{flex:1 1 0%;min-width:0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;white-space:normal;overflow:hidden;font-size:12.5px;line-height:18px;color:var(--dsw-alias-label-secondary)}
 .dsh-orc-reply[data-open="1"] .dsh-orc-replyPreview{color:var(--dsw-alias-label-primary);font-weight:500}
-.dsh-orc-replyHint{flex:none;font-size:11px;color:var(--dsw-alias-label-tertiary)}
+.dsh-orc-replyHint{flex:none;font-size:11px;color:var(--dsw-alias-label-tertiary);white-space:nowrap}
 .dsh-orc-replyBody{padding:9px 12px 11px 26px;border-top:1px solid var(--orc-border-soft);background:var(--orc-surface-inset);min-width:0;overflow-wrap:anywhere}
 .dsh-orc-answerTag{flex:none;font-size:11px;font-weight:600;color:var(--dsw-alias-label-tertiary);margin-bottom:4px}
 .dsh-orc-answers{display:flex;flex-direction:column;gap:8px;min-width:0}
@@ -3285,7 +3340,7 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
 .dsh-orc-quota[data-level="warn"]{background:var(--orc-warn-soft);border-color:var(--orc-warn-line);color:var(--orc-warn)}
 .dsh-orc-quota[data-level="err"]{background:color-mix(in srgb,var(--orc-err) 12%,transparent);border-color:color-mix(in srgb,var(--orc-err) 30%,transparent);color:var(--orc-err)}
 .dsh-orc-quota[data-stale="1"]{opacity:.55}
-@media (prefers-reduced-motion:reduce){.dsh-orc-replyChev,.dsh-orc-pulse,.dsh-orc-spinner,.dsh-orc-runDot,.dsh-orc-bar::after,.dsh-orc-modelTip{transition:none;animation:none}}
+@media (prefers-reduced-motion:reduce){.dsh-orc-replyChev,.dsh-orc-pulse,.dsh-orc-spinner,.dsh-orc-runDot,.dsh-orc-bar::after,.dsh-orc-modelTip,.dsh-orc-actSpark,.dsh-orc-actNum.dsh-orc-actBump{transition:none;animation:none}}
 `
 
     /** Inject the dock stylesheet once. */
