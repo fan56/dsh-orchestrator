@@ -86,7 +86,7 @@ import {
 } from './skills.js'
 import type { LlmCatalog, WizardValues } from './wizard.js'
 import { modelQuestions, opsFromAnswers, parseRoutePick, pick, routeQuestions } from './wizard.js'
-import { DECISION_STYLE_ASK_TIMEOUT_MS, decisionStyleQuestion, decisionStyleText, decisionStyleUnanswered, styleFromAnswers, styleFromFirstAsk } from './decision-style.js'
+import { askStyleFromCategories, DECISION_STYLE_ASK_TIMEOUT_MS, decisionStyleQuestion, decisionStyleText, decisionStyleUnanswered, styleFromAnswers, styleFromAskStyle, styleFromFirstAsk } from './decision-style.js'
 import type { DecisionStyle } from './decision-style.js'
 
 export { COMBO_PREFIX, Config, DEFAULT_COMBO } from './config.js'
@@ -864,6 +864,40 @@ export default class Orchestrator extends Service {
     if (values === undefined) return { ...baseValues(this.config), planner: { provider: '', model: '', effort: '' }, executor: { provider: '', model: '', effort: '' } }
     if (id !== DEFAULT_COMBO) return values
     return resolveValues(this.config, session.header.cwd)
+  }
+
+  /**
+   * The session's effective `askStyle`: workspace override → global, already
+   * folded by `resolveValues`. `''` means neither layer configured it, which
+   * is what lets the one-time panel run.
+   *
+   * Read through `this.values()` rather than the raw config so the workspace
+   * layer applies exactly as it does for routes and limits.
+   */
+  private askStyleOf(session: Session): string {
+    try {
+      return this.values(session, DEFAULT_COMBO).askStyle
+    } catch (error: unknown) {
+      this.recordFailure(session, 'ask-style', error)
+      return ''
+    }
+  }
+
+  /**
+   * Write one answered ask style to the GLOBAL layer.
+   *
+   * Best-effort by design: the session style is already recorded in memory, so
+   * a refused or unavailable write only means the NEXT session asks again —
+   * never that this one loses its answer.
+   */
+  private async persistAskStyle(categories: readonly string[]): Promise<void> {
+    const settings = this.ctx.get('settings')
+    if (settings === undefined) return
+    try {
+      await settings.mutate(name, [{ op: 'set', path: ['askStyle'], value: askStyleFromCategories(categories) }])
+    } catch (error: unknown) {
+      this.ctx.logger.warn('dsh-orchestrator: could not persist askStyle (%s); the next session will ask again', error instanceof Error ? error.message : String(error))
+    }
   }
 
   /**
@@ -2159,30 +2193,47 @@ export default class Orchestrator extends Service {
   }
 
   /**
-   * Decision style (plan-execution gate): the session's first goal-setting /
-   * first-plan moment asks the user once — one multi-select panel — which
-   * categories of decisions need their sign-off.
+   * Decision style (plan-execution gate).
    *
-   * Degrade classes (deliberately distinct, see `styleFromFirstAsk`):
+   * Resolution order, since 1.3.0:
+   * 1. the session's CONFIG — `workspaces[cwd].askStyle` then the global
+   *    `askStyle`, both already folded by `resolveValues`. A configured value
+   *    is recorded as the session style and **no panel is shown**;
+   * 2. only when neither layer is configured, the one-time multi-select panel.
+   *    A real answer is written back to the GLOBAL `askStyle` (the user chose
+   *    this), so every later session — and every other workspace — resolves
+   *    from config and never asks again.
+   *
+   * Degrade classes (deliberately distinct, see `styleFromFirstAsk`) — they
+   * apply to the panel path only, and never write config:
    * - EXTERNAL STOP (the host's `signal` aborted, e.g. the user pressed Stop):
    *   the panel outcome is discarded — nothing is recorded (a later moment may
    *   still ask) and the caller must YIELD (`true` return): no unanswered
    *   degrade, no forced goal, no forced handoff.
    * - TIMEOUT / no UI / thrown error (the ask never produced a real answer):
    *   record the unanswered style (`answered: false`, every category
-   *   agent-decided) and let the caller continue (`false` return).
+   *   agent-decided) and let the caller continue (`false` return). The config
+   *   stays empty, so a later session may ask again.
    * - The panel really returned: an explicit response — even an empty or
    *   skipped selection folds to `answered: true`.
    *
-   * At most one panel per session: any recorded style (answered or degraded)
-   * short-circuits the ask; the planner's `decision-style` re-ask and the
-   * host's late `user-question-reply` channel are the only overwrite paths.
+   * At most one panel per session: any recorded style (answered, configured or
+   * degraded) short-circuits the ask; the planner's `decision-style` re-ask and
+   * the host's late `user-question-reply` channel are the only overwrite paths
+   * (both session-only — an explicit re-ask must not rewrite the saved config).
    *
    * @returns `true` when the caller must yield because the host aborted
    *   (external stop); `false` when a style is recorded and the flow continues.
    */
   private async askDecisionStyleOnce(session: Session, agent: Agent | undefined, signal: AbortSignal | undefined): Promise<boolean> {
     if (this.decisionStyle.has(session)) return false
+    // Config first: a configured ask style means the user already answered
+    // this — once, for good. No panel, no timeout, no write.
+    const configured = styleFromAskStyle(this.askStyleOf(session))
+    if (configured !== undefined) {
+      this.setDecisionStyle(session, configured)
+      return false
+    }
     // An already-aborted step is a step that will not run: asking now would
     // park a panel nobody will ever collect.
     if (signal?.aborted) return true
@@ -2224,7 +2275,13 @@ export default class Orchestrator extends Service {
         answers[item.id] = parts.join(', ')
       }
       this.recordAsk(session, { callId, status: 'answered', answers })
-      this.setDecisionStyle(session, styleFromFirstAsk(answer.answers) ?? decisionStyleUnanswered())
+      const style = styleFromFirstAsk(answer.answers) ?? decisionStyleUnanswered()
+      this.setDecisionStyle(session, style)
+      // Persist the real answer to the GLOBAL layer so the next session — and
+      // every other workspace — resolves from config instead of asking again.
+      // Only a genuine answer is written; the degrade path below must never
+      // bake "unanswered" into the config.
+      if (style.answered) await this.persistAskStyle(style.categories)
       return false
     } catch (error: unknown) {
       // Distinguish the two failures: an aborted HOST signal is the user's

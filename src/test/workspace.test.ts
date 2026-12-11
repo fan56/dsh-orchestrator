@@ -10,6 +10,7 @@ const GLOBAL = {
   executorStepCap: 30,
   toolFailThreshold: 2,
   maxReviewRounds: 10,
+  askStyle: '',
 }
 
 test('workspaceScoped defaults to on and workspaces start empty', () => {
@@ -113,9 +114,34 @@ test('applyOverride keeps the base object when the override is absent', () => {
     executorStepCap: 30,
     toolFailThreshold: 2,
     maxReviewRounds: 2,
+    askStyle: '',
   }
   assert.equal(applyOverride(base, undefined), base)
   assert.equal(applyOverride(base, { enabled: false }).enabled, false)
+})
+
+test('askStyle resolves workspace → global, and an empty override inherits', () => {
+  const globalOnly = Config({ ...GLOBAL, askStyle: '安全问题' })
+  assert.equal(resolveValues(globalOnly, '/work/a').askStyle, '安全问题', 'no workspace entry: the global value applies')
+
+  const overridden = Config({
+    ...GLOBAL,
+    askStyle: '安全问题',
+    workspaces: { '/work/a': { askStyle: '技术问题、需求变化' } },
+  })
+  assert.equal(resolveValues(overridden, '/work/a').askStyle, '技术问题、需求变化', 'the workspace override wins')
+  assert.equal(resolveValues(overridden, '/work/b').askStyle, '安全问题', 'another workspace keeps the global value')
+
+  // An empty override is the "inherit" sentinel, NOT "ask every time".
+  const emptyOverride = Config({ ...GLOBAL, askStyle: '安全问题', workspaces: { '/work/a': { askStyle: '' } } })
+  assert.equal(resolveValues(emptyOverride, '/work/a').askStyle, '安全问题', 'an empty workspace value inherits the global one')
+
+  // A workspace can still opt out of asking entirely.
+  const noneOverride = Config({ ...GLOBAL, askStyle: '安全问题', workspaces: { '/work/a': { askStyle: 'none' } } })
+  assert.equal(resolveValues(noneOverride, '/work/a').askStyle, 'none')
+
+  // Neither layer configured: the empty string is what lets the panel run.
+  assert.equal(resolveValues(Config({ ...GLOBAL }), '/work/a').askStyle, '')
 })
 
 test('a workspace override accepts partial routes and sparse scalar fields (regression)', () => {

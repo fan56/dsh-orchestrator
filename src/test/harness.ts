@@ -34,6 +34,8 @@ export async function mountRealSessionOrchestrator(
     workingDirectory?: { ensure?: (agent: unknown, signal?: AbortSignal) => Promise<string>, get?: (session: unknown) => string }
     sandboxPolicy?: { resolve: (request?: unknown) => { mode: 'read-only' | 'workspace-write' | 'danger-full-access' } }
     userQuestions?: { ask: (request: { questions: unknown[], agent?: unknown, signal?: AbortSignal }) => Promise<{ answers?: Array<{ id: string, selected?: string[], custom?: string }> }> }
+    /** Settings stub; every `mutate(ns, ops)` call is recorded so a test can assert the config write. */
+    settings?: { mutate: (ns: string, ops: readonly { op: string, path: readonly string[], value?: unknown }[]) => Promise<void> }
   } = {},
 ) {
   const ctx = new Context()
@@ -87,6 +89,7 @@ export async function mountRealSessionOrchestrator(
   if (services.workingDirectory !== undefined) ctx.provide('workingDirectory', services.workingDirectory as never)
   if (services.sandboxPolicy !== undefined) ctx.provide('sandboxPolicy', services.sandboxPolicy as never)
   if (services.userQuestions !== undefined) ctx.provide('userQuestions', services.userQuestions as never)
+  if (services.settings !== undefined) ctx.provide('settings', services.settings as never)
 
   const orcFiber = ctx.plugin(Orchestrator, makeRawConfig({
     planner: { provider: 'zai', model: 'glm-5.4', effort: '' },

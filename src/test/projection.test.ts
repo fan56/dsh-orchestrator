@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import { isExecutorFailure, nextReviewRound, phaseDataOf, planTodosOf, roleDataOf, roleEvent, roleEventSchema, roleProjectionDefinition, sameSelection, summarizeToolCall } from '../projection.js'
+import { isExecutorFailure, nextReviewRound, orchestratorView, phaseDataOf, planTodosOf, roleDataOf, roleEvent, roleEventSchema, roleProjectionDefinition, sameSelection, summarizeToolCall } from '../projection.js'
 import { PHASE_REPLIES_CAP, PHASE_RECORD, REPLY_MAX_CHARS, ROLE_RECORD, SUMMARY_MAX_CHARS, TOOL_CONTENT_MAX_CHARS } from '../types.js'
 import { formatSummary } from '../index.js'
 import { NOTICES } from '../prompts.js'
@@ -273,6 +273,33 @@ test('live phase counters grow with tool calls and reasoning (card activity data
   assert.equal(state.phase.reasoningBlocks, 1)
   state = fold([ev('tool/call', { turn: 1, step: 1, name: 'read', callId: 'c2', arguments: '{}' })], state)
   assert.equal(state.phase.toolCalls, 2, 'a second tool call bumps the same phase counter')
+})
+
+test('a phase-only delta still publishes a NEW view (the live card counter source)', () => {
+  // `orchestratorView()` reuses the previous view object when the content the
+  // client can see is unchanged, and the host pushes with `Object.is`. So a
+  // state whose ONLY visible difference is `phase` must NOT hand back the old
+  // object, or the live card stays on stale numbers. `sameView()` compared
+  // `activity` and `sessionActivity` but not `phase`, so this was only safe by
+  // coincidence (every real phase delta also moved `activity`).
+  const before = fold([roleEv({ role: 'executor', reason: 'activate', plan: null, notes: null, reviewRound: 0, prev: null, selection: EXECUTOR })])
+  const viewBefore = orchestratorView(before)
+
+  // Hand-built next state: byte-identical to `before` except `phase`.
+  const after: RoleUnitState = {
+    ...before,
+    phase: { ...before.phase, toolCalls: before.phase.toolCalls + 1 },
+  }
+  const viewAfter = orchestratorView(after)
+
+  assert.notEqual(viewAfter, viewBefore, 'a phase-only change must not reuse the previous view object')
+  assert.equal(viewAfter.phase.toolCalls, before.phase.toolCalls + 1, 'the published view carries the new phase')
+  assert.equal(viewAfter.activity, viewBefore.activity, 'activity itself is unchanged, so only phase can explain the new view')
+
+  // The unchanged case still reuses: the cache must not push on every event.
+  // `lastView` is module-global, so the reference to compare against is the
+  // view published last (`viewAfter`), not `viewBefore`.
+  assert.equal(orchestratorView({ ...after }), viewAfter, 'a state identical to the published one still reuses that view')
 })
 
 test('a user message resets activity; a handoff or review keeps it', () => {

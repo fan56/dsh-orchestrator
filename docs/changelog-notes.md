@@ -4,6 +4,20 @@ Release notes that used to live in the README. For everything before 0.5.2, see 
 
 发布说明曾放在 README 里，现在搬到这里。0.5.2 之前的版本见 git 历史与 GitHub Releases。每个版本的中文原文紧跟在英文之后。
 
+## What changed in 1.4.0
+
+- **Decision style is now configuration, not a one-time prompt.** `askStyle` resolves workspace → global; only when both are unset does the loop ask once (multi-select of Technical / Security / Scope changes plus free text) and persist the answer to the **global** layer, so later sessions never ask. `none` means "let the agent decide everything"; an empty workspace value inherits the global one. The Loop settings tab edits both layers with three fixed picks + custom text and an unset/inherit mode.
+- **Live Planner cards mirror the streaming thinking text.** A live Planner card shows the host's latest reasoning row as a one-line, click-to-expand (≤12 lines) mirror; Executor and closed cards never show it. This is a DOM mirror — no wire or projection format change.
+- **Card counters are hardened.** `sameView()` now compares the phase so a phase-only delta is not swallowed by the host's `Object.is` view push, and a live card guards on `activeCard.openSeq === data.seq` so a shared view after a handoff cannot display another phase's numbers. The originally reported "counter not moving" was a stale installed 1.2.0 client; see `docs/notes/card-counters-root-cause.md`.
+- Regression tests added for askStyle parsing/resolution/persistence, the thinking mirror and the counter guards; `pnpm test` green.
+
+## 1.4.0 变更（中文）
+
+- **决策风格改为配置项，不再是每次首问。** `askStyle` 按「工作区 → 全局」解析；两层都未配置时才询问一次（多选「技术问题 / 安全问题 / 需求变化」并可填自定义），并把答案写入**全局**层，之后会话不再询问。`none` 表示全部由 agent 自行决策；工作区留空表示继承全局。设置页 Loop tab 可同时编辑两层，提供三个固定类别 + 自定义文本以及未配置/继承模式。
+- **live Planner 卡片镜像流式思考文本。** live Planner 卡片把宿主最新的 reasoning 行镜像为单行、点击展开（最多 12 行）的一行；Executor 卡片与已关闭卡片不显示。这是 DOM 镜像，不改变 wire 或投影格式。
+- **卡片计数器加固。** `sameView()` 现在比较 phase，避免只有 phase 变化的增量被宿主的 `Object.is` view 推送吞掉；live 卡片新增 `activeCard.openSeq === data.seq` 归属守卫，防止 handoff 后共享的 view 显示其它阶段的数字。最初报告的「计数器不动」根因是装了旧的 1.2.0 客户端，见 `docs/notes/card-counters-root-cause.md`。
+- 新增 askStyle 解析/解析优先级/持久化、思考镜像与计数器守卫的回归用例；`pnpm test` 全绿。
+
 ## What changed in 1.3.0
 
 - **Cards now have copy and branch actions (#10).** The foot of every Planner / Executor phase card and the Final reply card carries two buttons that match the card's styling. **Copy** writes that card's prose as Markdown — the answer body or internal report / review replies for phase cards, the final summary for the Final card — and briefly shows "Copied"; usage, time, model and the action row itself are never included. **Branch to new session** calls the host's fork at the record that closed the card (the done record for the Final card) and switches to the new session; on a still-running phase the button is shown but disabled, because the cut point does not exist yet. Cards with no prose disable copy instead of flashing a false failure.

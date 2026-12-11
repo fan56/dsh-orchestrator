@@ -52,6 +52,11 @@ export interface WorkspaceOverride {
   executorStepCap?: number
   toolFailThreshold?: number
   maxReviewRounds?: number
+  /**
+   * This workspace's ask style. `''` (the schema default) means "inherit the
+   * global value"; the resolution order is workspace → global → ask once.
+   */
+  askStyle?: string
 }
 
 /**
@@ -118,6 +123,23 @@ export interface Config {
   decisionReviewThreshold: Volatile<number>
   /** Days to keep local decision telemetry (1–30, default 7). */
   decisionLogRetentionDays: Volatile<number>
+  /**
+   * Which decision categories need the user's sign-off, as one string.
+   *
+   * - `''` — not configured. A session in a workspace with no override falls
+   *   through to the global value; when that is empty too, the loop asks the
+   *   user ONCE and writes the answer to the global value.
+   * - `'none'` — explicitly nothing: every category is agent-decided and the
+   *   loop never asks.
+   * - anything else — the category list, separated by `,` or `、`
+   *   (e.g. `安全问题、需求变化`).
+   *
+   * A plain string rather than a union of an enum and a free list: the host's
+   * generic settings form renders a closed union as a select that cannot
+   * express "none + arbitrary custom categories", and a workspace override
+   * has to be distinguishable from "inherit" by emptiness alone.
+   */
+  askStyle: Volatile<string>
 }
 
 /** A partial route inside a workspace override: every key optional, no defaults. */
@@ -153,6 +175,8 @@ const WorkspaceOverrideConfig = z.object({
   executorStepCap: z.number(),
   toolFailThreshold: z.number(),
   maxReviewRounds: z.number(),
+  // Same sentinel as the global field: '' = inherit the global ask style.
+  askStyle: z.string().default(''),
 })
 
 export const Config = z.object({
@@ -192,4 +216,5 @@ export const Config = z.object({
   // schemastery has no integer/range chain: the client form validates 1–30,
   // and the log clamps on read so a hand-edited patch cannot widen retention.
   decisionLogRetentionDays: z.number().default(7).volatile(),
+  askStyle: z.string().default('').volatile(),
 })

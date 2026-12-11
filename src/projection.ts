@@ -488,6 +488,13 @@ function sameView(left: OrchestratorView, right: OrchestratorView): boolean {
     && left.switches === right.switches
     && sameActivity(left.activity, right.activity)
     && sameActivity(left.sessionActivity, right.sessionActivity)
+    // `phase` is the live card's own counter source, so it is part of what the
+    // client can see: without this line an event that changed ONLY `phase`
+    // would hand back the previous view object, and the host's `Object.is`
+    // push would drop it — a live card stuck on the old numbers. Today every
+    // phase delta also moves `activity`, which masked the omission; a phase-only
+    // delta is now safe by construction rather than by coincidence.
+    && sameActivity(left.phase, right.phase)
     && sameTodos(left.sessionTodos, right.sessionTodos)
     && sameSelection(left.selection, right.selection)
     && sameSelection(left.restore, right.restore)

@@ -32,6 +32,8 @@ export interface ConfigValues {
   executorStepCap: number
   toolFailThreshold: number
   maxReviewRounds: number
+  /** Resolved ask style; `''` still means "neither layer configured it". */
+  askStyle: string
 }
 
 /** Trim trailing separators so `/a/b/` and `/a/b` address the same workspace. */
@@ -61,6 +63,7 @@ export function baseValues(config: OrchestratorConfig): ConfigValues {
     executorStepCap: config.executorStepCap.get(),
     toolFailThreshold: config.toolFailThreshold.get(),
     maxReviewRounds: config.maxReviewRounds.get(),
+    askStyle: config.askStyle.get(),
   }
   return {
     ...globals,
@@ -114,6 +117,12 @@ export function applyOverride(base: ConfigValues, override: WorkspaceOverride | 
     executorStepCap: override.executorStepCap ?? base.executorStepCap,
     toolFailThreshold: override.toolFailThreshold ?? base.toolFailThreshold,
     maxReviewRounds: override.maxReviewRounds ?? base.maxReviewRounds,
+    // An empty override inherits: the `''` sentinel means "no workspace ask
+    // style", so the workspace layer cannot express "ask every time" — only
+    // the global default (also `''`) does that, by falling through to the ask.
+    askStyle: override.askStyle !== undefined && override.askStyle !== ''
+      ? override.askStyle
+      : base.askStyle,
   }
 }
 

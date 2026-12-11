@@ -29,6 +29,9 @@ interface Mod {
     leafAt: (values: unknown, path: string[]) => unknown
     LEAF_PATHS: string[][]
     GLOBAL_SCOPE: string
+    ASK_STYLE_FIXED: string[]
+    askStyleParts: (raw: string) => { mode: string, fixed: string[], custom: string }
+    encodeAskStyle: (mode: string, fixed: string[], custom: string) => string
     routeText: (route: Route, t: Translate) => string
     sameRoute: (a: Route, b: Route) => boolean
     routeReady: (route: Route) => boolean
@@ -44,6 +47,10 @@ interface Mod {
     dictionaries: Record<string, Record<string, string>>
     planSteps: (plan: unknown) => { no: number, text: string }[]
     stepChips: (plan: unknown) => { no: number, text: string }[]
+    flowKindOf: (row: unknown) => string | null
+    reasoningTextOf: (row: unknown) => string
+    liveThinkTextOf: (cardEl: unknown) => string
+    THINK_SPAN_BOUNDARY_KINDS: Set<string>
     mutePhaseReplies: (container: unknown) => void
     activityOf: (raw: unknown) => { toolCalls: number, toolFailures: number, reasoningBlocks: number, byTool: Record<string, number> }
     sessionActivityOf: (raw: unknown) => { toolCalls: number, toolFailures: number, reasoningBlocks: number, byTool: Record<string, number> }
@@ -145,6 +152,7 @@ interface Draft {
   decisionReviewMode?: 'hint' | 'gate'
   decisionReviewThreshold?: number
   decisionLogRetentionDays?: number
+  askStyle?: string
 }
 type Translate = (key: string, params?: Record<string, unknown>) => string
 
@@ -362,6 +370,7 @@ const draft = (over: Partial<Draft> = {}): Draft => ({
   decisionReviewMode: 'hint',
   decisionReviewThreshold: 0.7,
   decisionLogRetentionDays: 7,
+  askStyle: '',
   ...over,
 })
 
@@ -436,7 +445,24 @@ describe('draft normalization', () => {
       decisionReviewMode: 'hint',
       decisionReviewThreshold: 0.7,
       decisionLogRetentionDays: 7,
+      askStyle: '',
     })
+  })
+
+  it('parses and encodes askStyle: unset, none, fixed picks and custom categories', () => {
+    assert.deepEqual(__test.askStyleParts(''), { mode: 'unset', fixed: [], custom: '' })
+    assert.deepEqual(__test.askStyleParts('none'), { mode: 'none', fixed: [], custom: '' })
+    assert.deepEqual(__test.askStyleParts('技术问题、安全问题、发布节奏'), {
+      mode: 'custom', fixed: ['技术问题', '安全问题'], custom: '发布节奏',
+    })
+    assert.equal(__test.encodeAskStyle('unset', ['技术问题'], ''), '')
+    assert.equal(__test.encodeAskStyle('inherit', [], ''), '')
+    assert.equal(__test.encodeAskStyle('none', ['技术问题'], 'x'), 'none')
+    assert.equal(__test.encodeAskStyle('custom', ['技术问题', '安全问题'], '发布节奏, 数据迁移'),
+      '技术问题、安全问题、发布节奏、数据迁移')
+    // Empty custom selection must NEVER silently become '' (that would ask again).
+    assert.equal(__test.encodeAskStyle('custom', [], ''), 'none')
+    assert.deepEqual(__test.ASK_STYLE_FIXED, ['技术问题', '安全问题', '需求变化'])
   })
 
   it('normalizes the decision keys, falling back on anything unusable', () => {
@@ -2042,8 +2068,199 @@ describe('the dock displays whole-session state and phase cards live in the tran
     assert.equal(propsOf(noPhaseEl, 'dsh-orc-activity').length, 0, 'missing phase degrades quietly')
   })
 
-  it('closed card keeps frozen metrics and drops the activity row and animation', () => {
+  it('a live card only reads counters for its own openSeq (no cross-phase串号)', () => {
     resetFakeState()
+    // The projection is shared: after a handoff `activeCard.openSeq` points at
+    // the NEXT phase. This card (seq 42) must not display that phase's numbers.
+    const otherPhase = () => ({
+      activeCard: {
+        openSeq: 99, role: 'executor' as const, startedAt: 1,
+        latestTool: null, asks: [], todos: [], replies: [],
+      },
+      phase: { toolCalls: 50, toolFailures: 0, reasoningBlocks: 40, byTool: {} },
+    })
+    const el = renderWithState(() => __test.OrchestratorPhaseCard({
+      t: tWithParams, node: { data: liveOpen }, useProjection: otherPhase,
+    }))
+    assert.deepEqual(numberTextsOf(el), [], 'a phase that belongs to a different openSeq is ignored')
+    assert.equal(propsOf(el, 'dsh-orc-activity').length, 0, 'no stale activity row for another phase')
+  })
+
+  it('planner live card mirrors the last reasoning row of its own span', () => {
+    // The projection carries no reasoning text, so the card reads the
+    // transcript. The span is [card row, next boundary row).
+    const row = (kind: string, part: string | null, text = '', card = false) => ({
+      attrs: { 'data-chat-flow-kind': kind, ...(part === null ? {} : { 'data-chat-group-part': part }) },
+      textContent: text,
+      card,
+    })
+    const buildScope = (rows: ReturnType<typeof row>[]) => {
+      const nodes = rows.map(r => ({
+        __r: r,
+        getAttribute: (name: string) => (name in r.attrs ? (r.attrs as Record<string, string>)[name] : null),
+        textContent: r.textContent,
+      }))
+      const cardRowIndex = nodes.findIndex(n => n.__r.card)
+      const scope = {
+        querySelectorAll: () => nodes,
+      }
+      ;(nodes[cardRowIndex] as { parentNode?: unknown }).parentNode = scope
+      const cardEl = { closest: () => nodes[cardRowIndex] }
+      return cardEl
+    }
+
+    resetFakeState()
+    // The card's own row, two reasoning rows, then a user row that ends the span.
+    const cardEl = buildScope([
+      row('user', null, 'hello'),
+      row('orchestrator-planner', null, 'Planner card', true),
+      row('assistant-step', 'reasoning', 'Thinkfirst thought'),
+      row('tool-call', null, 'bash'),
+      row('assistant-step', 'reasoning', 'Thinksecond thought'),
+      row('assistant-step', 'response', 'the visible reply'),
+      row('user', null, 'next turn'),
+      row('assistant-step', 'reasoning', 'Thinkbelongs to the next span'),
+    ])
+    assert.equal(__test.liveThinkTextOf(cardEl), 'second thought',
+      'mirrors the LAST reasoning row before the next boundary, label stripped')
+  })
+
+  it('the think mirror stops at the next card row and ignores a missing card row', () => {
+    const row = (kind: string, part: string | null, text = '', card = false) => ({
+      attrs: { 'data-chat-flow-kind': kind, ...(part === null ? {} : { 'data-chat-group-part': part }) },
+      textContent: text,
+      card,
+    })
+    const build = (rows: ReturnType<typeof row>[]) => {
+      const nodes = rows.map(r => ({
+        __r: r,
+        getAttribute: (name: string) => (name in r.attrs ? (r.attrs as Record<string, string>)[name] : null),
+        textContent: r.textContent,
+      }))
+      const cardRowIndex = nodes.findIndex(n => n.__r.card)
+      const scope = { querySelectorAll: () => nodes }
+      ;(nodes[cardRowIndex] as { parentNode?: unknown }).parentNode = scope
+      return { closest: () => nodes[cardRowIndex] }
+    }
+
+    resetFakeState()
+    const cardEl = build([
+      row('orchestrator-planner', null, 'card', true),
+      row('assistant-step', 'reasoning', 'Thinkmine'),
+      row('orchestrator-executor', null, 'next card'),
+      row('assistant-step', 'reasoning', 'Thinkthe executor\'s'),
+    ])
+    assert.equal(__test.liveThinkTextOf(cardEl), 'mine',
+      'a following card row is a boundary: the next card\'s reasoning is not mirrored')
+
+    resetFakeState()
+    assert.equal(__test.liveThinkTextOf(null), '', 'no card element degrades to no think row')
+    assert.equal(__test.liveThinkTextOf({}), '', 'an element without closest() degrades quietly')
+  })
+
+  it('reasoningTextOf strips the host Think label and collapses whitespace', () => {
+    resetFakeState()
+    assert.equal(__test.reasoningTextOf({ textContent: 'Think  a\n b  ' }), 'a b')
+    // Real DSH rows concatenate the visually-hidden Running badge + Think
+    // header into textContent; both labels must be stripped (or the header
+    // element, when present, is read instead).
+    assert.equal(__test.reasoningTextOf({ textContent: 'RunningThinkthe actual reasoning' }), 'the actual reasoning')
+    // Real DOM: the disclosure header holds Think<text>, the Running badge is
+    // a sibling — reading the header avoids the badge entirely.
+    assert.equal(__test.reasoningTextOf({
+      textContent: 'RunningThinkfrom header',
+      querySelector: (s: string) => s.includes('disclosure-header') ? { textContent: 'Thinkfrom header' } : null,
+    }), 'from header')
+    assert.equal(__test.reasoningTextOf({ textContent: '' }), '')
+    assert.equal(__test.reasoningTextOf(null), '')
+    assert.equal(__test.reasoningTextOf({}), '')
+  })
+
+  it('planner live card renders a collapsible think row; executor and closed cards render none', () => {
+    const thinkRowOf = (node: unknown) => propsOf(node, 'dsh-orc-thinkRow')
+    const textOf = (node: unknown): string => {
+      const found: string[] = []
+      const walk = (n: unknown) => {
+        if (n === null || n === undefined || typeof n !== 'object') return
+        if (Array.isArray(n)) { n.forEach(walk); return }
+        const el = n as { props?: { className?: unknown }, children?: unknown[] }
+        if (el.props?.className === 'dsh-orc-thinkText' && Array.isArray(el.children)) {
+          for (const child of el.children) {
+            if (typeof child === 'string' || typeof child === 'number') found.push(String(child))
+          }
+          return
+        }
+        if (Array.isArray(el.children)) el.children.forEach(walk)
+      }
+      walk(node)
+      return found.join('')
+    }
+    // Hook slot order in OrchestratorPhaseCard: openReplies(0), showAllReplies(1),
+    // showReport(2), catalog(3), thinkText(4), thinkOpen(5). The mirror effect
+    // only runs against a real transcript, so seed the slots to exercise the
+    // rendering itself.
+    const seedThink = (text: string, open: boolean) => {
+      currentFakeState[4] = text
+      currentFakeState[5] = open
+    }
+
+    // Planner, live, collapsed: one row, aria-expanded=false.
+    resetFakeState()
+    seedThink('mirrored reasoning', false)
+    const liveEl = renderWithState(() => __test.OrchestratorPhaseCard({
+      t: tWithParams, node: { data: liveOpen }, useProjection: () => liveProjection(7, 3),
+    }))
+    assert.equal(thinkRowOf(liveEl).length, 1, 'planner live card renders the think row')
+    assert.equal(textOf(liveEl), 'mirrored reasoning', 'the row shows the mirrored text')
+    assert.equal(thinkRowOf(liveEl)[0]!['data-open'], '0', 'collapsed by default')
+    assert.equal(thinkRowOf(liveEl)[0]!['aria-expanded'], 'false')
+
+    // Expanded after a click on the row.
+    resetFakeState()
+    seedThink('mirrored reasoning', true)
+    const openEl = renderWithState(() => __test.OrchestratorPhaseCard({
+      t: tWithParams, node: { data: liveOpen }, useProjection: () => liveProjection(7, 3),
+    }))
+    assert.equal(thinkRowOf(openEl)[0]!['data-open'], '1', 'expanded after a click')
+    assert.equal(thinkRowOf(openEl)[0]!['aria-expanded'], 'true')
+
+    // No mirrored text => no row at all.
+    resetFakeState()
+    const emptyEl = renderWithState(() => __test.OrchestratorPhaseCard({
+      t: tWithParams, node: { data: liveOpen }, useProjection: () => liveProjection(7, 3),
+    }))
+    assert.equal(thinkRowOf(emptyEl).length, 0, 'no mirrored text means no think row')
+
+    // Executor never shows one, even with mirrored text seeded.
+    resetFakeState()
+    seedThink('mirrored reasoning', false)
+    const execEl = renderWithState(() => __test.OrchestratorPhaseCard({
+      t: tWithParams, node: { data: { ...liveOpen, role: 'executor' } }, useProjection: () => liveProjection(7, 3),
+    }))
+    assert.equal(thinkRowOf(execEl).length, 0, 'executor card never renders the think mirror')
+
+    // Closed planner never shows one.
+    resetFakeState()
+    seedThink('mirrored reasoning', false)
+    const closedEl = renderWithState(() => __test.OrchestratorPhaseCard({
+      t: tWithParams,
+      node: { data: { ...liveOpen, closed: true, closeTime: 2, closedReason: 'review', closedCard: liveProjection(7, 3).activeCard, phase: { toolCalls: 7, toolFailures: 0, reasoningBlocks: 3 }, phaseSteps: 2 } },
+    }))
+    assert.equal(thinkRowOf(closedEl).length, 0, 'closed planner card keeps no think row')
+    assert.equal(textOf(closedEl), '')
+  })
+
+  it('the think row clamps to 1 line collapsed and 12 lines expanded (stylesheet contract)', () => {
+    resetFakeState()
+    const css = __test.DOCK_CSS
+    const collapsed = /\.dsh-orc-thinkText\{[^}]*-webkit-line-clamp:1;line-clamp:1/.test(css)
+    const expanded = /\.dsh-orc-thinkRow\[data-open="1"\] \.dsh-orc-thinkText\{[^}]*-webkit-line-clamp:12;line-clamp:12/.test(css)
+    assert.ok(collapsed, 'collapsed think text clamps to exactly 1 line')
+    assert.ok(expanded, 'expanded think text clamps to exactly 12 lines')
+    assert.ok(/max-height:216px/.test(css), '12 lines x 18px line-height is capped at 216px')
+  })
+
+  it('closed card keeps frozen metrics and drops the activity row and animation', () => {    resetFakeState()
     const closed = {
       ...liveOpen, closed: true, closeTime: 1_700_000_020_000, closedReason: 'review',
       closedCard: liveProjection(7, 3).activeCard,
@@ -3188,6 +3405,35 @@ describe('per-workspace layer', () => {
     ])
   })
 
+  it("stores a workspace askStyle override and writes 'none' verbatim", () => {
+    const base = draft({ askStyle: '安全问题' })
+    const ops = __test.workspaceOps(base, '/w', draft({ askStyle: '技术问题、发布节奏' }), {})
+    assert.deepEqual(ops, [
+      { op: 'set', path: ['workspaces', '/w', 'askStyle'], value: '技术问题、发布节奏' },
+    ])
+    // 'none' is an explicit value, not the inherit sentinel — it is stored.
+    const none = __test.workspaceOps(base, '/w', draft({ askStyle: 'none' }), {})
+    assert.deepEqual(none, [
+      { op: 'set', path: ['workspaces', '/w', 'askStyle'], value: 'none' },
+    ])
+  })
+
+  it('an empty askStyle unsets the override and keeps sibling overrides', () => {
+    const base = draft({ askStyle: '安全问题' })
+    // Clearing askStyle back to '' (inherit global) must not delete the
+    // sibling `enabled` override — only the askStyle leaf is unset.
+    const ops = __test.workspaceOps(base, '/w', draft({ enabled: false, askStyle: '' }), { enabled: false, askStyle: '技术问题' })
+    assert.deepEqual(ops, [
+      { op: 'unset', path: ['workspaces', '/w', 'askStyle'] },
+    ], 'no workspace-entry deletion while `enabled` is still overridden')
+  })
+
+  it('unsets an empty askStyle that was never stored without emitting a set', () => {
+    const base = draft({ askStyle: '安全问题' })
+    // '' equals the global default AND is the inherit sentinel: nothing to do.
+    assert.deepEqual(__test.workspaceOps(base, '/w', draft({ askStyle: '' }), {}), [])
+  })
+
   it('keeps the global scope writing to the top level', () => {
     const base = draft()
     const ops = __test.diffOps(base, draft({ executorStepCap: 5 }))
@@ -3366,6 +3612,70 @@ describe('settings autosave', () => {
       ...(Array.isArray(el.children) ? el.children.flatMap(child => byPropOf(child, key)) : []),
     ]
   }
+
+  it('askStyle: the global editor writes the encoded value and shows fixed + custom picks', async () => {
+    const { render, byProp, calls } = mount({ askStyle: '' })
+    const page = render()
+    assert.ok(byProp(page, 'data-role').some(p => p['data-role'] === 'ask-style'), 'the askStyle section renders')
+    const mode = byProp(page, 'data-field').find(p => p['data-field'] === 'askStyleMode')
+    assert.ok(mode, 'mode select renders')
+    // Switch to "specific categories", tick two fixed picks, then add a custom
+    // category (debounced) — the wire value must be one encoded string.
+    ;(mode!['onChange'] as (e: { target: { value: string } }) => void)({ target: { value: 'custom' } })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(calls[0].ops, [{ op: 'set', path: ['askStyle'], value: 'none' }],
+      'empty custom mode encodes as none, never the not-configured sentinel')
+    const page2 = render()
+    const pick = (name: string) => byProp(page2, 'data-field').find(p => p['data-field'] === `askStyle.${name}`)
+    ;(pick('技术问题')!['onChange'] as (e: { target: { checked: boolean } }) => void)({ target: { checked: true } })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(calls[1].ops, [{ op: 'set', path: ['askStyle'], value: '技术问题' }])
+    const page3 = render()
+    const custom = byProp(page3, 'data-field').find(p => p['data-field'] === 'askStyle.custom')
+    ;(custom!['onChange'] as (e: { target: { value: string } }) => void)({ target: { value: '发布节奏' } })
+    await new Promise(resolve => setTimeout(resolve, 500))
+    assert.deepEqual(calls[2].ops, [{ op: 'set', path: ['askStyle'], value: '技术问题、发布节奏' }])
+  })
+
+  it('askStyle: a workspace scope shows inherit and writes a workspace override', async () => {
+    // enable workspace scoping with a registered workspace and select its path
+    const { render, byProp, calls } = mount({
+      workspaceScoped: true,
+      workspaces: { '/w': {} },
+      askStyle: '安全问题',
+    })
+    const page = render()
+    const scope = byProp(page, 'data-scope-path').find(p => p['data-scope-path'] === '/w')
+    assert.ok(scope, 'workspace scope button renders')
+    ;(scope!['onClick'] as () => void)()
+    const scoped = render()
+    const mode = byProp(scoped, 'data-field').find(p => p['data-field'] === 'askStyleMode')
+    assert.equal(mode!['value'], 'inherit', 'an empty workspace askStyle shows Inherit global')
+    ;(mode!['onChange'] as (e: { target: { value: string } }) => void)({ target: { value: 'none' } })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(calls[0].ops, [{ op: 'set', path: ['workspaces', '/w', 'askStyle'], value: 'none' }],
+      'the workspace override is written under workspaces/<path>, not globally')
+  })
+
+  it('askStyle: clearing a workspace override back to inherit unsets the leaf', async () => {
+    const { render, byProp, calls } = mount({
+      workspaceScoped: true,
+      workspaces: { '/w': { askStyle: 'none' } },
+      askStyle: '安全问题',
+    })
+    const page = render()
+    const scope = byProp(page, 'data-scope-path').find(p => p['data-scope-path'] === '/w')
+    ;(scope!['onClick'] as () => void)()
+    const scoped = render()
+    const mode = byProp(scoped, 'data-field').find(p => p['data-field'] === 'askStyleMode')
+    assert.equal(mode!['value'], 'none')
+    ;(mode!['onChange'] as (e: { target: { value: string } }) => void)({ target: { value: 'inherit' } })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(calls[0].ops, [
+      { op: 'unset', path: ['workspaces', '/w', 'askStyle'] },
+      { op: 'unset', path: ['workspaces', '/w'] },
+    ], 'inheriting unsets the override and the now-empty workspace entry')
+  })
 
   it('two quick changes in the global scope both land, the second on top of the first', async () => {
     const { render, calls } = mount({})
