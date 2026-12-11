@@ -64,9 +64,12 @@ interface Mod {
     PHASE_RECORD: string
     stripMarkdownLine: (text: unknown) => string
     cardOf: (raw: unknown) => unknown
-    OrchestratorPhaseCard: (props: { t: Translate, node: { data: unknown }, useProjection?: (name: string) => unknown }) => unknown
-    FinalReplyCard: (props: { t: Translate, node: { data: unknown } }) => unknown
+    OrchestratorPhaseCard: (props: { t: Translate, node: { data: unknown }, useProjection?: (name: string) => unknown, forkAt?: (seq: number) => void }) => unknown
+    FinalReplyCard: (props: { t: Translate, node: { data: unknown }, forkAt?: (seq: number) => void }) => unknown
     CardMarkdown: (props: { t: Translate, text: unknown, variant?: string }) => unknown
+    cardCopyText: (data: unknown) => string
+    copyToClipboard: (text: string) => Promise<boolean>
+    CardActions: (props: { t: Translate, data: unknown, closed: boolean, branchSeq?: number, forkAt?: (seq: number) => void }) => unknown
     OrchestratorToggle: (props: Record<string, unknown>) => unknown
     TOGGLE_CSS: string
     toggleTargetOf: (orc: unknown, plannerRoute: unknown) => { provider: string, model: string, reasoningEffort?: string } | undefined
@@ -3527,5 +3530,183 @@ describe('catalog-driven model display names', () => {
     await store!.refresh()
     const after = renderWithState(() => loaded.mod.__test.OrchestratorPhaseCard({ t: tr, node: { data } }))
     assert.equal(firstClassText(after, 'dsh-orc-cardModel'), 'GLM-5.4-512k', 'late catalog -> display name without changing timeline state')
+  })
+})
+
+describe('card copy & new-session branch actions (#10)', () => {
+  const tKey: Translate = (key) => key
+
+  it('cardCopyText returns only the card prose for answer / report / review / final cards', () => {
+    const answer = { role: 'planner', plan: '', replies: [{ seq: 1, text: '## Answer body' }], model: 'glm', time: 123 }
+    assert.equal(__test.cardCopyText(answer), '## Answer body')
+
+    const report = {
+      role: 'executor', replies: [{ seq: 2, text: 'internal **one**' }, { seq: 3, text: 'internal two' }],
+      model: 'cheap', phase: { toolCalls: 5 },
+    }
+    assert.equal(__test.cardCopyText(report), 'internal **one**\n\ninternal two')
+
+    const review = { role: 'planner', plan: '# P', replies: [{ seq: 4, text: 'review text' }], time: 4 }
+    assert.equal(__test.cardCopyText(review), 'review text')
+
+    const final = { role: 'final', kind: 'done', summary: '## Final reply\n\nDone.', model: 'glm', time: 5 }
+    assert.equal(__test.cardCopyText(final), '## Final reply\n\nDone.')
+    assert.equal(__test.cardCopyText({ role: 'final', kind: 'direct', summary: 'Direct answer.' }), 'Direct answer.')
+
+    // No metrics / meta / operation chrome leaks into the copied string.
+    const text = __test.cardCopyText({ ...final, summary: 'only this' })
+    assert.equal(text.includes('glm'), false)
+    assert.equal(text.includes('toolCalls'), false)
+    assert.equal(text.includes('undefined'), false)
+  })
+
+  const setNavigator = (value: unknown) => {
+    Object.defineProperty(globalThis, 'navigator', { value, configurable: true, writable: true })
+  }
+  it('copyToClipboard uses navigator.clipboard.writeText and reports success/failure', async () => {
+    const saved = (globalThis as { navigator?: unknown }).navigator
+    try {
+      let written = ''
+      setNavigator({ clipboard: { writeText: async (value: string) => { written = value } } })
+      assert.equal(await __test.copyToClipboard('hello'), true)
+      assert.equal(written, 'hello')
+      setNavigator({ clipboard: { writeText: async () => { throw new Error('denied') } } })
+      assert.equal(await __test.copyToClipboard('hello'), false)
+      assert.equal(await __test.copyToClipboard(''), false)
+    } finally {
+      setNavigator(saved)
+    }
+  })
+
+  it('CardActions: closed card renders both actions and branch calls forkAt(closeSeq)', () => {
+    resetFakeState()
+    const calls: number[] = []
+    const el = __test.CardActions({
+      t: tKey,
+      data: { role: 'planner', replies: [{ seq: 2, text: 'answer' }] },
+      closed: true,
+      branchSeq: 42,
+      forkAt: seq => { calls.push(seq) },
+    })
+    const copy = propsOf(el, 'dsh-orc-cardAction').find(p => p['data-action'] === 'copy')
+    const branch = propsOf(el, 'dsh-orc-cardAction').find(p => p['data-action'] === 'branch')
+    assert.ok(copy, 'copy action rendered on a closed card')
+    assert.ok(branch, 'branch action rendered on a closed card')
+    assert.equal(copy?.['aria-label'], 'cardCopy')
+    assert.equal(branch?.['aria-label'], 'cardBranch')
+    ;(branch?.onClick as () => void)()
+    assert.deepEqual(calls, [42], 'branch passes the closing record seq')
+  })
+
+  it('CardActions: live card or missing forkAt hides branch; copy shows 已复制 on success', async () => {
+    resetFakeState()
+    const saved = (globalThis as { navigator?: unknown }).navigator
+    setNavigator({ clipboard: { writeText: async () => {} } })
+    try {
+      const live = __test.CardActions({ t: tKey, data: { role: 'planner' }, closed: false, branchSeq: 9, forkAt: () => {} })
+      const liveBranch = propsOf(live, 'dsh-orc-cardAction').find(p => p['data-action'] === 'branch')
+      assert.ok(liveBranch, 'live card still shows the branch action')
+      assert.equal(liveBranch?.disabled, true, 'live card branch is disabled')
+      assert.equal(liveBranch?.['aria-disabled'], 'true')
+      assert.equal(typeof liveBranch?.onClick, 'undefined', 'disabled branch has no click handler')
+
+      resetFakeState()
+      const noFork = __test.CardActions({ t: tKey, data: { role: 'planner' }, closed: true, branchSeq: 9 })
+      assert.equal(propsOf(noFork, 'dsh-orc-cardAction').some(p => p['data-action'] === 'branch'), false, 'branch hidden without forkAt')
+
+      resetFakeState()
+      const el = __test.CardActions({ t: tKey, data: { role: 'planner', replies: [{ seq: 1, text: 'x' }] }, closed: true, branchSeq: 9 })
+      const copy = propsOf(el, 'dsh-orc-cardAction').find(p => p['data-action'] === 'copy')!
+      ;(copy.onClick as () => void)()
+      // onClick kicks off an async clipboard write; let its promise settle.
+      await new Promise(resolve => setTimeout(resolve, 0))
+      const next = renderWithState(() => __test.CardActions({ t: tKey, data: { role: 'planner', replies: [{ seq: 1, text: 'x' }] }, closed: true, branchSeq: 9 }))
+      const copyAfter = propsOf(next, 'dsh-orc-cardAction').find(p => p['data-action'] === 'copy')
+      assert.equal(copyAfter?.['aria-label'], 'cardCopied', 'successful copy flashes the copied label')
+    } finally {
+      setNavigator(saved)
+    }
+  })
+
+  it('phase timeline captures closeSeq on role-record close, PHASE_RECORD seal and direct done', () => {
+    const pDef = __test.plannerTimelineDefinition
+    const openEv = {
+      type: __test.ROLE_RECORD, seq: 10, time: 1,
+      data: { role: 'planner', prev: null, reason: 'user', reviewRound: 0, plan: null, notes: null, selection: null },
+    }
+    const state = pDef.start({}, { id: '10', role: 'start', event: openEv, location: { kind: 'session' } } as never) as Record<string, unknown>
+    assert.equal(state.closeSeq, null)
+
+    const closeEv = {
+      type: __test.ROLE_RECORD, seq: 42, time: 2,
+      data: { role: 'executor', prev: 'planner', reason: 'handoff', reviewRound: 0, plan: null, notes: null, selection: null, closedCard: { openSeq: 10, role: 'planner', replies: [] } },
+    }
+    const byRole = pDef.update({ state }, { id: '10', role: 'end', event: closeEv, location: { kind: 'session' } } as never) as Record<string, unknown>
+    assert.equal(byRole.closeSeq, 42, 'role-record close carries its own seq')
+
+    resetFakeState()
+    const sealEv = {
+      type: __test.PHASE_RECORD, seq: 18, time: 3,
+      data: { openSeq: 10, card: { openSeq: 10, role: 'planner', replies: [{ seq: 12, text: 'a' }] } },
+    }
+    const bySeal = pDef.update({ state }, { id: '10', role: 'end', event: sealEv, location: { kind: 'session' } } as never) as Record<string, unknown>
+    assert.equal(bySeal.closeSeq, 18, 'PHASE_RECORD seal carries its own seq')
+
+    const directEv = {
+      type: __test.ROLE_RECORD, seq: 25, time: 4,
+      data: { role: 'planner', prev: 'planner', reason: 'done', direct: true, reviewRound: 0, plan: null, notes: null, selection: null, summary: 'x', closedCard: { openSeq: 10, role: 'planner', replies: [] } },
+    }
+    const byDirect = pDef.update({ state }, { id: '10', role: 'end', event: directEv, location: { kind: 'session' } } as never) as Record<string, unknown>
+    assert.equal(byDirect.closeSeq, 25, 'direct done carries its own seq')
+  })
+
+  it('phase and final cards render the action row with the right branch boundary', () => {
+    resetFakeState()
+    const closedPhase = {
+      seq: 10, time: 1, closeTime: 2, closeSeq: 42,
+      role: 'planner', prev: 'executor', reason: 'review', reviewRound: 1,
+      plan: '# P', closed: true, closedReason: 'review',
+      closedCard: { openSeq: 10, role: 'planner', startedAt: 1, latestTool: null, asks: [], todos: [], replies: [{ seq: 15, text: 'review body' }] },
+      phase: { toolCalls: 1, toolFailures: 0, reasoningBlocks: 0 }, phaseSteps: 0,
+    }
+    const calls: number[] = []
+    const phaseEl = __test.OrchestratorPhaseCard({ t: tKey, node: { data: closedPhase }, forkAt: seq => { calls.push(seq) } })
+    const branch = propsOf(phaseEl, 'dsh-orc-cardAction').find(p => p['data-action'] === 'branch')
+    assert.ok(branch, 'closed phase card renders branch')
+    ;(branch?.onClick as () => void)()
+    assert.deepEqual(calls, [42], 'phase branch uses closeSeq, not the open seq')
+
+    resetFakeState()
+    const finalData = { seq: 75, time: 5, role: 'final', kind: 'done', reason: 'done', summary: 'final body', model: 'glm' }
+    const finalCalls: number[] = []
+    const finalEl = __test.FinalReplyCard({ t: tKey, node: { data: finalData }, forkAt: seq => { finalCalls.push(seq) } })
+    const finalBranch = propsOf(finalEl, 'dsh-orc-cardAction').find(p => p['data-action'] === 'branch')
+    assert.ok(finalBranch, 'final card renders branch')
+    ;(finalBranch?.onClick as () => void)()
+    assert.deepEqual(finalCalls, [75], 'final branch uses the done record seq')
+
+    resetFakeState()
+    const live = { ...closedPhase, closed: false, closeTime: null, closeSeq: null, closedReason: '', closedCard: null }
+    const liveEl = __test.OrchestratorPhaseCard({
+      t: tKey, node: { data: live }, useProjection: () => ({ activeCard: { openSeq: 10, role: 'planner', replies: [{ seq: 3, text: 'x' }] } }), forkAt: () => {},
+    })
+    const liveBranch = propsOf(liveEl, 'dsh-orc-cardAction').find(p => p['data-action'] === 'branch')
+    assert.ok(liveBranch, 'live phase card shows a branch action')
+    assert.equal(liveBranch?.disabled, true, 'live phase card branch is disabled')
+  })
+
+  it('copy action is disabled when the card has no prose (avoids a false failure flash)', () => {
+    resetFakeState()
+    const el = __test.CardActions({ t: tKey, data: { role: 'planner', replies: [] }, closed: true, branchSeq: 9, forkAt: () => {} })
+    const copy = propsOf(el, 'dsh-orc-cardAction').find(p => p['data-action'] === 'copy')
+    assert.equal(copy?.disabled, true, 'empty card disables copy')
+  })
+
+  it('both dictionaries carry the new card action keys', () => {
+    for (const locale of ['zh', 'en']) {
+      for (const key of ['cardCopy', 'cardCopied', 'cardCopyFailed', 'cardBranch', 'cardBranchLive', 'cardCopyTitle', 'cardBranchTitle']) {
+        assert.ok(__test.dictionaries[locale]?.[key], `${locale}.${key}`)
+      }
+    }
   })
 })

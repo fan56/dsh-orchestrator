@@ -233,6 +233,13 @@ window.__ModuleLoader__.load({
         repliesAllTitle: '全部 {total} 条 LLM 回复',
         repliesExpandAll: '展开全部',
         repliesCollapseRecent: '仅显示最近 {count} 条',
+        cardCopy: '复制',
+        cardCopied: '已复制',
+        cardCopyFailed: '复制失败',
+        cardBranch: '新会话分支',
+        cardBranchLive: '当前阶段尚未结束，暂不能分支',
+        cardCopyTitle: '复制这张卡片的回答与内部报告（Markdown）',
+        cardBranchTitle: '以这张卡片结束处为界，创建一个新会话并切换过去',
         finalStatus: '本轮编排已完成',
         finalDirectStatus: '直接回复',
         finalSummaryMeta: '全流程汇总：{summary}',
@@ -462,6 +469,13 @@ window.__ModuleLoader__.load({
         repliesAllTitle: 'All {total} LLM replies',
         repliesExpandAll: 'Show all',
         repliesCollapseRecent: 'Latest {count} only',
+        cardCopy: 'Copy',
+        cardCopied: 'Copied',
+        cardCopyFailed: 'Copy failed',
+        cardBranch: 'Branch to new session',
+        cardBranchLive: 'Unavailable until this phase ends',
+        cardCopyTitle: 'Copy this card’s answer and internal report as Markdown',
+        cardBranchTitle: 'Create a new session from this card’s end and switch to it',
         finalStatus: 'Orchestration completed',
         finalDirectStatus: 'Direct reply',
         finalSummaryMeta: 'Summary: {summary}',
@@ -2601,6 +2615,97 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Markdown to copy from one card. Only the card's own prose is included:
+     * an answer phase / direct final uses its reply body, an executor card uses
+     * its internal-report replies, a review planner uses its LLM replies, and
+     * a planned final uses `summary`. Model / clock / metrics / operation row
+     * are never included. Values are whatever the projection holds — an older
+     * demoted reply may already carry a truncation marker, and that is copied
+     * as-is rather than re-fetched from the session log.
+     */
+    function cardCopyText(data) {
+      const d = data !== null && typeof data === 'object' ? data : {}
+      const isFinal = d.kind === 'final' || d.role === 'final'
+      // The final card owns the answer in `summary`; the phase cards keep it
+      // in `replies` (answer phase / internal report / review replies).
+      if (isFinal) return typeof d.summary === 'string' ? d.summary.trim() : ''
+      if (Array.isArray(d.replies)) {
+        const parts = d.replies
+          .filter(r => r && typeof r.text === 'string' && r.text !== '')
+          .map(r => r.text)
+        if (parts.length > 0) return parts.join('\n\n')
+      }
+      return ''
+    }
+
+    /** Write plain text to the browser clipboard; resolves true only on a confirmed write. */
+    async function copyToClipboard(text) {
+      if (typeof text !== 'string' || text === '') return false
+      try {
+        if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          await navigator.clipboard.writeText(text)
+          return true
+        }
+      } catch (_copyFailure) { /* fall through: clipboard may be denied by policy */ }
+      return false
+    }
+
+    /** Copy / branch action row rendered at the foot of phase and final cards. */
+    function CardActions(props) {
+      const t = typeof props.t === 'function' ? props.t : (key) => key
+      const [copied, setCopied] = useState('idle') // idle | ok | fail
+      const timerRef = useRef(null)
+      const clearTimer = () => {
+        if (timerRef.current !== null) {
+          clearTimeout(timerRef.current)
+          timerRef.current = null
+        }
+      }
+      useEffect(() => clearTimer, [])
+      const flash = (state) => {
+        setCopied(state)
+        clearTimer()
+        timerRef.current = setTimeout(() => { setCopied('idle'); timerRef.current = null }, 1600)
+      }
+      const copyText = cardCopyText(props.data)
+      const copyDisabled = copyText === ''
+      const onCopy = async () => {
+        if (copyDisabled) return
+        const ok = await copyToClipboard(copyText)
+        flash(ok ? 'ok' : 'fail')
+      }
+      const hasFork = typeof props.forkAt === 'function'
+      // A live card keeps the branch button visible but disabled: the cut
+      // point (closing record seq) does not exist until the phase ends.
+      const canBranch = props.closed === true && hasFork && Number.isInteger(props.branchSeq)
+      const branchTitle = canBranch ? t('cardBranchTitle') : t('cardBranchLive')
+      const copyLabel = copied === 'ok' ? t('cardCopied') : copied === 'fail' ? t('cardCopyFailed') : t('cardCopy')
+      return h('div', { className: 'dsh-orc-cardActions', 'data-orchestrator-card-actions': '' },
+        h('button', {
+          type: 'button',
+          className: 'dsh-orc-cardAction',
+          'data-action': 'copy',
+          'data-state': copied,
+          disabled: copyDisabled,
+          title: t('cardCopyTitle'),
+          'aria-label': copyLabel,
+          onClick: () => { void onCopy() },
+        }, copyLabel),
+        hasFork
+          ? h('button', {
+            type: 'button',
+            className: 'dsh-orc-cardAction',
+            'data-action': 'branch',
+            disabled: !canBranch,
+            'aria-disabled': canBranch ? undefined : 'true',
+            title: branchTitle,
+            'aria-label': t('cardBranch'),
+            onClick: canBranch ? () => { props.forkAt(props.branchSeq) } : undefined,
+          }, t('cardBranch'))
+          : null)
+    }
+
+    /**
      * Build a timeline definition for one phase card role (`planner` or `executor`).
      * Each phase opens at `ROLE_RECORD` (`data.role === phaseRole`) and closes
      * in place when a subsequent `ROLE_RECORD` (carrying `closedCard`) or
@@ -2660,6 +2765,7 @@ window.__ModuleLoader__.load({
             seq: Number(match.event.seq),
             time: match.event.time,
             closeTime: null,
+            closeSeq: null,
             role: phaseRole,
             prev: data.prev === null ? 'off' : data.prev,
             reason: typeof data.reason === 'string' ? data.reason : 'user',
@@ -2686,6 +2792,7 @@ window.__ModuleLoader__.load({
               ...context.state,
               closed: true,
               closeTime: match.event.time,
+              closeSeq: Number(match.event.seq),
               closedReason: typeof data.reason === 'string' ? data.reason : '',
               closedDirect: true,
               closedCard: closedCard === null ? context.state.closedCard : { ...closedCard, replies: [] },
@@ -2698,6 +2805,7 @@ window.__ModuleLoader__.load({
               ...context.state,
               closed: true,
               closeTime: match.event.time,
+              closeSeq: Number(match.event.seq),
               closedReason: 'direct',
               closedCard: cardOf(data.card) ?? context.state.closedCard,
             }
@@ -2706,6 +2814,7 @@ window.__ModuleLoader__.load({
             ...context.state,
             closed: true,
             closeTime: match.event.time,
+            closeSeq: Number(match.event.seq),
             closedReason: typeof data.reason === 'string' ? data.reason : '',
             closedCard: closedCard ?? context.state.closedCard,
             phase: phaseOf(data) ?? context.state.phase,
@@ -2940,6 +3049,10 @@ window.__ModuleLoader__.load({
       const latestTool = card ? card.latestTool : null
       const asks = card ? card.asks : []
       const replies = card ? card.replies : []
+      // Markdown copied from this card is assembled from the card's own prose
+      // (answer body / internal report / review replies), never from the
+      // metrics row or head metadata.
+      const copyData = card ? { replies } : {}
       const isAnswer = isAnswerPhase(data)
       const isExecutor = role === 'executor'
       const hasMoreReplies = replies.length > RECENT_REPLIES_LIMIT
@@ -3143,7 +3256,14 @@ window.__ModuleLoader__.load({
                     : t('askPending')))))
           }),
           repliesNode,
-          renderCardMetrics(phase, data.phaseSteps, role === 'executor', t, 'dsh-orc-cardMetrics'))
+          renderCardMetrics(phase, data.phaseSteps, role === 'executor', t, 'dsh-orc-cardMetrics'),
+          h(CardActions, {
+            t,
+            data: copyData,
+            closed,
+            branchSeq: Number.isInteger(data.closeSeq) ? data.closeSeq : undefined,
+            forkAt: typeof props.forkAt === 'function' ? props.forkAt : undefined,
+          }))
         : null)
     }
 
@@ -3188,7 +3308,14 @@ window.__ModuleLoader__.load({
           }, part)))),
       h('div', { className: 'dsh-orc-finalBody' },
         h(CardMarkdown, { text: summaryText, variant: 'body', t }),
-        showMetrics ? renderCardMetrics(phase, data.phaseSteps, true, t, 'dsh-orc-finalMetrics') : null))
+        showMetrics ? renderCardMetrics(phase, data.phaseSteps, true, t, 'dsh-orc-finalMetrics') : null,
+        h(CardActions, {
+          t,
+          data,
+          closed: true,
+          branchSeq: Number.isInteger(data.seq) ? data.seq : undefined,
+          forkAt: typeof props.forkAt === 'function' ? props.forkAt : undefined,
+        })))
     }
 
     const DOCK_CSS = `
@@ -3287,6 +3414,14 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
 .dsh-orc-reportBtn:focus-visible{outline:2px solid var(--dsw-alias-state-focus-border);outline-offset:-2px}
 .dsh-orc-reportBody{padding:9px 12px 11px 26px;border-top:1px solid var(--orc-border-soft);background:var(--orc-surface-inset);min-width:0;overflow-wrap:anywhere;display:flex;flex-direction:column;gap:8px}
 .dsh-orc-internalReport[data-open="1"] .dsh-orc-replyChev{transform:rotate(90deg);color:var(--orc-accent)}
+.dsh-orc-cardActions{display:flex;align-items:center;justify-content:flex-end;gap:6px;flex-wrap:wrap;padding:5px 12px 7px;margin-top:2px;border-top:1px solid var(--orc-border-soft);background:var(--orc-surface-sub)}
+.dsh-orc-cardAction{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:6px;border:1px solid var(--orc-border-soft);background:var(--orc-chip-bg);color:var(--dsw-alias-label-secondary);font:inherit;font-size:11.5px;line-height:18px;cursor:pointer;white-space:nowrap}
+.dsh-orc-cardAction:hover{color:var(--dsw-alias-label-primary);background:var(--orc-accent-soft);border-color:var(--orc-accent-line)}
+.dsh-orc-cardAction:focus-visible{outline:2px solid var(--dsw-alias-state-focus-border);outline-offset:1px}
+.dsh-orc-cardAction[disabled]{cursor:default;opacity:.42}
+@media (hover:hover){.dsh-orc-cardAction[disabled]:hover{background:var(--orc-chip-bg);color:var(--dsw-alias-label-secondary);border-color:var(--orc-border-soft)}}
+.dsh-orc-cardAction[data-action="copy"][data-state="ok"]{color:var(--orc-ok);border-color:var(--orc-ok-line);background:var(--orc-ok-soft)}
+.dsh-orc-cardAction[data-action="copy"][data-state="fail"]{color:var(--orc-err)}
 .dsh-orc-finalBody{padding:11px 14px 13px;min-width:0;overflow-wrap:anywhere}
 .dsh-orc-md,.dsh-orc-mdFallback{min-width:0;font-size:13px;line-height:1.6;color:var(--dsw-alias-label-primary)}
 .dsh-orc-mdFallback{white-space:pre-wrap;word-break:break-word}
@@ -4199,7 +4334,7 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
       inject: ['slots', 'locale', 'remote', 'remote.session', 'uiConversation'],
       apply,
       __test: {
-        NS, ROW_KEY, VIRTUAL, ROLE_RECORD, PHASE_RECORD, LIMITS, DOCK_CSS, TOGGLE_CSS, dictionaries, normalize, combosOf, routeText, sameRoute, routeReady, routeTouched, validate, errorsToFields, diffOps, planSteps, stepChips, stripMarkdownLine, cardOf, mutePhaseReplies, isTranscriptMutation, modelLabel, REASON_KEYS, clockOf, plannerTimelineDefinition, executorTimelineDefinition, finalTimelineDefinition, offTimelineDefinition, OffBoundaryCard, statusKeyOf, OrchestratorPhaseCard, FinalReplyCard, CardMarkdown,
+        NS, ROW_KEY, VIRTUAL, ROLE_RECORD, PHASE_RECORD, LIMITS, DOCK_CSS, TOGGLE_CSS, dictionaries, normalize, combosOf, routeText, sameRoute, routeReady, routeTouched, validate, errorsToFields, diffOps, planSteps, stepChips, stripMarkdownLine, cardOf, mutePhaseReplies, isTranscriptMutation, modelLabel, REASON_KEYS, clockOf, plannerTimelineDefinition, executorTimelineDefinition, finalTimelineDefinition, offTimelineDefinition, OffBoundaryCard, statusKeyOf, OrchestratorPhaseCard, FinalReplyCard, CardMarkdown, cardCopyText, copyToClipboard, CardActions,
         activityOf, sessionActivityOf, sessionTodosOf, selectionPartsOf, dockTaskBadgeOf, phaseOf, toolPairs, mutedSummaries, MUTED_LIMIT, MUTED_CHARS,
         effortIds, modelOf, displayNameOf, modelLabelOf, createCatalog, scopedOf, overridesOf, applied, workspaceOps, leafAt, LEAF_PATHS, GLOBAL_SCOPE,
         selectionProviderOf, catalogStoreOf: () => catalogStore,
