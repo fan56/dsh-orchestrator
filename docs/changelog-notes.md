@@ -4,6 +4,16 @@ Release notes that used to live in the README. For everything before 0.5.2, see 
 
 发布说明曾放在 README 里，现在搬到这里。0.5.2 之前的版本见 git 历史与 GitHub Releases。每个版本的中文原文紧跟在英文之后。
 
+## What changed in 1.3.0
+
+- **Cards now have copy and branch actions (#10).** The foot of every Planner / Executor phase card and the Final reply card carries two buttons that match the card's styling. **Copy** writes that card's prose as Markdown — the answer body or internal report / review replies for phase cards, the final summary for the Final card — and briefly shows "Copied"; usage, time, model and the action row itself are never included. **Branch to new session** calls the host's fork at the record that closed the card (the done record for the Final card) and switches to the new session; on a still-running phase the button is shown but disabled, because the cut point does not exist yet. Cards with no prose disable copy instead of flashing a false failure.
+- Client-only change: `src/` production code, projection `stateVersion` (11) and the session log format are unchanged. Six regression tests cover copy text, clipboard, both actions, the three close-path cut points and both disabled states.
+
+## 1.3.0 变更（中文）
+
+- **卡片新增复制与「新会话分支」操作（#10）。** Planner / Executor 阶段卡与最终回复卡底部新增两个与卡片风格一致的按钮。**复制**把该卡正文以 Markdown 写入剪贴板——阶段卡是回答正文 / 内部执行报告 / 复核回复，最终卡是最终总结——成功后短暂显示「已复制」；用量、时间、模型名与操作栏本身都不会被复制。**新会话分支**以关闭这张卡的那条记录为切点调用宿主 fork（最终卡用 done 记录），并切换到新会话；阶段尚未结束时按钮显示但禁用，因为切点还不存在。没有正文的卡片会禁用复制按钮，不再误闪「复制失败」。
+- 纯客户端改动：`src/` 生产源码、投影 `stateVersion`（11）与会话日志格式均未变；新增 6 条回归用例覆盖复制文本、剪贴板、两个操作、三条关闭路径切点与两个禁用态。
+
 ## What changed in 1.2.1
 
 - **The live phase card now shows activity while it runs.** A live card reads the current phase counters straight from the wired projection (`liveView.phase`, folded on every tool/call and assistant/message) instead of waiting for the closed snapshot. Two coloured counters — thinking blocks and tool calls — are rendered with a light-sweep animation and jump once when their number changes; a closed card keeps the quiet metrics row and stops the animation. Previously `phase = closed ? phaseOf(data) : null`, so a long planner turn showed no counter at all and looked frozen.
