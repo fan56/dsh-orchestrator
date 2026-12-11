@@ -76,6 +76,7 @@ The settings page has two tabs: **loop** (routes, combinations, limits, quota ch
 | `maxReviewRounds` | Send-backs per plan before the planner must report (hard ceiling 20) | `10` |
 | `workspaceScoped` | Enable per-workspace overrides | `true` |
 | `workspaces` | Overrides keyed by absolute workspace path | `{}` |
+| `askStyle` | Decision categories needing your sign-off: `''` = not configured (ask once, then save to global), `none` = the agent decides everything, otherwise a `、`/comma-separated list; a workspace override of `''` inherits the global value | empty |
 | `quotaEnabled` | Show the dock quota chip and allow usage queries | `false` |
 | `decisionEnabled` | Master switch for the optional decision layer; off = zero decision calls | `false` |
 | `decisionClassify` | Let the decision model classify the incoming user turn | `false` |
@@ -109,6 +110,8 @@ The same thing as YAML (profile `cordis.patch.yml`):
 ```
 
 Only the keys listed in a workspace override change; the rest are inherited. Settings typed into the page are saved as you go — there is no Save button.
+
+**Decision style (`askStyle`).** Which plan-level decisions need your sign-off is a config value, resolved workspace → global. When both are unset the loop asks once (a multi-select of Technical / Security / Scope changes plus free text) and saves the answer to the **global** layer, so later sessions never ask again. `none` lets the agent decide everything without asking; a workspace value of `''` inherits the global one. The Loop settings tab edits both layers.
 
 **Quota chip.** With `quotaEnabled` on, the dock shows the **remaining** percentage of each usage window for opencode go, zai and minimax (e.g. `5h 70% | W 9%`), colored by the worst window: below 10% red, 10–20% yellow, above 20% green. Off by default; while it is off no key is read and no request is sent.
 

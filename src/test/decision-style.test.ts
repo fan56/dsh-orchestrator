@@ -15,6 +15,7 @@ import Orchestrator, { HANDOFF, ROUTE } from '../index.js'
 import { makeFakeAgent, makeRawConfig, mountRealSessionOrchestrator } from './harness.js'
 import type { AskUserQuestionAnswerItem } from '@deepseek-ai/dsh-user-questions'
 import {
+  askStyleFromCategories,
   DECISION_STYLE_ASK_TIMEOUT_MS,
   DECISION_STYLE_CATEGORIES,
   DECISION_STYLE_ID,
@@ -22,6 +23,7 @@ import {
   decisionStyleText,
   decisionStyleUnanswered,
   styleFromAnswers,
+  styleFromAskStyle,
   styleFromFirstAsk,
 } from '../decision-style.js'
 
@@ -151,6 +153,39 @@ test('decision style: the panel is multi-select with the three fixed categories,
   // The moved timing is user-visible: goal setting, before the first plan.
   assert.match(question.detail ?? '', /设定会话目标时/)
   assert.match(question.detail ?? '', /第一个 plan 之前/)
+})
+
+test('askStyle parse: empty means not configured, none means explicit nothing, a list means categories', () => {
+  // '' (and whitespace) is the ONLY "not configured" signal — it is what lets
+  // the one-time panel run.
+  assert.equal(styleFromAskStyle(''), undefined)
+  assert.equal(styleFromAskStyle('   '), undefined)
+  assert.equal(styleFromAskStyle(undefined), undefined)
+
+  // 'none' is an explicit, answered "check nothing".
+  assert.deepEqual(styleFromAskStyle('none'), { asked: true, answered: true, categories: [] })
+  assert.deepEqual(styleFromAskStyle('NONE'), { asked: true, answered: true, categories: [] })
+
+  // A list, on either separator, trimmed and de-duplicated.
+  assert.deepEqual(styleFromAskStyle('安全问题、需求变化'), { asked: true, answered: true, categories: ['安全问题', '需求变化'] })
+  assert.deepEqual(styleFromAskStyle('安全问题, 需求变化，安全问题'), { asked: true, answered: true, categories: ['安全问题', '需求变化'] })
+  // A custom category is just another entry.
+  assert.deepEqual(styleFromAskStyle('发布节奏'), { asked: true, answered: true, categories: ['发布节奏'] })
+})
+
+test('askStyle encode: an empty selection writes none, never the not-configured sentinel', () => {
+  // '' would mean "not configured" and make the next session ask all over again.
+  assert.equal(askStyleFromCategories([]), 'none')
+  assert.equal(askStyleFromCategories(['  ', '']), 'none')
+  assert.equal(askStyleFromCategories(['安全问题', '需求变化']), '安全问题、需求变化')
+  assert.equal(askStyleFromCategories(['安全问题', '安全问题']), '安全问题', 'de-duplicated')
+
+  // Round-trip: every encoded value parses back to the same style.
+  for (const categories of [[], ['安全问题'], ['安全问题', '需求变化']]) {
+    const encoded = askStyleFromCategories(categories)
+    const parsed = styleFromAskStyle(encoded)
+    assert.deepEqual(parsed?.categories, categories, `round-trip for ${JSON.stringify(categories)} via ${encoded}`)
+  }
 })
 
 test('decision style: the answer folds selected labels and typed free text, deduplicated', () => {
@@ -623,4 +658,148 @@ test('decision style: after a restart the first send-back never re-asks (plan, n
 
 test('decision style: the deadline default is five minutes', () => {
   assert.equal(DECISION_STYLE_ASK_TIMEOUT_MS, 5 * 60 * 1000)
+})
+
+// ---------------------------------------------------------------------------
+// askStyle: configuration first, the panel only as the one-time fallback.
+// ---------------------------------------------------------------------------
+
+/** A settings stub that records every mutate call. */
+function makeSettingsStub() {
+  const writes: Array<{ ns: string, ops: Array<{ op: string, path: string[], value?: unknown }> }> = []
+  return {
+    writes,
+    service: {
+      mutate: async (ns: string, ops: readonly { op: string, path: readonly string[], value?: unknown }[]) => {
+        writes.push({ ns, ops: ops.map(op => ({ op: op.op, path: [...op.path], ...(op.value === undefined ? {} : { value: op.value }) })) })
+      },
+    },
+  }
+}
+
+test('askStyle: a configured global value means the panel is never shown', async () => {
+  const ask = makeAskStub([{ selected: ['技术问题'] }])
+  const settings = makeSettingsStub()
+  const env = await mountRealSessionOrchestrator(
+    { askStyle: '安全问题、需求变化' },
+    { userQuestions: ask.service, settings: settings.service },
+  )
+  try {
+    const { agent } = await activate(env, 's-askstyle-global')
+    const { reachedBody } = await preExecute(env, createGoalExec(agent))
+    assert.equal(reachedBody, true, 'the goal call proceeds')
+    assert.equal(ask.calls.length, 0, 'a configured ask style never shows the panel')
+    assert.equal(settings.writes.length, 0, 'nothing to persist: config already answered')
+    // The configured categories reach the planner through the tail state notice
+    // (the static system prompt stays byte-identical for cache invariance).
+    const notices = await flushPreStepNotices(env, agent)
+    assert.match(notices[0] ?? '', /## Session decision style/)
+    assert.match(notices[0] ?? '', /需要用户拍板的类别：安全问题、需求变化/)
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('askStyle: a workspace override beats the global value, and none means no asking', async () => {
+  // `resolveValues` reads the session header's cwd, which `sessions.create()`
+  // leaves unset and frozen — so the workspace layer is covered directly by
+  // workspace.test.ts ("askStyle resolves workspace → global"), and this test
+  // pins the loop's behaviour for the resolved value: 'none' means no panel.
+  const ask = makeAskStub([{ selected: ['技术问题'] }])
+  const settings = makeSettingsStub()
+  const env = await mountRealSessionOrchestrator(
+    { askStyle: 'none' },
+    { userQuestions: ask.service, settings: settings.service },
+  )
+  try {
+    const { agent } = await activate(env, 's-askstyle-none')
+    const { reachedBody } = await preExecute(env, createGoalExec(agent))
+    assert.equal(reachedBody, true)
+    assert.equal(ask.calls.length, 0, "a resolved 'none' suppresses the panel")
+    const notices = await flushPreStepNotices(env, agent)
+    assert.match(notices[0] ?? '', /不要为它们调用 ask_user_question/)
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('askStyle: neither layer configured asks ONCE and writes the answer to the global layer', async () => {
+  const ask = makeAskStub([{ selected: ['安全问题', '需求变化'] }])
+  const settings = makeSettingsStub()
+  const env = await mountRealSessionOrchestrator(
+    {},
+    { userQuestions: ask.service, settings: settings.service },
+  )
+  try {
+    const { agent } = await activate(env, 's-askstyle-once')
+    await preExecute(env, createGoalExec(agent))
+    assert.equal(ask.calls.length, 1, 'unconfigured: the panel runs once')
+    assert.deepEqual(settings.writes, [{
+      ns: 'dsh-orchestrator',
+      ops: [{ op: 'set', path: ['askStyle'], value: '安全问题、需求变化' }],
+    }], 'a real answer is persisted to the GLOBAL layer')
+
+    // A second moment in the same session never asks again.
+    const handoff = env.tools.get(HANDOFF)
+    assert.ok(handoff)
+    await handoff.execute({ plan: PLAN }, { agent })
+    assert.equal(ask.calls.length, 1, 'at most one panel per session')
+    assert.equal(settings.writes.length, 1, 'and only one global write')
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('askStyle: an explicit empty selection is persisted as none, not as "not configured"', async () => {
+  const ask = makeAskStub([{ selected: [] }])
+  const settings = makeSettingsStub()
+  const env = await mountRealSessionOrchestrator(
+    {},
+    { userQuestions: ask.service, settings: settings.service },
+  )
+  try {
+    const { agent } = await activate(env, 's-askstyle-empty')
+    await preExecute(env, createGoalExec(agent))
+    assert.equal(ask.calls.length, 1)
+    assert.deepEqual(settings.writes[0]?.ops, [{ op: 'set', path: ['askStyle'], value: 'none' }],
+      'checking nothing must not leave the config empty, or the next session asks again')
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('askStyle: a timeout / no-UI degrade records the session style but writes NO config', async () => {
+  const settings = makeSettingsStub()
+  // No userQuestions service at all: the panel cannot be shown.
+  const env = await mountRealSessionOrchestrator({}, { settings: settings.service })
+  try {
+    const { agent } = await activate(env, 's-askstyle-noui')
+    const { reachedBody } = await preExecute(env, createGoalExec(agent))
+    assert.equal(reachedBody, true, 'the degrade never blocks the goal')
+    assert.equal(settings.writes.length, 0, 'a degrade must never bake "unanswered" into the config')
+    const notices = await flushPreStepNotices(env, agent)
+    assert.match(notices[0] ?? '', /本会话所有类别的决策由你/)
+  } finally {
+    await env.dispose()
+  }
+})
+
+test('askStyle: a failed settings write keeps the session answer and never throws', async () => {
+  const ask = makeAskStub([{ selected: ['安全问题'] }])
+  const env = await mountRealSessionOrchestrator(
+    {},
+    {
+      userQuestions: ask.service,
+      settings: { mutate: async () => { throw new Error('settings refused') } },
+    },
+  )
+  try {
+    const { agent } = await activate(env, 's-askstyle-write-fail')
+    const { reachedBody } = await preExecute(env, createGoalExec(agent))
+    assert.equal(reachedBody, true, 'a refused write must not break the goal path')
+    const notices = await flushPreStepNotices(env, agent)
+    assert.match(notices[0] ?? '', /需要用户拍板的类别：安全问题/, 'the session still has its answer')
+  } finally {
+    await env.dispose()
+  }
 })

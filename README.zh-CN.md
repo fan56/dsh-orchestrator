@@ -76,6 +76,7 @@ dsh plugin --profile <web|desktop> add @aiwayds/dsh-orchestrator
 | `maxReviewRounds` | 每份计划最多打回多少次，之后 planner 必须给出结论（硬上限 20） | `10` |
 | `workspaceScoped` | 是否启用按工作区覆盖配置 | `true` |
 | `workspaces` | 以工作区绝对路径为键的覆盖项 | `{}` |
+| `askStyle` | 需要用户拍板的决策类别：`''` = 未配置（首次询问一次并写入全局）、`none` = 全部由 agent 自行决策，其他值为 `、`/逗号分隔的类别列表；工作区留空表示继承全局 | 空 |
 | `quotaEnabled` | 是否在 dock 显示额度芯片并允许用量查询 | `false` |
 | `decisionEnabled` | 可选决策层的总开关；关闭 = 零决策调用 | `false` |
 | `decisionClassify` | 用决策模型分类用户这一轮的输入 | `false` |
@@ -109,6 +110,8 @@ dsh plugin --profile <web|desktop> add @aiwayds/dsh-orchestrator
 ```
 
 工作区覆盖只改其中列出的键，其余继承全局值。设置页里的改动随改随存，没有「保存」按钮。
+
+**决策风格（`askStyle`）。** 哪些计划层决策需要用户拍板是一个配置项，按「工作区 → 全局」解析。两层都未配置时只询问一次（多选「技术问题 / 安全问题 / 需求变化」并可填自定义类别），并把答案写入**全局**层，之后会话不再询问。`none` 表示全部由 agent 自行决策；工作区值为 `''` 时继承全局。设置页 Loop tab 可编辑这两层。
 
 **额度芯片。** 打开 `quotaEnabled` 后，dock 显示 opencode go / zai / minimax 各用量窗口的**剩余**百分比（例如 `5h 70% | W 9%`），并按最差的一档着色：剩余低于 10% 红色、10–20% 黄色、高于 20% 绿色。默认关闭；关闭时不读取密钥、不发起任何用量查询。
 

@@ -130,6 +130,19 @@ window.__ModuleLoader__.load({
         roundsLabel: 'plan 最多 send-back 轮数',
         roundsShort: '复核轮数',
         roundsHint: '1–10，默认 2',
+        askStyleTitle: '决策风格（需要用户拍板的类别）',
+        askStyleHint: '留空 = 未配置：首次会话询问一次并记录；none = 全部由 agent 自行决策；否则勾选类别或填写自定义类别（逗号/顿号分隔）。工作区留空表示继承全局。',
+        askStyleMode: '模式',
+        askStyleUnset: '未配置（首次询问并记录）',
+        askStyleInherit: '继承全局',
+        askStyleNone: '全由 agent 决策（不问用户）',
+        askStyleCustom: '指定类别',
+        askStyleCategories: '需要用户确认的类别',
+        askStyleTech: '技术问题',
+        askStyleSecurity: '安全问题',
+        askStyleScope: '需求变化',
+        askStyleCustomLabel: '自定义类别',
+        askStyleCustomPlaceholder: '例如：发布节奏、数据迁移',
         autosaveInvalid: '有字段无效，未写入。',
         retry: '重试',
         refused: 'Host 拒绝了这次写入（配置可能已在别处修改），请重试。',
@@ -174,6 +187,9 @@ window.__ModuleLoader__.load({
         cardThinkBlocks: '思考块 {count}',
         actThink: '思考块',
         actTool: '命令',
+        thinkLabel: '思考',
+        thinkExpand: '展开思考（最多 12 行）',
+        thinkCollapse: '收起思考',
         activityTitle: '本次输入以来',
         activityTotal: '命令 {commands} · 失败 {failures} · 思考块 {blocks}',
         activityByTool: '按工具',
@@ -366,6 +382,19 @@ window.__ModuleLoader__.load({
         roundsLabel: 'Maximum plan send-backs',
         roundsShort: 'review rounds',
         roundsHint: '1–10, default 2',
+        askStyleTitle: 'Decision style (categories needing your sign-off)',
+        askStyleHint: 'Empty = not configured: ask once on the first session and save it; none = decide everything without asking; otherwise tick categories or type custom ones (comma-separated). An empty workspace value inherits the global one.',
+        askStyleMode: 'Mode',
+        askStyleUnset: 'Not configured (ask once and save)',
+        askStyleInherit: 'Inherit global',
+        askStyleNone: 'Let the agent decide (never ask)',
+        askStyleCustom: 'Specific categories',
+        askStyleCategories: 'Categories needing sign-off',
+        askStyleTech: 'Technical',
+        askStyleSecurity: 'Security',
+        askStyleScope: 'Scope changes',
+        askStyleCustomLabel: 'Custom categories',
+        askStyleCustomPlaceholder: 'e.g. release cadence, data migration',
         autosaveInvalid: 'Some fields are invalid; not saved.',
         retry: 'Retry',
         refused: 'The Host refused the write (the configuration may have changed elsewhere). Retry.',
@@ -410,6 +439,9 @@ window.__ModuleLoader__.load({
         cardThinkBlocks: '{count} thinking blocks',
         actThink: 'Thinking',
         actTool: 'Tools',
+        thinkLabel: 'Think',
+        thinkExpand: 'Expand thinking (12 lines max)',
+        thinkCollapse: 'Collapse thinking',
         activityTitle: 'Since your last message',
         activityTotal: '{commands} commands · {failures} failed · {blocks} thinking blocks',
         activityByTool: 'By tool',
@@ -663,6 +695,10 @@ window.__ModuleLoader__.load({
         decisionReviewMode: reviewModeOf(values),
         decisionReviewThreshold: thresholdOf(values),
         decisionLogRetentionDays: countOf(values, 'decisionLogRetentionDays'),
+        // '' = not configured (the loop then asks once); any other string is
+        // the saved answer. Never defaulted to a value: an empty draft must
+        // still write back "not configured".
+        askStyle: typeof values?.askStyle === 'string' ? values.askStyle : '',
       }
     }
 
@@ -783,7 +819,45 @@ window.__ModuleLoader__.load({
         if (Object.hasOwn(LIMITS, key)) continue
         put([key], next[key], accepted[key])
       }
+      // A free string, not an enum: '' is a meaningful value ("not configured",
+      // so the loop asks once) and must be written back like any other.
+      put(['askStyle'], next.askStyle, accepted.askStyle)
       return ops
+    }
+
+    // --- askStyle (decision-style configuration) ---------------------------
+    // A single string on the wire: '' = not configured / (workspace) inherit,
+    // 'none' = decide everything without asking, otherwise a category list.
+    const ASK_STYLE_FIXED = ['技术问题', '安全问题', '需求变化']
+    const ASK_STYLE_LABEL_KEYS = { '技术问题': 'askStyleTech', '安全问题': 'askStyleSecurity', '需求变化': 'askStyleScope' }
+    const ASK_STYLE_SPLIT = /[、,，;；\n]/
+
+    /** Split a configured askStyle into the three fixed picks and custom text. */
+    function askStyleParts(raw) {
+      const text = typeof raw === 'string' ? raw.trim() : ''
+      if (text === '') return { mode: 'unset', fixed: [], custom: '' }
+      if (text.toLowerCase() === 'none') return { mode: 'none', fixed: [], custom: '' }
+      const parts = text.split(ASK_STYLE_SPLIT).map(part => part.trim()).filter(part => part !== '')
+      return {
+        mode: 'custom',
+        fixed: ASK_STYLE_FIXED.filter(category => parts.includes(category)),
+        custom: parts.filter(part => !ASK_STYLE_FIXED.includes(part)).join('、'),
+      }
+    }
+
+    /**
+     * Encode the editor state back to one askStyle string. An empty custom
+     * selection is 'none' (explicit), NEVER '' — '' would mean "not configured"
+     * and make the next session ask all over again.
+     */
+    function encodeAskStyle(mode, fixed, custom) {
+      if (mode === 'unset' || mode === 'inherit') return ''
+      if (mode === 'none') return 'none'
+      const parts = Array.isArray(fixed) ? [...fixed] : []
+      const customParts = (typeof custom === 'string' ? custom : '')
+        .split(ASK_STYLE_SPLIT).map(part => part.trim()).filter(part => part !== '')
+      for (const part of customParts) if (!parts.includes(part)) parts.push(part)
+      return parts.length === 0 ? 'none' : parts.join('、')
     }
 
     /** Every leaf a draft carries, in the order the form lays them out. */
@@ -798,6 +872,7 @@ window.__ModuleLoader__.load({
       ['executorStepCap'],
       ['toolFailThreshold'],
       ['maxReviewRounds'],
+      ['askStyle'],
     ]
 
     /** One leaf of a (possibly partial) nested object. */
@@ -844,6 +919,9 @@ window.__ModuleLoader__.load({
         toolFailThreshold: count('toolFailThreshold'),
         maxReviewRounds: count('maxReviewRounds'),
         quotaEnabled: base.quotaEnabled,
+        // Mirrors the host's resolution: an empty override inherits the global
+        // value, so the workspace layer can only ADD an answer, never clear it.
+        askStyle: typeof source.askStyle === 'string' && source.askStyle !== '' ? source.askStyle : base.askStyle,
         ...decision,
       }
     }
@@ -855,19 +933,38 @@ window.__ModuleLoader__.load({
      */
     function workspaceOps(base, path, next, previous) {
       const ops = []
+      // Leaves that still carry a real override AFTER this edit. An empty
+      // askStyle is the "inherit the global" sentinel, never a stored value.
+      let remaining = 0
       for (const leaf of LEAF_PATHS) {
         const value = leafAt(next, leaf)
         const before = leafAt(previous, leaf)
-        if (before !== undefined && JSON.stringify(before) === JSON.stringify(value)) continue
+        if (before !== undefined && JSON.stringify(before) === JSON.stringify(value)) {
+          // An unchanged leaf may still be a stored override (e.g. `enabled:
+          // false` against a global `true`), so count it as retained.
+          if (JSON.stringify(value) !== JSON.stringify(leafAt(base, leaf))
+            && !(leaf[0] === 'askStyle' && value === '')) remaining += 1
+          continue
+        }
+        // `askStyle: ''` means "inherit the global" — it must UNSET the
+        // workspace leaf, not store an empty string that would override a
+        // configured global value with "ask every time".
+        if (leaf[0] === 'askStyle' && value === '') {
+          if (before !== undefined) ops.push({ op: 'unset', path: ['workspaces', path, ...leaf] })
+          continue
+        }
         if (JSON.stringify(value) === JSON.stringify(leafAt(base, leaf))) {
           if (before !== undefined) ops.push({ op: 'unset', path: ['workspaces', path, ...leaf] })
           continue
         }
         ops.push({ op: 'set', path: ['workspaces', path, ...leaf], value })
+        remaining += 1
       }
-      // Every leaf went back to the global value: drop the empty workspace entry
-      // instead of leaving `workspaces: { path: {} }` behind.
-      if (ops.length > 0 && ops.every(op => op.op === 'unset')) ops.push({ op: 'unset', path: ['workspaces', path] })
+      // Nothing left overridden in this workspace: drop the empty entry instead
+      // of leaving `workspaces: { path: {} }` behind. Counting retained leaves
+      // (not "all ops were unsets") keeps sibling overrides — `enabled`, routes,
+      // limits — intact when only `askStyle` is cleared.
+      if (ops.length > 0 && remaining === 0) ops.push({ op: 'unset', path: ['workspaces', path] })
       return ops
     }
 
@@ -1487,6 +1584,11 @@ window.__ModuleLoader__.load({
       const [checkEpoch, setCheckEpoch] = useState(0)
       const [newComboName, setNewComboName] = useState('')
       const [workspaceRows, setWorkspaceRows] = useState(() => (workspaceStore !== null ? workspaceStore.snapshot() : []))
+      // Sticky editor mode for askStyle: 'auto' follows the stored value, but
+      // once the user picks "specific categories" the row stays visible even
+      // while the encoded value is still 'none' (empty selection). Without
+      // this, selecting custom mode would immediately hide its own checkboxes.
+      const [askMode, setAskMode] = useState('auto')
       // The last successfully written values (keyed by effective scope), the
       // pending write, and a change parked behind an in-flight write.
       const baseRef = useRef(null)
@@ -1697,6 +1799,7 @@ window.__ModuleLoader__.load({
         setDraft(null)
         setNotice(null)
         setComboTab('orchestrator')
+        setAskMode('auto')
         setScope(next)
         writeScopeChoice(next)
       }
@@ -2130,6 +2233,86 @@ window.__ModuleLoader__.load({
               fieldErrors.maxReviewRounds ? h('span', { style: S.error, 'data-error': 'maxReviewRounds' }, fieldErrors.maxReviewRounds) : null,
             ),
           ),
+        ),
+        h('section', { style: S.section, 'data-role': 'ask-style' },
+          h('div', { style: S.sectionHead }, h('h4', { style: S.sectionTitle }, t('askStyleTitle'))),
+          h('p', { style: S.hint }, t('askStyleHint')),
+          (() => {
+            const parts = askStyleParts(values.askStyle)
+            // The merged draft carries the global value even when a workspace
+            // has no override, so read the RAW override to tell "inherit" apart
+            // from "custom". `''` (stored or absent) is inherit.
+            const rawOverride = scopedPath === null ? undefined : previousOverride.askStyle
+            const storedMode = scopedPath !== null && (rawOverride === undefined || rawOverride === '')
+              ? 'inherit'
+              : parts.mode
+            const mode = askMode === 'auto' ? storedMode : askMode
+            const setMode = (next) => {
+              setAskMode(next)
+              change(current => ({
+                ...current,
+                askStyle: encodeAskStyle(next, parts.fixed, parts.custom),
+              }))
+            }
+            const toggleFixed = (category, checked) => {
+              const fixed = checked
+                ? [...new Set([...parts.fixed, category])]
+                : parts.fixed.filter(item => item !== category)
+              change(current => ({
+                ...current,
+                askStyle: encodeAskStyle('custom', fixed, parts.custom),
+              }))
+            }
+            const modeRow = h('div', { style: S.field, 'data-field-row': 'askStyle' },
+              h('label', { style: S.label }, t('askStyleMode')),
+              h('select', {
+                style: S.control,
+                value: mode,
+                disabled,
+                'aria-label': t('askStyleMode'),
+                'data-field': 'askStyleMode',
+                onChange: event => { setMode(event.target.value) },
+              },
+              h('option', { value: scopedPath !== null ? 'inherit' : 'unset' },
+                t(scopedPath !== null ? 'askStyleInherit' : 'askStyleUnset')),
+              h('option', { value: 'none' }, t('askStyleNone')),
+              h('option', { value: 'custom' }, t('askStyleCustom'))),
+            )
+            const fixedRows = ASK_STYLE_FIXED.map(category => h('div', { key: category, style: S.switchRow },
+              h('input', {
+                id: `dsh-orchestrator-ask-${category}`,
+                type: 'checkbox',
+                style: S.switch,
+                checked: parts.fixed.includes(category),
+                disabled,
+                'data-field': `askStyle.${category}`,
+                onChange: event => { toggleFixed(category, event.target.checked) },
+              }),
+              h('div', {},
+                h('label', { htmlFor: `dsh-orchestrator-ask-${category}`, style: S.label }, t(ASK_STYLE_LABEL_KEYS[category]))),
+            ))
+            const customRow = h(Field, { label: t('askStyleCustomLabel'), hint: '', field: 'askStyle.custom' },
+              h('input', {
+                style: S.control,
+                type: 'text',
+                value: parts.custom,
+                disabled,
+                placeholder: t('askStyleCustomPlaceholder'),
+                'aria-label': t('askStyleCustomLabel'),
+                'data-field': 'askStyle.custom',
+                onChange: event => {
+                  const custom = event.target.value
+                  change(current => ({
+                    ...current,
+                    askStyle: encodeAskStyle('custom', parts.fixed, custom),
+                  }), { debounce: true })
+                },
+              }),
+            )
+            return h('div', {}, modeRow, mode === 'custom'
+              ? h('div', { style: S.grid }, ...fixedRows, customRow)
+              : null)
+          })(),
         ),
       )
       const upgradeChip = upgradeChipOf(upgrade.reply)
@@ -3029,6 +3212,47 @@ window.__ModuleLoader__.load({
       const data = node && node.data ? node.data : {}
       const role = data.role === 'executor' ? 'executor' : 'planner'
       const closed = data.closed === true
+      // Live planner cards mirror the host's streaming reasoning row. The
+      // projection has no reasoning text channel, so the card reads the
+      // transcript it already owns; a closed card keeps no think row (history
+      // stays calm) and the executor never shows one.
+      const wantThink = role === 'planner' && !closed
+      const [thinkText, setThinkText] = useState('')
+      const [thinkOpen, setThinkOpen] = useState(false)
+      // State-backed callback ref (passed straight to `ref`): an `activate`
+      // card returns null on its first frame and only mounts a row later, so a
+      // plain `useRef` read inside the effect would still be null on the last
+      // `[wantThink]` run and the observer would never attach. Settling the
+      // node into state re-runs the effect when it actually lands. Declared
+      // AFTER the two think states so their hook slots stay stable.
+      const [cardEl, setCardEl] = useState(null)
+      useEffect(() => {
+        if (!wantThink) {
+          setThinkText('')
+          return undefined
+        }
+        const root = cardEl
+        const scope = root && typeof root.closest === 'function' ? (root.closest('[data-chat-flow-kind]') || {}).parentNode : null
+        if (!scope || typeof MutationObserver === 'undefined') return undefined
+        let scheduled = false
+        const recompute = () => {
+          scheduled = false
+          const next = liveThinkTextOf(cardEl)
+          // Only commit on a real change: streaming deltas fire this far more
+          // often than the text changes.
+          setThinkText(previous => (previous === next ? previous : next))
+        }
+        const schedule = () => {
+          if (scheduled) return
+          scheduled = true
+          if (typeof requestAnimationFrame === 'function') requestAnimationFrame(recompute)
+          else queueMicrotask(recompute)
+        }
+        recompute()
+        const observer = new MutationObserver(schedule)
+        observer.observe(scope, { childList: true, subtree: true, characterData: true })
+        return () => { observer.disconnect() }
+      }, [wantThink, cardEl])
       const liveCard = !closed && liveView ? cardOf(liveView.activeCard) : null
       const card = closed
         ? cardOf(data.closedCard)
@@ -3065,12 +3289,23 @@ window.__ModuleLoader__.load({
       // closed card keeps the frozen snapshot in its role record. Without
       // this, the card showed no counters at all until it closed — the user
       // saw a frozen card during long planner turns.
-      const livePhaseRaw = closed ? undefined : liveView && liveView.phase
+      // A live card must only show counters for ITS OWN open phase. The
+      // projection is one shared view; after a handoff its `activeCard.openSeq`
+      // moves to the next phase. Without this guard this card would keep
+      // reading the new phase's numbers (cross-phase串号) until it seals.
+      const livePhaseRaw = closed || (liveCard !== null && liveCard.openSeq !== data.seq)
+        ? undefined
+        : liveView && liveView.phase
       const livePhase = livePhaseRaw !== null && typeof livePhaseRaw === 'object'
         ? normalizeActivity(livePhaseRaw)
         : null
       const phase = closed ? phaseOf(data) : livePhase
+      // A live planner card's mirrored think row counts as body: while the
+      // planner is still reasoning there is no tool, ask, todo or reply yet,
+      // and without this the card would render no body at all — exactly the
+      // window the streaming row exists to cover.
       const hasBody = todos.length > 0 || latestTool !== null || asks.length > 0 || replies.length > 0 || phase !== null
+        || (wantThink && thinkText !== '')
       // Hide idle pre-prompt activation cards until a turn actually starts or produces work.
       if (!closed && data.reason === 'activate' && !hasBody && !(liveView && liveView.running === true)) {
         return null
@@ -3185,6 +3420,7 @@ window.__ModuleLoader__.load({
         'data-role': role,
         'data-closed': closed ? '1' : '0',
         'data-orchestrator-node': '',
+        ref: setCardEl,
       },
       h('div', { className: 'dsh-orc-cardHead' },
         h('span', { className: 'dsh-orc-badge', 'data-role': role },
@@ -3200,6 +3436,18 @@ window.__ModuleLoader__.load({
       hasBody
         ? h('div', { className: 'dsh-orc-cardBody' },
           activityNode,
+          wantThink && thinkText !== ''
+            ? h('button', {
+              type: 'button',
+              className: 'dsh-orc-thinkRow',
+              'data-open': thinkOpen ? '1' : '0',
+              'aria-expanded': thinkOpen ? 'true' : 'false',
+              title: t(thinkOpen ? 'thinkCollapse' : 'thinkExpand'),
+              onClick: () => setThinkOpen(prev => !prev),
+            },
+            h('span', { className: 'dsh-orc-thinkTag' }, t('thinkLabel')),
+            h('span', { className: 'dsh-orc-thinkText' }, thinkText))
+            : null,
           todos.length > 0
             ? h('div', { className: 'dsh-orc-todoBox' },
               h('div', { className: 'dsh-orc-todoHead' },
@@ -3359,6 +3607,14 @@ body[data-ds-dark-theme]{--orc-surface:var(--dsw-alias-bg-layer-1);--orc-surface
 .dsh-orc-todoItem[data-state="done"] .dsh-orc-todoTag{color:var(--orc-ok);background:var(--orc-ok-soft)}
 .dsh-orc-todoItem[data-state="live"] .dsh-orc-todoTag{color:var(--orc-accent);background:var(--orc-accent-soft);font-weight:600}
 .dsh-orc-todoItem[data-state="pending"] .dsh-orc-todoTag{color:var(--dsw-alias-label-tertiary);background:var(--orc-chip-bg)}
+/* Live planner think mirror: one line by default, expandable to at most 12 lines. */
+.dsh-orc-thinkRow{width:100%;display:flex;align-items:flex-start;gap:7px;padding:5px 9px;border:1px solid var(--orc-border-soft);border-radius:8px;background:var(--orc-surface-sub);cursor:pointer;text-align:left;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;line-height:18px;min-width:0}
+.dsh-orc-thinkRow:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
+.dsh-orc-thinkRow:focus-visible{outline:2px solid var(--dsw-alias-state-focus-border);outline-offset:-2px}
+.dsh-orc-thinkTag{flex:none;font-size:10.5px;padding:0 6px;border-radius:999px;line-height:16px;color:var(--orc-accent);background:var(--orc-accent-soft);font-weight:600}
+/* Collapsed: a single line. Expanded: 12 lines, then scroll — never taller. */
+.dsh-orc-thinkText{flex:1 1 0%;min-width:0;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:1;line-clamp:1;overflow:hidden;white-space:normal;overflow-wrap:anywhere}
+.dsh-orc-thinkRow[data-open="1"] .dsh-orc-thinkText{-webkit-line-clamp:12;line-clamp:12;max-height:216px;overflow-y:auto}
 /* Live activity row: two coloured counters with the A sweep animation. */
 .dsh-orc-activity{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .dsh-orc-actCell{position:relative;display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:999px;border:1px solid var(--orc-border-soft);background:var(--orc-surface-sub);min-width:0;font-size:11.5px;line-height:18px;white-space:nowrap;overflow:hidden}
@@ -3516,6 +3772,74 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
     /** `data-chat-flow-kind` of a row, or null. */
     function flowKindOf(row) {
       return typeof row.getAttribute === 'function' ? row.getAttribute('data-chat-flow-kind') : null
+    }
+
+    /** Row kinds that end the span a card owns: its own card row and any user turn. */
+    const THINK_SPAN_BOUNDARY_KINDS = new Set([
+      'orchestrator-planner', 'orchestrator-executor', 'orchestrator-final', 'orchestrator-off',
+      'user', 'steering',
+    ])
+
+    /** Labels the host prefixes to a reasoning row (`Running` badge + `Think` header); stripped from the mirror. */
+    const THINK_LABEL_RE = /^\s*(?:Running\s*)?Think\s*/i
+
+    /**
+     * Text of one reasoning row, without the host's `Running` badge and
+     * `Think` header label.
+     *
+     * `textContent` and not `innerText`: these rows are muted with
+     * `display:none` by our own stylesheet, and `innerText` returns '' for a
+     * node that is not rendered. When the real container exists, its
+     * disclosure header holds exactly `Think<reasoning text>`, so reading it
+     * avoids the visually-hidden `Running` status span entirely (a bare
+     * textContent read would concatenate "RunningThink...").
+     */
+    function reasoningTextOf(row) {
+      if (!row || typeof row.textContent !== 'string') return ''
+      let raw = row.textContent
+      if (typeof row.querySelector === 'function') {
+        const header = row.querySelector('[data-variant="think"] [data-disclosure-header]')
+          || row.querySelector('[data-disclosure-header]')
+        if (header && typeof header.textContent === 'string') raw = header.textContent
+      }
+      return raw.replace(THINK_LABEL_RE, '').replace(/\s+/g, ' ').trim()
+    }
+
+    /**
+     * The reasoning text a live card should mirror: the LAST reasoning row of
+     * the span this card owns.
+     *
+     * The projection carries no reasoning text (`activeCard` holds replies,
+     * todos, asks and the latest tool only), so the card reads the transcript
+     * the host already renders. The span runs from this card's own row to the
+     * next boundary row (the next card, or a user/steering turn), which is the
+     * same range `mutePhaseReplies` collapses — so the mirrored row is exactly
+     * the one the user cannot see.
+     *
+     * Returns '' when the card row cannot be located (unit tests, a surface
+     * without the transcript), so the card simply renders no think row.
+     */
+    function liveThinkTextOf(cardEl) {
+      if (!cardEl || typeof cardEl.closest !== 'function') return ''
+      const cardRow = cardEl.closest('[data-chat-flow-kind]')
+      if (!cardRow || !cardRow.parentNode) return ''
+      const rows = typeof cardRow.parentNode.querySelectorAll === 'function'
+        ? Array.from(cardRow.parentNode.querySelectorAll('[data-chat-flow-kind]'))
+        : []
+      const start = rows.indexOf(cardRow)
+      if (start === -1) return ''
+      let last = ''
+      for (let index = start + 1; index < rows.length; index += 1) {
+        const row = rows[index]
+        const kind = flowKindOf(row)
+        if (kind !== null && THINK_SPAN_BOUNDARY_KINDS.has(kind)) break
+        if (kind !== 'assistant-step') continue
+        const part = typeof row.getAttribute === 'function' ? row.getAttribute('data-chat-group-part') : null
+        if (part !== 'reasoning') continue
+        const text = reasoningTextOf(row)
+        if (text !== '') last = text
+      }
+      return last
     }
 
     /**
@@ -4335,8 +4659,10 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
       apply,
       __test: {
         NS, ROW_KEY, VIRTUAL, ROLE_RECORD, PHASE_RECORD, LIMITS, DOCK_CSS, TOGGLE_CSS, dictionaries, normalize, combosOf, routeText, sameRoute, routeReady, routeTouched, validate, errorsToFields, diffOps, planSteps, stepChips, stripMarkdownLine, cardOf, mutePhaseReplies, isTranscriptMutation, modelLabel, REASON_KEYS, clockOf, plannerTimelineDefinition, executorTimelineDefinition, finalTimelineDefinition, offTimelineDefinition, OffBoundaryCard, statusKeyOf, OrchestratorPhaseCard, FinalReplyCard, CardMarkdown, cardCopyText, copyToClipboard, CardActions,
+        flowKindOf, reasoningTextOf, liveThinkTextOf, THINK_SPAN_BOUNDARY_KINDS,
         activityOf, sessionActivityOf, sessionTodosOf, selectionPartsOf, dockTaskBadgeOf, phaseOf, toolPairs, mutedSummaries, MUTED_LIMIT, MUTED_CHARS,
         effortIds, modelOf, displayNameOf, modelLabelOf, createCatalog, scopedOf, overridesOf, applied, workspaceOps, leafAt, LEAF_PATHS, GLOBAL_SCOPE,
+        ASK_STYLE_FIXED, askStyleParts, encodeAskStyle,
         selectionProviderOf, catalogStoreOf: () => catalogStore,
         OrchestratorToggle, toggleTargetOf, comboOptionsOf, COMBO_NAME_RE, FormBody, RoleSection,
         DECISION_BACKENDS, DECISION_KEYS, isNewerVersion, upgradeChipOf, UPGRADE_RPC_METHOD,

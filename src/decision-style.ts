@@ -16,6 +16,12 @@
  * selection when the user explicitly requests it, and a late answer through
  * the host's `user-question-reply` channel updates the selection too.
  *
+ * Since 1.3.0 the style is a CONFIG value first: `askStyle` in the plugin
+ * config (workspace override → global) is parsed by {@link styleFromAskStyle}
+ * and short-circuits the panel entirely. The panel survives only as the
+ * first-time fallback when neither layer is configured, and its answer is
+ * written back to the GLOBAL `askStyle`, so later sessions never ask again.
+ *
  * @module decision-style
  */
 import type { AskUserQuestionItem, AskUserQuestionAnswerItem } from '@deepseek-ai/dsh-user-questions'
@@ -126,4 +132,43 @@ export function decisionStyleText(style: DecisionStyle | undefined): string {
     return `${why}：本会话所有类别的决策由你（planner）/ plan 自行决策，不要为它们调用 ask_user_question。`
   }
   return `需要用户拍板的类别：${style.categories.join('、')}。这些类别的决策必须先通过 ask_user_question 问过用户再写进 plan；其余类别由你 / plan 自行决策，不要问用户。这一约束仅限 plan 级决策类别，不覆盖 cd-approval 等强制工具策略，也不覆盖用户的显式要求。`
+}
+
+/** The one category list that means "explicitly nothing needs the user". */
+export const ASK_STYLE_NONE = 'none'
+
+/** Separators accepted in a configured category list. */
+const ASK_STYLE_SPLIT = /[、,，;；\n]/
+
+/**
+ * Parse a configured `askStyle` string into a session style.
+ *
+ * - `''` / whitespace → `undefined`: NOT configured. The caller keeps looking
+ *   (workspace → global) and asks the user once when both are empty.
+ * - `'none'` → an explicit, answered "check nothing": `categories: []`.
+ * - a list → the trimmed, de-duplicated categories.
+ *
+ * `undefined` is the only "not configured" signal, so an empty selection can
+ * never be confused with an absent setting.
+ */
+export function styleFromAskStyle(raw: string | undefined): DecisionStyle | undefined {
+  if (typeof raw !== 'string') return undefined
+  const text = raw.trim()
+  if (text === '') return undefined
+  if (text.toLowerCase() === ASK_STYLE_NONE) return { asked: true, answered: true, categories: [] }
+  const categories = [...new Set(
+    text.split(ASK_STYLE_SPLIT).map(part => part.trim()).filter(part => part !== ''),
+  )]
+  return { asked: true, answered: true, categories }
+}
+
+/**
+ * Encode one answer into the `askStyle` config value written to the GLOBAL
+ * layer after the one-time ask. `categories: []` is the explicit "check
+ * nothing" and encodes as `'none'` — never as `''`, which would mean "not
+ * configured" and make the next session ask all over again.
+ */
+export function askStyleFromCategories(categories: readonly string[]): string {
+  const cleaned = [...new Set(categories.map(category => category.trim()).filter(category => category !== ''))]
+  return cleaned.length === 0 ? ASK_STYLE_NONE : cleaned.join('、')
 }
