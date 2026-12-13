@@ -1,6 +1,6 @@
 {
   "name": "@aiwayds/dsh-orchestrator",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "description": "DSH plugin: agy-style planner → executor → review loop as loop-layer role switching, activated from the model picker or /orchestrator on.",
   "type": "module",
   "main": "./lib/index.js",
@@ -25,7 +25,7 @@
   },
   "author": "fliu56",
   "engines": {
-    "node": ">=22.19.0"
+    "node": "^24.22.3 || >=26.13.1"
   },
   "exports": {
     ".": {
@@ -56,16 +56,17 @@
     "pretest": "pnpm build"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "^4.0.4",
+    "@deepseek-ai/cordis": "~4.2.0",
     "@deepseek-ai/cosmokit": "^1.9.0",
-    "@deepseek-ai/dsh-agent": "^0.2.2-rc.5",
-    "@deepseek-ai/dsh-commands": "^0.2.2-rc.5",
-    "@deepseek-ai/dsh-llm": "^0.2.2-rc.5",
-    "@deepseek-ai/dsh-session": "^0.2.2-rc.5",
-    "@deepseek-ai/dsh-session-projection": "^0.2.2-rc.5",
-    "@deepseek-ai/dsh-system-prompt": "^0.2.2-rc.5",
-    "@deepseek-ai/dsh-tools": "^0.2.2-rc.5",
-    "@deepseek-ai/schemastery": "^3.18.4"
+    "@deepseek-ai/dsh-agent": ">=0.3.0-rc.1 <0.4.0",
+    "@deepseek-ai/dsh-commands": ">=0.3.0-rc.1 <0.4.0",
+    "@deepseek-ai/dsh-llm": ">=0.3.0-rc.1 <0.4.0",
+    "@deepseek-ai/dsh-session": ">=0.3.0-rc.1 <0.4.0",
+    "@deepseek-ai/dsh-session-projection": ">=0.3.0-rc.1 <0.4.0",
+    "@deepseek-ai/dsh-session-store": ">=0.3.0-rc.1 <0.4.0",
+    "@deepseek-ai/dsh-system-prompt": ">=0.3.0-rc.1 <0.4.0",
+    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.1 <0.4.0",
+    "@deepseek-ai/schemastery": "^3.20.0"
   },
   "dependencies": {
     "@aiwayds/dsh-jev-core": "^0.2.0",
@@ -75,13 +76,16 @@
     "@deepseek-ai/cordis": {
       "optional": true
     },
-    "@deepseek-ai/dsh-llm": {
-      "optional": true
-    },
-    "@deepseek-ai/schemastery": {
+    "@deepseek-ai/cosmokit": {
       "optional": true
     },
     "@deepseek-ai/dsh-agent": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-commands": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-llm": {
       "optional": true
     },
     "@deepseek-ai/dsh-session": {
@@ -90,34 +94,45 @@
     "@deepseek-ai/dsh-session-projection": {
       "optional": true
     },
+    "@deepseek-ai/dsh-session-store": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-settings": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-skill": {
+      "optional": true
+    },
     "@deepseek-ai/dsh-system-prompt": {
       "optional": true
     },
     "@deepseek-ai/dsh-tools": {
       "optional": true
     },
-    "@deepseek-ai/dsh-commands": {
-      "optional": true
-    },
-    "@deepseek-ai/dsh-settings": {
-      "optional": true
-    },
     "@deepseek-ai/dsh-user-questions": {
-      "optional": true
-    },
-    "@deepseek-ai/dsh-skill": {
       "optional": true
     },
     "@deepseek-ai/dsh-working-directory": {
       "optional": true
     },
-    "@deepseek-ai/cosmokit": {
+    "@deepseek-ai/schemastery": {
       "optional": true
     }
   },
   "devDependencies": {
-    "@types/node": "^26.6.11",
-    "typescript": "^5.9.2"
+    "@deepseek-ai/cordis": "4.2.0",
+    "@deepseek-ai/dsh-agent": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-commands": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-llm": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-session": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-session-data-persisted": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-session-projection": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-session-store": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-system-prompt": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-tools": "0.3.0-rc.1",
+    "@deepseek-ai/schemastery": "3.20.0",
+    "@types/node": "^24.0.0",
+    "typescript": "~5.9.0"
   },
   "dsh": {
     "bundle": {

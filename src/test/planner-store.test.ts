@@ -13,7 +13,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, sym
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { HANDOFF, ROUTE } from '../index.js'
-import { makeFakeAgent, mountRealSessionOrchestrator } from './harness.js'
+import { makeFakeAgent, mountRealSessionOrchestrator, createSession } from './harness.js'
 import {
   SESSION_DIR_MAX_CHARS,
   nextPlanSeq,
@@ -47,7 +47,7 @@ async function mountWithWorkspace(cwd: string, services: Parameters<typeof mount
 
 /** A real session + fake agent running the virtual route (same as activateReal). */
 async function activate(env: Env, id: string) {
-  const session = env.ctx.sessions.create(id as never)
+  const session = await createSession(env, id)
   const agent = makeFakeAgent(session, { provider: 'zai', model: 'glm-5.4' })
   env.agents.set(session.header.id, agent)
   agent.model.select({ provider: ROUTE, model: 'orchestrator' })

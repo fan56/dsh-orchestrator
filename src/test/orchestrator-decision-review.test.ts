@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { ROUTE } from '../index.js'
 import type Orchestrator from '../index.js'
-import { makeFakeAgent, mountRealSessionOrchestrator } from './harness.js'
+import { makeFakeAgent, mountRealSessionOrchestrator, createSession } from './harness.js'
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
@@ -73,7 +73,7 @@ async function activateReal(
   id: string,
   initial = { provider: 'zai', model: 'glm-5.4' },
 ) {
-  const session = env.ctx.sessions.create(id as never)
+  const session = await createSession(env, id)
   const agent = makeFakeAgent(session, initial)
   env.agents.set(session.header.id, agent)
   agent.model.select({ provider: ROUTE, model: 'orchestrator' })

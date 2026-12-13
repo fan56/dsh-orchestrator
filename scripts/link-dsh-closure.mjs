@@ -5,7 +5,7 @@
  * Why this exists: this repo (a dsh plugin) is a package that runs *inside* the installed
  * dsh CLI, and its source imports the `@deepseek-ai/*` packages (cordis,
  * dsh-settings, dsh-commands, schemastery, …). package.json pins those as
- * devDependencies at the exact versions the target host (0.2.2-rc.5, the peerDependencies pin)
+ * devDependencies at the exact versions the target host (0.3.0-rc.1, the peerDependencies floor)
  * ships, so a plain install gives a working type/test baseline — but npm
  * registry copies are still a proxy for the real thing. This script re-points
  * every `@deepseek-ai/*` entry at the *dsh closure* —

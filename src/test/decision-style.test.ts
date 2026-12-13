@@ -12,7 +12,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import Orchestrator, { HANDOFF, ROUTE } from '../index.js'
-import { makeFakeAgent, makeRawConfig, mountRealSessionOrchestrator } from './harness.js'
+import { makeFakeAgent, makeRawConfig, mountRealSessionOrchestrator, createSession } from './harness.js'
 import type { AskUserQuestionAnswerItem } from '@deepseek-ai/dsh-user-questions'
 import {
   askStyleFromCategories,
@@ -77,7 +77,7 @@ function makeHangingAskStub() {
 }
 
 async function activate(env: Env, id: string) {
-  const session = env.ctx.sessions.create(id as never)
+  const session = await createSession(env, id)
   const agent = makeFakeAgent(session, { provider: 'zai', model: 'glm-5.4' })
   env.agents.set(session.header.id, agent)
   agent.model.select({ provider: ROUTE, model: 'orchestrator' })

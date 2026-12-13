@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { ROUTE } from '../index.js'
-import { makeFakeAgent, mountRealSessionOrchestrator } from './harness.js'
+import { makeFakeAgent, mountRealSessionOrchestrator, createSession } from './harness.js'
 
 function userMsg(text: string, kind: 'user' | 'steering' | 'goal' = 'user') {
   return {
@@ -47,7 +47,7 @@ async function runPreExecute(
 test('cache-invariance: step 1 pre-activation and step 2 post-activation share byte-identical system prompt', async () => {
   const env = await mountRealSessionOrchestrator()
   try {
-    const session = env.ctx.sessions.create('s-cache-step1' as never)
+    const session = await createSession(env, 's-cache-step1')
     const agent = makeFakeAgent(session, { provider: ROUTE, model: 'orchestrator' })
     env.agents.set(session.header.id, agent)
 
@@ -88,7 +88,7 @@ test('cache-invariance: full lifecycle keeps system prompt byte-identical across
   )) as typeof fetch
 
   try {
-    const session = env.ctx.sessions.create('s-cache-lifecycle' as never)
+    const session = await createSession(env, 's-cache-lifecycle')
     const agent = makeFakeAgent(session, { provider: 'zai', model: 'glm-5.4' })
     env.agents.set(session.header.id, agent)
     agent.model.select({ provider: ROUTE, model: 'orchestrator' })
@@ -161,7 +161,7 @@ test('cache-invariance: progress and tool-failures transitions fire synchronousl
   for (const mode of ['progress', 'tool-failures'] as const) {
     const env = await mountRealSessionOrchestrator({ executorStepCap: 3, toolFailThreshold: 2 })
     try {
-      const session = env.ctx.sessions.create(`s-sync-${mode}` as never)
+      const session = await createSession(env, `s-sync-${mode}`)
       const agent = makeFakeAgent(session, { provider: 'zai', model: 'glm-5.4' })
       env.agents.set(session.header.id, agent)
       agent.model.select({ provider: ROUTE, model: 'orchestrator' })
@@ -209,7 +209,7 @@ test('cache-invariance: progress and tool-failures transitions fire synchronousl
 test('cache-invariance: user interruption of executor enforces planner role and injects interrupted notice immediately', async () => {
   const env = await mountRealSessionOrchestrator()
   try {
-    const session = env.ctx.sessions.create('s-user-interrupt' as never)
+    const session = await createSession(env, 's-user-interrupt')
     const agent = makeFakeAgent(session, { provider: 'zai', model: 'glm-5.4' })
     env.agents.set(session.header.id, agent)
     agent.model.select({ provider: ROUTE, model: 'orchestrator' })
@@ -238,7 +238,7 @@ test('cache-invariance: user interruption of executor enforces planner role and 
 test('cache-invariance: steady steps emit zero orchestrator notices', async () => {
   const env = await mountRealSessionOrchestrator()
   try {
-    const session = env.ctx.sessions.create('s-steady-zero' as never)
+    const session = await createSession(env, 's-steady-zero')
     const agent = makeFakeAgent(session, { provider: 'zai', model: 'glm-5.4' })
     env.agents.set(session.header.id, agent)
     agent.model.select({ provider: ROUTE, model: 'orchestrator' })
@@ -263,7 +263,7 @@ test('cache-invariance: steady steps emit zero orchestrator notices', async () =
 test('cache-invariance: multi-line notices carry a single-line bounded summary', async () => {
   const env = await mountRealSessionOrchestrator()
   try {
-    const session = env.ctx.sessions.create('s-summary-short' as never)
+    const session = await createSession(env, 's-summary-short')
     const agent = makeFakeAgent(session, { provider: 'zai', model: 'glm-5.4' })
     env.agents.set(session.header.id, agent)
     agent.model.select({ provider: ROUTE, model: 'orchestrator' })
@@ -284,7 +284,7 @@ test('cache-invariance: multi-line notices carry a single-line bounded summary',
 test('cache-invariance: executorStepCap=0 disables step-count progress interrupts while keeping tool-failure handback', async () => {
   const env = await mountRealSessionOrchestrator({ executorStepCap: 0, toolFailThreshold: 2 })
   try {
-    const session = env.ctx.sessions.create('s-stepcap-zero' as never)
+    const session = await createSession(env, 's-stepcap-zero')
     const agent = makeFakeAgent(session, { provider: 'zai', model: 'glm-5.4' })
     env.agents.set(session.header.id, agent)
     agent.model.select({ provider: ROUTE, model: 'orchestrator' })

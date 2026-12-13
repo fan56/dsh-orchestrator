@@ -8,7 +8,16 @@
  * the `export` keywords and takes its imports from the modules it uses.
  */
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
+// dsh 0.3.0 seam: `@deepseek-ai/dsh-session` is types/guards only. The store
+// plugin (`ctx.sessions`) is `@deepseek-ai/dsh-session-store`, the abstract
+// `ctx.sessionData` service it prepares sessions over is provided by
+// `@deepseek-ai/dsh-session-data-persisted`, and `sessions.create(id)` became
+// `sessionData.create(id, meta)` → `sessions.prepare(data, { mode })` →
+// `enter` → `announce` (the same steps the host's agent loop takes).
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import PersistedSessionData from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { Config } from '../config.js'
 import Orchestrator, { ROUTE } from '../index.js'
@@ -51,10 +60,17 @@ export async function mountRealSessionOrchestrator(
   let openTurnStartSeq: number | null = null
   const agents = new Map<string, unknown>()
   const tools = new Map<string, { execute: (args: unknown, exec: unknown) => Promise<unknown> }>()
-  /** Registration-time `when` predicates, keyed by tool name (off-cleanup gate tests). */
+  /**
+   * Per-Agent tool visibility, keyed by tool name (off-cleanup gate tests).
+   * dsh 0.3.0 removed the registration-time `when` predicate: the plugin now
+   * includes an `AgentToolRegistry` and calls `set(agent, names)`, so the
+   * answer for one agent is `registry.get(name, agent)`. The callable keeps the
+   * old `({ agent }) => boolean` shape so gate tests read the same.
+   */
   const toolWhen = new Map<string, (context: { agent: unknown, modelSelection: unknown }) => boolean>()
   const commands = new Map<string, (inv: { agent: unknown, rawInput: string, signal?: AbortSignal }) => Promise<unknown>>()
   const sessionsFiber = ctx.plugin(SessionStore)
+  const dataFiber = ctx.plugin(PersistedSessionData)
   const projFiber = ctx.plugin(SessionProjectionRegistry)
   // Capture the registered prompt sections so a test can render the exact text
   // a step would run with — the host assembles them once, before `pre-step`.
@@ -67,9 +83,20 @@ export async function mountRealSessionOrchestrator(
     },
   } as never)
   ctx.provide('tools', {
-    register: (tool: { name: string, execute: (args: unknown, exec: unknown) => Promise<unknown> }, options?: { when?: (context: { agent: unknown, modelSelection: unknown }) => boolean }) => {
+    register: (tool: { name: string, execute: (args: unknown, exec: unknown) => Promise<unknown> }) => {
       tools.set(tool.name, tool)
-      if (options?.when !== undefined) toolWhen.set(tool.name, options.when)
+    },
+    // dsh 0.3.0 per-Agent seam: an `AgentToolRegistry` exposes each tool to an
+    // Agent only after `set(agent, names)`; `get(name, agent)` is that answer.
+    // The definitions stay reachable unconditionally (as the unscoped view lists
+    // them), so tests call the bodies exactly as before; only the gate reads
+    // the per-Agent set.
+    include: (registry: { get: (name: string, scope?: unknown) => unknown, getAll: (scope?: unknown) => readonly { name: string, execute: (args: unknown, exec: unknown) => Promise<unknown> }[] }) => {
+      for (const tool of registry.getAll()) {
+        tools.set(tool.name, tool)
+        toolWhen.set(tool.name, (context) => registry.get(tool.name, context.agent) !== undefined)
+      }
+      return () => {}
     },
     guard: () => {},
   } as never)
@@ -80,6 +107,7 @@ export async function mountRealSessionOrchestrator(
   } as never)
   ctx.provide('agents', {
     get: (id: string) => agents.get(id),
+    list: () => [...agents.values()],
     turnBoundaryOf: () => ({ openTurnStartSeq }),
   } as never)
   ctx.provide('commands', {
@@ -96,6 +124,7 @@ export async function mountRealSessionOrchestrator(
     executor: { provider: 'opencode', model: 'hy4-flash', effort: 'high' },
     ...overrides,
   }))
+  await dataFiber.await()
   await sessionsFiber.await()
   await projFiber.await()
   await orcFiber.await()
@@ -117,8 +146,24 @@ export async function mountRealSessionOrchestrator(
       await orcFiber.dispose()
       await projFiber.dispose()
       await sessionsFiber.dispose()
+      await dataFiber.dispose()
     },
   }
+}
+
+/**
+ * A real, live, top-level session in the mounted store — the 0.3.0 form of the
+ * old `sessions.create(id)`: data first, then a store-owned Session, entered
+ * and announced (appends are refused until the announcement completes). Like
+ * the old call it records no `cwd`, so the workspace config layer stays
+ * covered by its own tests rather than by the process cwd.
+ */
+export async function createSession(env: Pick<Awaited<ReturnType<typeof mountRealSessionOrchestrator>>, 'ctx'>, id: string): Promise<Session> {
+  const data = await env.ctx.sessionData.create(SessionId(id))
+  const session = env.ctx.sessions.prepare(data, { mode: 'create' })
+  env.ctx.sessions.enter(session)
+  env.ctx.sessions.announce(session)
+  return session
 }
 
 export function makeFakeAgent(session: { header: { id: string }, append: (type: string, data: unknown) => unknown }, initial: { provider: string, model: string, reasoningEffort?: string }) {

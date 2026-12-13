@@ -27,10 +27,15 @@ import type {
   UserMessage,
 } from '@deepseek-ai/dsh-llm'
 import type { Agent, ModelSelection, PreStepDecision } from '@deepseek-ai/dsh-agent'
-import { appendPluginRecord } from '@deepseek-ai/dsh-session'
 import type { Session } from '@deepseek-ai/dsh-session'
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
+// dsh 0.3.0 split the store out of `@deepseek-ai/dsh-session`: that package is
+// now types/guards only, and the `Session` class plus `appendPluginRecord`
+// (the plugin-record seam the role records are written through) live in
+// `@deepseek-ai/dsh-session-store` — the plugin that provides `ctx.sessions`.
+import { appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session-store'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import type { CommandDefinitionId } from '@deepseek-ai/dsh-commands'
 import { COMBO_PREFIX, Config, DEFAULT_COMBO } from './config.js'
 import type { Config as OrchestratorConfig } from './config.js'
@@ -47,7 +52,7 @@ import type { GoalActivation, GoalPhase } from '@deepseek-ai/dsh-goal'
 import { executorDenialReason, plannerDenialReason } from './policy.js'
 import type { PlannerToolContext } from './policy.js'
 import { openPlannerPlanDir, planFileName, reviewFileName, writePlannerArtifact } from './planner-store.js'
-import { gitInspectTool } from './git-inspect.js'
+import { GIT_INSPECT, gitInspectTool } from './git-inspect.js'
 import type { AskUserQuestionAnswerItem, AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
 import type {} from '@deepseek-ai/dsh-skill'
 import type {} from '@deepseek-ai/dsh-working-directory'
@@ -103,6 +108,11 @@ import type { ContextFormed } from '@deepseek-ai/dsh-llm'
 export const name = 'dsh-orchestrator'
 export const ROUTE = 'dsh-orchestrator'
 export const HANDOFF = 'orchestrator_handoff'
+/**
+ * The planner's tools, as one set: the per-Agent registry adds or withdraws
+ * both together, so a step never sees one without the other.
+ */
+const PLANNER_TOOL_NAMES: readonly string[] = [HANDOFF, GIT_INSPECT]
 
 /** Built-in planner skills injected on the planner's first pass (plan-less). */
 const BUILTIN_PLANNER_SKILLS = ['grill-me', 'grill-with-docs', 'grilling', 'domain-modeling', 'wayfinder'] as const
@@ -656,6 +666,15 @@ export default class Orchestrator extends Service {
   /** Serves every request of the virtual route; owns the session → role table. */
   private readonly adapter: OrchestratorAdapter
   private handle: ProjectionHandle<RoleUnitState> | undefined
+  /**
+   * The planner's two tools (`orchestrator_handoff`, `git_inspect`), added per
+   * Agent through `set(agent, names)`. dsh 0.3.0 removed the registration-time
+   * `when` predicate from `ctx.tools.register()` in favour of this seam: a
+   * provider registers its tools in an `AgentToolRegistry`, includes it in
+   * `ctx.tools`, and calls `set()` whenever the inputs of its visibility rule
+   * change — the rule itself is unchanged ({@link plannerToolVisible}).
+   */
+  private readonly plannerToolRegistry = new AgentToolRegistry()
   /** False until the boot restore has settled; no snapshot writes before then. */
   private restoreSettled = false
   /** `/orchestrator on` issued during an open turn: activate at the next accepted pre-step. */
@@ -1284,6 +1303,10 @@ export default class Orchestrator extends Service {
     ctx.on('agent/created', ({ agent }) => {
       try {
         if (depthOf(agent.session) !== 0) return undefined
+        // The agent's registry set is empty until the first sync: a session on
+        // the virtual route (the desktop default) must see the planner tools
+        // from its first step, before any role record exists.
+        this.syncPlannerTools(agent)
         // A restarted session the user closed must not be re-opened by a
         // legacy-effort rewrite: `ensureVirtual` appends a ROUTE selection,
         // which `atSelectionChanged` would otherwise treat as a toggle check.
@@ -1350,6 +1373,16 @@ export default class Orchestrator extends Service {
     // trip the session's reenter guard — defer to a microtask.
     ctx.on('session/event', (session, event) => {
       if (depthOf(session) !== 0) return
+      // A role record changes the role arm of the planner tool gate. The
+      // projection has already folded this event (the sessionData drive runs
+      // prepended), so `state()` here is the post-record role; the step that
+      // follows captures its tools after this, so the gate lands in time.
+      // A plugin record sits outside `SessionEventMap`, so the typed read is
+      // `pluginRecordOf` (the same reader the projection uses on restore).
+      if (pluginRecordOf(event)?.type === ROLE_RECORD) {
+        const agent = ctx.agents.get(session.header.id)
+        if (agent !== undefined) this.syncPlannerTools(agent)
+      }
       // A real user message (including a late answer) wins over a pending
       // Stop-recovery marker: it is a fresh intent, not a continuation.
       if (event.type === 'user/message') {
@@ -1427,6 +1460,9 @@ export default class Orchestrator extends Service {
         try {
           const agent = ctx.agents.get(session.header.id)
           this.atSelectionChanged(session, agent, selection, previous)
+          // The route arm of the tool gate: after the selection (and any
+          // activation or off it triggered) the planner tools follow it.
+          if (agent !== undefined) this.syncPlannerTools(agent)
         } catch (error: unknown) {
           this.recordFailure(session, 'selection-change', error)
         }
@@ -1809,7 +1845,7 @@ export default class Orchestrator extends Service {
       } catch { /* a malformed reply body must never break the session stream */ }
     })
 
-    ctx.tools.register(defineTool({
+    ctx.effect(() => this.plannerToolRegistry.register(defineTool({
       name: HANDOFF,
       description: HANDOFF_DESCRIPTION,
       parameters: {
@@ -1903,21 +1939,18 @@ export default class Orchestrator extends Service {
         this.persistHandoffStore(agent.session, event, state.lastStepText)
         return { reviewRound: event.reviewRound, truncated }
       },
-    }), {
-      when: ({ agent, modelSelection }) => depthOf(agent.session) === 0 && (
-        this.state(agent.session).role === 'planner'
-        || modelSelection.provider === ROUTE
-        || this.pendingActivate.has(agent.session)
-      ),
-    })
+    })))
+    ctx.effect(() => this.plannerToolRegistry.register(gitInspectTool), 'dsh-orchestrator: git_inspect tool')
 
-    ctx.tools.register(gitInspectTool, {
-      when: ({ agent, modelSelection }) => depthOf(agent.session) === 0 && (
-        this.state(agent.session).role === 'planner'
-        || modelSelection.provider === ROUTE
-        || this.pendingActivate.has(agent.session)
-      ),
-    })
+    // dsh 0.3.0 tool seam: both tools live in one `AgentToolRegistry` that the
+    // scope inherits, so an Agent sees a tool only after `set()` adds it. The
+    // old registration-time `when` predicate is now `plannerToolVisible()`,
+    // evaluated by `syncPlannerTools()` whenever one of its inputs changes
+    // (agent creation, a `model/selection` append, a role record, a queued
+    // activation). The unscoped view still lists both names, so restrictions
+    // and `toolOrder` can name them before any Agent sees one.
+    ctx.tools.include(this.plannerToolRegistry)
+    for (const agent of ctx.agents.list()) this.syncPlannerTools(agent)
 
     ctx.llm.registerAdapter([ROUTE], this.adapter)
 
@@ -2401,6 +2434,34 @@ export default class Orchestrator extends Service {
     const event = roleEvent(this.state(session), role, reason, patch)
     appendPluginRecord(session, ROLE_RECORD, event)
     return event
+  }
+
+  /**
+   * Whether the planner's tools are visible to `agent`'s next step. This is
+   * the former `when` predicate of `ctx.tools.register()`, unchanged: the
+   * loop is active as planner, the virtual route is selected (the toggle just
+   * landed and activation follows), or `/orchestrator on` is queued — and
+   * only for a top-level session (a subagent never drives the loop). The
+   * executor role alone does not hide them: the virtual route stays selected
+   * through the executor phase, so the route arm still admits both (as the
+   * 1.4.1 `when` did) and `orchestrator_handoff` refuses in its own body.
+   */
+  private plannerToolVisible(agent: Agent): boolean {
+    const session = agent.session
+    if (depthOf(session) !== 0) return false
+    return this.state(session).role === 'planner'
+      || agent.model.current()?.provider === ROUTE
+      || this.pendingActivate.has(session)
+  }
+
+  /**
+   * Re-evaluate {@link plannerToolVisible} for one Agent and add or withdraw
+   * the planner's tools accordingly (the dsh 0.3.0 per-Agent tool seam).
+   * `set()` throws on a name the registry does not hold, so a registration
+   * that failed to load would surface here instead of hiding silently.
+   */
+  private syncPlannerTools(agent: Agent): void {
+    this.plannerToolRegistry.set(agent, this.plannerToolVisible(agent) ? PLANNER_TOOL_NAMES : [])
   }
 
   /**

@@ -13,7 +13,7 @@ import { ROUTE } from '../index.js'
 import { ASK_RECORD, ROLE_RECORD } from '../types.js'
 import type { RoleEvent, RoleUnitState } from '../types.js'
 import { roleProjectionDefinition } from '../projection.js'
-import { makeFakeAgent, mountRealSessionOrchestrator } from './harness.js'
+import { makeFakeAgent, mountRealSessionOrchestrator, createSession } from './harness.js'
 
 const userMsg = (text: string, kind = 'user', id?: string) => ({
   ...(id === undefined ? {} : { id }),
@@ -24,7 +24,7 @@ const userMsg = (text: string, kind = 'user', id?: string) => ({
 type Env = Awaited<ReturnType<typeof mountRealSessionOrchestrator>>
 
 async function activate(env: Env, id: string) {
-  const session = env.ctx.sessions.create(id as never)
+  const session = await createSession(env, id)
   const agent = makeFakeAgent(session, { provider: ROUTE, model: 'orchestrator' })
   env.agents.set(session.header.id, agent)
   agent.model.select({ provider: ROUTE, model: 'orchestrator' })

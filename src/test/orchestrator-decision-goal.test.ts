@@ -2,7 +2,7 @@ import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { ROUTE } from '../index.js'
 import type Orchestrator from '../index.js'
-import { makeFakeAgent, mountRealSessionOrchestrator } from './harness.js'
+import { makeFakeAgent, mountRealSessionOrchestrator, createSession } from './harness.js'
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
@@ -64,7 +64,7 @@ const userMsg = (text: string, id = 'm-1', kind = 'user') => ({
 
 async function activated(overrides: Record<string, unknown> = {}, id = 's-goal') {
   const env = await mountRealSessionOrchestrator(overrides)
-  const session = env.ctx.sessions.create(id as never)
+  const session = await createSession(env, id)
   const agent = makeFakeAgent(session, { provider: 'zai', model: 'glm-5.4' })
   env.agents.set(session.header.id, agent)
   agent.model.select({ provider: ROUTE, model: 'orchestrator' })

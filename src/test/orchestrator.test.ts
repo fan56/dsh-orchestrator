@@ -1,8 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore from '@deepseek-ai/dsh-session'
-import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { Config } from '../config.js'
 import { comboValues } from '../workspace.js'
 import Orchestrator, {
@@ -14,7 +12,7 @@ import Orchestrator, {
   describeOrchestratorError,
 } from '../index.js'
 import { roleDataOf, roleProjectionDefinition } from '../projection.js'
-import { makeConfig, makeFakeAgent, makeRawConfig, mountRealSessionOrchestrator } from './harness.js'
+import { makeConfig, makeFakeAgent, makeRawConfig, mountRealSessionOrchestrator, createSession } from './harness.js'
 
 async function mountOrchestrator(options: {
   resolveModelInfo?: (provider: string, model: string) => Promise<unknown>
@@ -55,6 +53,12 @@ async function mountOrchestrator(options: {
     register: (tool: { name: string, execute: (args: unknown, exec: unknown) => Promise<unknown> }) => {
       tools.set(tool.name, tool)
     },
+    // dsh 0.3.0: the plugin's per-Agent `AgentToolRegistry` reaches the host
+    // through `include()`; its unscoped entries are the tools under test.
+    include: (registry: { getAll: () => readonly { name: string, execute: (args: unknown, exec: unknown) => Promise<unknown> }[] }) => {
+      for (const tool of registry.getAll()) tools.set(tool.name, tool)
+      return () => {}
+    },
     guard: (fn: (exec: unknown) => unknown) => { guards.push(fn) },
   } as never)
   ctx.provide('llm', {
@@ -82,6 +86,7 @@ async function mountOrchestrator(options: {
   } as never)
   ctx.provide('agents', {
     get: (id: string) => agents.get(id),
+    list: () => [...agents.values()],
     turnBoundaryOf: () => ({ openTurnStartSeq: null }),
   } as never)
   ctx.provide('commands', {
@@ -275,7 +280,7 @@ test('user-turn pre-step defers ROLE_RECORD until user/message lands while keepi
     getSectionOrder: () => 100,
     section: (def: { text: (context: { agent?: { session: unknown } }) => string }) => { sectionFn = def.text },
   } as never)
-  ctx.provide('tools', { register: () => {}, guard: () => {} } as never)
+  ctx.provide('tools', { register: () => {}, include: () => () => {}, guard: () => {} } as never)
   ctx.provide('llm', {
     registerAdapter: () => {},
     resolveModelInfo: async () => ({}),
@@ -283,6 +288,7 @@ test('user-turn pre-step defers ROLE_RECORD until user/message lands while keepi
   } as never)
   ctx.provide('agents', {
     get: () => undefined,
+    list: () => [],
     turnBoundaryOf: () => ({ openTurnStartSeq: null }),
   } as never)
   ctx.provide('commands', { register: () => {} } as never)
@@ -328,7 +334,7 @@ test('user-turn pre-step defers ROLE_RECORD until user/message lands while keepi
 test('selecting the planner/restore model exits orchestrator and stays off on the next user input', async () => {
   const env = await mountRealSessionOrchestrator()
   try {
-    const session = env.ctx.sessions.create('s-exit-planner' as never)
+    const session = await createSession(env, 's-exit-planner')
     const planner = { provider: 'zai', model: 'glm-5.4' }
     const agent = makeFakeAgent(session, planner)
     env.agents.set(session.header.id, agent)
@@ -365,7 +371,7 @@ test('selecting the planner/restore model exits orchestrator and stays off on th
 test('mid-turn switch to planner model queues off and closes at turn-stopping without re-entering on next turn', async () => {
   const env = await mountRealSessionOrchestrator()
   try {
-    const session = env.ctx.sessions.create('s-midturn-exit' as never)
+    const session = await createSession(env, 's-midturn-exit')
     const planner = { provider: 'zai', model: 'glm-5.4' }
     const agent = makeFakeAgent(session, planner)
     env.agents.set(session.header.id, agent)
@@ -408,7 +414,7 @@ test('mid-turn switch to planner model queues off and closes at turn-stopping wi
 test('a planner turn without a plan closes with a direct done record carrying the reply as the summary', async () => {
   const env = await mountRealSessionOrchestrator()
   try {
-    const session = env.ctx.sessions.create('s-direct-answer' as never)
+    const session = await createSession(env, 's-direct-answer')
     const agent = makeFakeAgent(session, { provider: 'zai', model: 'glm-5.4' })
     env.agents.set(session.header.id, agent)
     agent.model.select({ provider: ROUTE, model: 'orchestrator' })
@@ -454,7 +460,7 @@ test('a planner turn without a plan closes with a direct done record carrying th
 test('pre-step exits instead of re-anchoring when restore is non-null and current is planner', async () => {
   const env = await mountRealSessionOrchestrator()
   try {
-    const session = env.ctx.sessions.create('s-prestep-exit' as never)
+    const session = await createSession(env, 's-prestep-exit')
     const planner = { provider: 'zai', model: 'glm-5.4' }
     const agent = makeFakeAgent(session, planner)
 
@@ -775,7 +781,7 @@ function roleRecordsOf(session: { eventAt: (seq: never) => unknown }): Array<{ s
 }
 
 async function activateReal(env: Awaited<ReturnType<typeof mountRealSessionOrchestrator>>, id: string, initial = { provider: 'zai', model: 'glm-5.4' }) {
-  const session = env.ctx.sessions.create(id as never)
+  const session = await createSession(env, id)
   const agent = makeFakeAgent(session, initial)
   env.agents.set(session.header.id, agent)
   agent.model.select({ provider: ROUTE, model: 'orchestrator' })
@@ -804,7 +810,7 @@ const GLM_COMBO = {
 test('bare /orchestrator on activates the default combo; orchestrator-orchestrator is rejected', async () => {
   const env = await mountRealSessionOrchestrator({ combos: { glm: GLM_COMBO } })
   try {
-    const session = env.ctx.sessions.create('s-bare-on' as never)
+    const session = await createSession(env, 's-bare-on')
     const agent = makeFakeAgent(session, { provider: 'zai', model: 'glm-5.4' })
     env.agents.set(session.header.id, agent)
     const cmd = env.commands.get('orchestrator')
@@ -880,7 +886,7 @@ test('listModels filters reserved, invalid and unusable combos', async () => {
 test('switching combos while active keeps the record count and restore, including mid-turn', async () => {
   const env = await mountRealSessionOrchestrator({ combos: { glm: GLM_COMBO } })
   try {
-    const session = env.ctx.sessions.create('s-mid-switch' as never)
+    const session = await createSession(env, 's-mid-switch')
     const agent = makeFakeAgent(session, { provider: 'zai', model: 'glm-5.4' })
     env.agents.set(session.header.id, agent)
     const cmd = env.commands.get('orchestrator')
@@ -913,7 +919,7 @@ test('switching combos while active keeps the record count and restore, includin
 test('a mid-turn combo switch followed by a real model switch does not resurrect the loop', async () => {
   const env = await mountRealSessionOrchestrator({ combos: { glm: GLM_COMBO } })
   try {
-    const session = env.ctx.sessions.create('s-combo-off-race' as never)
+    const session = await createSession(env, 's-combo-off-race')
     const planner = { provider: 'zai', model: 'glm-5.4' }
     const agent = makeFakeAgent(session, planner)
     env.agents.set(session.header.id, agent)
@@ -944,7 +950,7 @@ test('a mid-turn combo switch followed by a real model switch does not resurrect
 test('switching back to the active combo mid-turn cancels the queued switch', async () => {
   const env = await mountRealSessionOrchestrator({ combos: { glm: GLM_COMBO } })
   try {
-    const session = env.ctx.sessions.create('s-combo-back' as never)
+    const session = await createSession(env, 's-combo-back')
     const agent = makeFakeAgent(session, { provider: 'zai', model: 'glm-5.4' })
     env.agents.set(session.header.id, agent)
     const cmd = env.commands.get('orchestrator')
@@ -974,7 +980,7 @@ test('switching back to the active combo mid-turn cancels the queued switch', as
 test('a restarted session keeps its virtual combo instead of falling back silently', async () => {
   const env = await mountRealSessionOrchestrator({ combos: { glm: GLM_COMBO } })
   try {
-    const session = env.ctx.sessions.create('s-restart' as never)
+    const session = await createSession(env, 's-restart')
     // A fresh plugin instance has no in-memory combo record; the session log
     // still carries the named virtual selection.
     const agent = makeFakeAgent(session, { provider: ROUTE, model: 'orchestrator-glm' })
@@ -998,7 +1004,7 @@ test('a restarted session keeps its virtual combo instead of falling back silent
 test('B1: a mid-turn combo switch is applied at turn-stopping while the turn is still open', async () => {
   const env = await mountRealSessionOrchestrator({ combos: { glm: GLM_COMBO } })
   try {
-    const session = env.ctx.sessions.create('s-b1-mid-switch-stopping' as never)
+    const session = await createSession(env, 's-b1-mid-switch-stopping')
     const agent = makeFakeAgent(session, { provider: 'zai', model: 'glm-5.4' })
     env.agents.set(session.header.id, agent)
     const cmd = env.commands.get('orchestrator')
@@ -1030,7 +1036,7 @@ test('B1: a mid-turn combo switch is applied at turn-stopping while the turn is 
 test('B2: atStepStart routes the next user step with the combo switched during the turn', async () => {
   const env = await mountRealSessionOrchestrator({ combos: { glm: GLM_COMBO } })
   try {
-    const session = env.ctx.sessions.create('s-b2-route-after-switch' as never)
+    const session = await createSession(env, 's-b2-route-after-switch')
     const agent = makeFakeAgent(session, { provider: 'zai', model: 'glm-5.4' })
     env.agents.set(session.header.id, agent)
     const cmd = env.commands.get('orchestrator')
@@ -1065,7 +1071,7 @@ test('B2: atStepStart routes the next user step with the combo switched during t
 test('B3: values() prefers the live current selection over a stale lastSelection', async () => {
   const env = await mountRealSessionOrchestrator({ combos: { glm: GLM_COMBO } })
   try {
-    const session = env.ctx.sessions.create('s-b3-restart-current' as never)
+    const session = await createSession(env, 's-b3-restart-current')
     const agent = makeFakeAgent(session, { provider: 'zai', model: 'glm-5.4' })
     env.agents.set(session.header.id, agent)
     const cmd = env.commands.get('orchestrator')
@@ -1103,7 +1109,7 @@ test('B3: values() prefers the live current selection over a stale lastSelection
 test('off clears the combo so a later on re-activates cleanly', async () => {
   const env = await mountRealSessionOrchestrator({ combos: { glm: GLM_COMBO } })
   try {
-    const session = env.ctx.sessions.create('s-off-on' as never)
+    const session = await createSession(env, 's-off-on')
     const agent = makeFakeAgent(session, { provider: 'zai', model: 'glm-5.4' })
     env.agents.set(session.header.id, agent)
     const cmd = env.commands.get('orchestrator')
@@ -1172,7 +1178,7 @@ test('named combos: listModels, resolveModel and stream follow the selected comb
 test('/orchestrator on <combo> selects the named virtual model, status shows the combo, unknown names are listed', async () => {
   const env = await mountRealSessionOrchestrator({ combos: { glm: GLM_COMBO } })
   try {
-    const session = env.ctx.sessions.create('s-combo-cmd' as never)
+    const session = await createSession(env, 's-combo-cmd')
     const agent = makeFakeAgent(session, { provider: 'zai', model: 'glm-5.4' })
     env.agents.set(session.header.id, agent)
     const cmd = env.commands.get('orchestrator')
@@ -1339,7 +1345,7 @@ test('pendingUserRole: aborted turn clears the pending transition without writin
 test('deferForUser activation: user turn with no role records the deferred planner role and flushes with restore', async () => {
   const env = await mountRealSessionOrchestrator()
   try {
-    const session = env.ctx.sessions.create('s-defer-activate' as never)
+    const session = await createSession(env, 's-defer-activate')
     const realRoute = { provider: 'zai', model: 'glm-5.4' }
     const agent = makeFakeAgent(session, realRoute)
     env.agents.set(session.header.id, agent)
@@ -1379,7 +1385,7 @@ test('deferForUser activation: user turn with no role records the deferred plann
 test('atSelectionChanged: mid-turn virtual selection queues activation and selecting it again clears pendingOff', async () => {
   const env = await mountRealSessionOrchestrator()
   try {
-    const session = env.ctx.sessions.create('s-mid-activate' as never)
+    const session = await createSession(env, 's-mid-activate')
     const realRoute = { provider: 'zai', model: 'glm-5.4' }
     const agent = makeFakeAgent(session, realRoute)
     env.agents.set(session.header.id, agent)
@@ -1427,7 +1433,7 @@ test('atSelectionChanged: a non-virtual selection while inactive clears pendingA
   const env = await mountRealSessionOrchestrator()
   try {
     // 1) pendingActivate is cleared by a non-virtual selection while role is null.
-    const session = env.ctx.sessions.create('s-clear-activate' as never)
+    const session = await createSession(env, 's-clear-activate')
     const realRoute = { provider: 'zai', model: 'glm-5.4' }
     const agent = makeFakeAgent(session, realRoute)
     env.agents.set(session.header.id, agent)
@@ -1449,7 +1455,7 @@ test('atSelectionChanged: a non-virtual selection while inactive clears pendingA
 
     // 2) A legacy log (restore === null) with the real route in the selection
     // re-anchors the virtual route at pre-step rather than closing the loop.
-    const legacy = env.ctx.sessions.create('s-legacy' as never)
+    const legacy = await createSession(env, 's-legacy')
     const legacyAgent = makeFakeAgent(legacy, realRoute)
     env.agents.set(legacy.header.id, legacyAgent)
     // Activate through the virtual route so a planner record exists, then
@@ -2349,7 +2355,7 @@ test('/orchestrator off re-selects the real model the loop replaced', async () =
     // assertion for the planner route alone could not tell a real hand-back
     // from the `activate()` fallback.
     const replaced = { provider: 'zai', model: 'glm-4.6' }
-    const session = env.ctx.sessions.create('s-off-restore' as never)
+    const session = await createSession(env, 's-off-restore')
     const agent = makeFakeAgent(session, replaced)
     env.agents.set(session.header.id, agent)
     // A real host records the pre-activation model in `model/selection`; the
@@ -2404,7 +2410,7 @@ test('a fresh session on the virtual route still activates on its first message'
   const env = await mountRealSessionOrchestrator()
   try {
     // No role record yet: the desktop default model is the virtual route.
-    const session = env.ctx.sessions.create('s-fresh-virtual' as never)
+    const session = await createSession(env, 's-fresh-virtual')
     const agent = makeFakeAgent(session, { provider: ROUTE, model: 'orchestrator' })
     env.agents.set(session.header.id, agent)
     const preStep = env.listeners.get('agent/pre-step')?.[0]
