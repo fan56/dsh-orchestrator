@@ -1,15 +1,15 @@
 # CI and release
 
-Both pipelines live in `.github/workflows/` and run on `ubuntu-latest` with Node 22 and pnpm 10.
+Both pipelines live in `.github/workflows/` and run on `ubuntu-latest` with Node 24 (`^24.22.3 || >=26.13.1`) and pnpm 10.
 
 ## CI — [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)
 
 Runs on every push to `master` and every pull request:
 
 - install dependencies from the committed lockfile (`pnpm install --frozen-lockfile`);
-- install a DSH CLI into a scratch prefix, resolving the newest of the `latest` and `next` dist-tags (never `alpha`), with every `@deepseek-ai/*` range pinned to that version's own closure — if a publish wave is incomplete it falls back to the other tag;
+- install a DSH CLI into a scratch prefix, pinned to the explicit `SUPPORTED` host version constant (never floated across dist-tags), with every `@deepseek-ai/*` range pinned to that version's own closure;
 - link the peer `@deepseek-ai/*` packages to the installed host with `scripts/link-dsh-closure.mjs`;
-- `pnpm build && pnpm check` (tsc), then `pnpm test`;
+- `pnpm build && pnpm check` (tsc), then `pnpm test` (including `client-host-contract.test.ts` against the real linked host closure);
 - `scripts/smoke-boot.mjs`: boot a real DSH host against a scratch profile.
 
 `pnpm-lock.yaml` is committed and must be regenerated in the same commit as any `package.json` change — CI installs frozen and fails fast otherwise.
@@ -29,3 +29,14 @@ Triggered by pushing a `v*` tag. Only the upstream repository (`fan56/dsh-orches
 ## Development shortcuts
 
 `scripts/link-dsh-closure.mjs` links the peer `@deepseek-ai/*` packages to the installed dsh CLI's own closure, so a local checkout runs against the host you actually have.
+
+## Host upgrade checklist
+
+When bumping `SUPPORTED` in `.github/workflows/ci.yml` and `.github/workflows/release.yml` (and `peerDependencies` / `devDependencies` in `package.json`), **`tsc` + `smoke-boot.mjs` alone do not catch browser-bundle drift** (`client/index.js` is plain JS outside TypeScript and `smoke-boot.mjs` only boots the Node host without a UI plugin). Complete all checks below in the same PR:
+
+1. **Audit untyped browser surfaces in `client/index.js`**:
+   - every `remote.<ns>` entry in `inject` and every `remote.<ns>.<method>` call against the target host's `@deepseek-ai/dsh-api-remotes` mounts (`models.catalog` vs `session.modelCatalog`, etc.);
+   - every `ctx.remote.$on(...)` event against `API_REMOTE_FORWARDED_EVENTS`;
+   - every `ctx.slots.inject(...)` slot name and `configForms` / `uiConversation` contract.
+2. **Run tests against the target closure**: link the new `dsh` closure (`node scripts/link-dsh-closure.mjs`), then run `pnpm build && pnpm check && pnpm test` — confirm `src/test/client-host-contract.test.ts` runs and passes with zero skips.
+3. **Real UI acceptance before tagging**: open the plugin configuration page in the target Desktop/Web build at least once and confirm the Planner/Executor Provider and Model pickers populate without `catalogError`.
