@@ -10,7 +10,8 @@ Runs on every push to `master` and every pull request:
 - install a DSH CLI into a scratch prefix, pinned to the explicit `SUPPORTED` host version constant (never floated across dist-tags), with every `@deepseek-ai/*` range pinned to that version's own closure;
 - link the peer `@deepseek-ai/*` packages to the installed host with `scripts/link-dsh-closure.mjs`;
 - `pnpm build && pnpm check` (tsc), then `pnpm test` (including `client-host-contract.test.ts` against the real linked host closure);
-- `scripts/smoke-boot.mjs`: boot a real DSH host against a scratch profile.
+- `scripts/smoke-boot.mjs`: boot a real DSH host against a scratch profile;
+- `scripts/smoke-web-ui.mjs` (`pnpm smoke:web`): boot a real `dsh web` scratch profile (`dsh-base` + `dsh-web-app` + `dsh-orchestrator`), open it in headless Chrome over CDP, open the Orchestrator panel, and assert the Planner/Executor Provider dropdowns populate without `catalogError`.
 
 `pnpm-lock.yaml` is committed and must be regenerated in the same commit as any `package.json` change — CI installs frozen and fails fast otherwise.
 
@@ -39,4 +40,4 @@ When bumping `SUPPORTED` in `.github/workflows/ci.yml` and `.github/workflows/re
    - every `ctx.remote.$on(...)` event against `API_REMOTE_FORWARDED_EVENTS`;
    - every `ctx.slots.inject(...)` slot name and `configForms` / `uiConversation` contract.
 2. **Run tests against the target closure**: link the new `dsh` closure (`node scripts/link-dsh-closure.mjs`), then run `pnpm build && pnpm check && pnpm test` — confirm `src/test/client-host-contract.test.ts` runs and passes with zero skips.
-3. **Real UI acceptance before tagging**: open the plugin configuration page in the target Desktop/Web build at least once and confirm the Planner/Executor Provider and Model pickers populate without `catalogError`.
+3. **Real UI verification (`pnpm smoke:web` + Desktop check)**: run `node scripts/smoke-web-ui.mjs` (also gated in CI) and verify the plugin settings page in the target Desktop build populates the Planner/Executor Provider and Model pickers without `catalogError` before tagging.

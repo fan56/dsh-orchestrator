@@ -112,3 +112,6 @@ jobs:
 
       - name: Boot smoke (real dsh host, scratch profile)
         run: node scripts/smoke-boot.mjs
+
+      - name: Web UI smoke (real dsh web + headless Chrome)
+        run: node scripts/smoke-web-ui.mjs
