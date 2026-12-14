@@ -4465,10 +4465,13 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
 
       const loadCatalog = async () => {
         const remote = ctx.remote
-        if (!remote || !remote.session || typeof remote.session.modelCatalog !== 'function') {
-          return { ok: false, error: { message: 'modelCatalog unavailable' } }
+        if (remote && remote.models && typeof remote.models.catalog === 'function') {
+          return remote.models.catalog()
         }
-        return remote.session.modelCatalog()
+        if (remote && remote.session && typeof remote.session.modelCatalog === 'function') {
+          return remote.session.modelCatalog()
+        }
+        return { ok: false, error: { message: 'modelCatalog unavailable' } }
       }
       catalogStore = createCatalog(loadCatalog)
       void catalogStore.refresh()
@@ -4547,7 +4550,10 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
         })
       }
       ctx.effect(() => ctx.remote.$on('llm/adapters-updated', () => { quotaInvalidate(); void catalogStore.refresh() }), 'dsh-orchestrator: adapter invalidations')
+      ctx.effect(() => ctx.remote.$on('llm/models-updated', () => { quotaInvalidate(); void catalogStore.refresh() }), 'dsh-orchestrator: model invalidations')
       ctx.effect(() => ctx.remote.$on('settings/document-updated', () => { quotaInvalidate(); void catalogStore.refresh() }), 'dsh-orchestrator: settings invalidations')
+      ctx.effect(() => ctx.remote.$on('credentials/record-updated', () => { quotaInvalidate(); void catalogStore.refresh() }), 'dsh-orchestrator: credential record invalidations')
+      ctx.effect(() => ctx.remote.$on('credentials/reference-updated', () => { quotaInvalidate(); void catalogStore.refresh() }), 'dsh-orchestrator: credential reference invalidations')
       ctx.effect(() => ctx.on('connection/reset', () => { quotaInvalidate(); void catalogStore.refresh() }), 'dsh-orchestrator: connection reset')
       // The sidebar panel reads the Host mirror through the settings service
       // instead of the Plugins page shell: the same `configForms` entry the row
@@ -4655,7 +4661,7 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
     }
 
     return {
-      inject: ['slots', 'locale', 'remote', 'remote.session', 'uiConversation'],
+      inject: ['slots', 'locale', 'remote', 'remote.models', 'remote.session', 'uiConversation'],
       apply,
       __test: {
         NS, ROW_KEY, VIRTUAL, ROLE_RECORD, PHASE_RECORD, LIMITS, DOCK_CSS, TOGGLE_CSS, dictionaries, normalize, combosOf, routeText, sameRoute, routeReady, routeTouched, validate, errorsToFields, diffOps, planSteps, stepChips, stripMarkdownLine, cardOf, mutePhaseReplies, isTranscriptMutation, modelLabel, REASON_KEYS, clockOf, plannerTimelineDefinition, executorTimelineDefinition, finalTimelineDefinition, offTimelineDefinition, OffBoundaryCard, statusKeyOf, OrchestratorPhaseCard, FinalReplyCard, CardMarkdown, cardCopyText, copyToClipboard, CardActions,

@@ -256,7 +256,7 @@ function loadClient(opts: { MarkdownText?: unknown } = {}): { mod: Mod, id: stri
 }
 
 /** A context whose every effect runs immediately and whose registrations are recorded. */
-function fakeContext(services: { configForms?: { get: (entryId: string) => unknown }, uiConversation?: boolean, catalogGroups?: unknown[], catalogGroupsRef?: { current: unknown[] }, catalogDefault?: unknown, quotaResult?: unknown, upgradeResult?: { ok: boolean, value?: unknown }, upgradeRunResult?: { ok: boolean, value?: unknown } } = {}) {
+function fakeContext(services: { configForms?: { get: (entryId: string) => unknown }, uiConversation?: boolean, catalogGroups?: unknown[], catalogGroupsRef?: { current: unknown[] }, catalogDefault?: unknown, catalogSource?: 'models' | 'session' | 'none', quotaResult?: unknown, upgradeResult?: { ok: boolean, value?: unknown }, upgradeRunResult?: { ok: boolean, value?: unknown } } = {}) {
   const registrations: { options: Record<string, unknown>, Component: unknown }[] = []
   const injects: string[] = []
   const locales: string[] = []
@@ -299,23 +299,28 @@ function fakeContext(services: { configForms?: { get: (entryId: string) => unkno
         return () => {}
       },
     },
-    remote: {
-      $on: (event: string) => {
-        events.push(event)
-        return () => {}
-      },
-      session: {
-        modelCatalog: async () => ({
-          ok: true,
-          value: {
-            groups: services.catalogGroupsRef?.current ?? services.catalogGroups ?? [],
-            ...(services.catalogDefault === undefined ? {} : { default: services.catalogDefault }),
-            failures: [],
-          },
-        }),
-        selectModel: async (req: Record<string, unknown>) => { selectModelCalls.push(req); return { ok: true } },
-      },
-    },
+    remote: (() => {
+      const catalogSource = services.catalogSource ?? 'models'
+      const readCatalog = async () => ({
+        ok: true,
+        value: {
+          groups: services.catalogGroupsRef?.current ?? services.catalogGroups ?? [],
+          ...(services.catalogDefault === undefined ? {} : { default: services.catalogDefault }),
+          failures: [],
+        },
+      })
+      return {
+        $on: (event: string) => {
+          events.push(event)
+          return () => {}
+        },
+        ...(catalogSource === 'models' ? { models: { catalog: readCatalog } } : {}),
+        session: {
+          ...(catalogSource === 'session' ? { modelCatalog: readCatalog } : {}),
+          selectModel: async (req: Record<string, unknown>) => { selectModelCalls.push(req); return { ok: true } },
+        },
+      }
+    })(),
     on: (event: string) => {
       events.push(event)
       return () => {}
@@ -381,7 +386,7 @@ describe('client bundle contract', () => {
   it('loads under the package name so the loader attaches it to the bundle row', () => {
     assert.equal(id, '@aiwayds/dsh-orchestrator')
     // connection is read via ctx.get, not injected, so surfaces without it still load the bundle.
-    assert.deepEqual(mod.inject, ['slots', 'locale', 'remote', 'remote.session', 'uiConversation'])
+    assert.deepEqual(mod.inject, ['slots', 'locale', 'remote', 'remote.models', 'remote.session', 'uiConversation'])
   })
 
   it('registers the row configuration page, sidebar, dock, and all transcript card renderers', () => {
@@ -403,7 +408,14 @@ describe('client bundle contract', () => {
   it('refreshes the model catalog on the Host events that can change routes', () => {
     const { ctx, events } = fakeContext()
     mod.apply(ctx)
-    assert.deepEqual(events.sort(), ['connection/reset', 'llm/adapters-updated', 'settings/document-updated'])
+    assert.deepEqual(events.sort(), [
+      'connection/reset',
+      'credentials/record-updated',
+      'credentials/reference-updated',
+      'llm/adapters-updated',
+      'llm/models-updated',
+      'settings/document-updated',
+    ])
   })
 
   it('ships the same key set in every locale', () => {
@@ -4018,5 +4030,82 @@ describe('card copy & new-session branch actions (#10)', () => {
         assert.ok(__test.dictionaries[locale]?.[key], `${locale}.${key}`)
       }
     }
+  })
+})
+
+describe('dsh 0.3.0-rc.1 remote.models.catalog integration', () => {
+  const flushCatalog = async () => {
+    await new Promise(resolve => setImmediate(resolve))
+    await new Promise(resolve => setImmediate(resolve))
+  }
+
+  const collectByType = (node: unknown, type: unknown): FakeElement[] => {
+    if (node === null || node === undefined || typeof node !== 'object') return []
+    if (Array.isArray(node)) return node.flatMap(child => collectByType(child, type))
+    const el = node as FakeElement
+    return [
+      ...(el.type === type ? [el] : []),
+      ...(Array.isArray(el.children) ? el.children.flatMap(child => collectByType(child, type)) : []),
+    ]
+  }
+
+  it('populates catalogStore and RoleSection provider options from remote.models.catalog without remote.session.modelCatalog', async () => {
+    const loaded = loadClient()
+    const groups = [
+      { id: 'zai-cn-coding-customer', name: 'Z.AI Coding', models: [{ id: 'glm-5.4', name: 'GLM-5.4' }] },
+      { id: 'deepseek', name: 'DeepSeek', models: [{ id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' }] },
+    ]
+    const { ctx } = fakeContext({ catalogGroups: groups, catalogSource: 'models' })
+    loaded.mod.apply(ctx)
+    await flushCatalog()
+
+    const store = loaded.mod.__test.catalogStoreOf?.()
+    assert.ok(store, 'catalogStore must be initialized')
+    const snap = store!.snapshot() as { status: string, groups: unknown[], error: unknown }
+    assert.equal(snap.status, 'ready')
+    assert.equal(snap.error, null)
+    assert.deepEqual(snap.groups, groups)
+
+    resetFakeState()
+    const section = loaded.mod.__test.RoleSection?.({
+      role: 'planner',
+      t,
+      values: { planner: route('', ''), executor: route('', '') },
+      groups: snap.groups,
+      catalogStatus: snap.status,
+      disabled: false,
+      onRoute: () => {},
+      error: null,
+    })
+    const selects = collectByType(section, 'select')
+    const providerSelect = selects.find(el => el.props?.['data-field'] === 'planner.provider')
+    assert.ok(providerSelect, 'planner.provider select renders')
+    const options = collectByType(providerSelect, 'option')
+    const values = options.map(opt => opt.props?.value)
+    assert.deepEqual(values, ['', 'zai-cn-coding-customer', 'deepseek'])
+  })
+
+  it('falls back to legacy remote.session.modelCatalog when remote.models is absent', async () => {
+    const loaded = loadClient()
+    const groups = [{ id: 'legacy-provider', name: 'Legacy', models: [{ id: 'm1', name: 'M1' }] }]
+    const { ctx } = fakeContext({ catalogGroups: groups, catalogSource: 'session' })
+    loaded.mod.apply(ctx)
+    await flushCatalog()
+
+    const snap = loaded.mod.__test.catalogStoreOf?.().snapshot() as { status: string, groups: unknown[] }
+    assert.equal(snap.status, 'ready')
+    assert.deepEqual(snap.groups, groups)
+  })
+
+  it('transitions to error with empty groups when neither catalog endpoint is available', async () => {
+    const loaded = loadClient()
+    const { ctx } = fakeContext({ catalogSource: 'none' })
+    loaded.mod.apply(ctx)
+    await flushCatalog()
+
+    const snap = loaded.mod.__test.catalogStoreOf?.().snapshot() as { status: string, groups: unknown[], error: string | null }
+    assert.equal(snap.status, 'error')
+    assert.deepEqual(snap.groups, [])
+    assert.ok(snap.error)
   })
 })
