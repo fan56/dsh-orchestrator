@@ -67,6 +67,7 @@ function stopChild(child) {
 async function openCdpPage(chromeBin, userDataDir) {
   const chrome = spawn(chromeBin, [
     '--headless=new',
+    '--window-size=1440,900',
     '--remote-debugging-port=0',
     '--no-sandbox',
     '--disable-gpu',
@@ -257,12 +258,18 @@ try {
     const panel = document.querySelector('[data-orchestrator-panel]')
     if (!panel) {
       const entries = [...document.querySelectorAll('button, [role="button"], [role="tab"], [role="listitem"], a')]
-      const target = entries.find(el => (el.textContent || '').trim() === 'Orchestrator')
+      const labelOf = el => (el.getAttribute('aria-label') || el.textContent || '').trim()
+      const target = entries.find(el => labelOf(el) === 'Orchestrator')
       if (target) {
         target.click()
         return { state: 'clicked_nav' }
       }
-      return { state: 'waiting_nav', buttonSample: entries.slice(0, 12).map(e => (e.textContent || '').trim()).filter(Boolean) }
+      const openSidebar = entries.find(el => /open sidebar|打开侧边栏/i.test(el.getAttribute('aria-label') || ''))
+      if (openSidebar) {
+        openSidebar.click()
+        return { state: 'clicked_open_sidebar' }
+      }
+      return { state: 'waiting_nav', buttonSample: entries.slice(0, 15).map(labelOf).filter(Boolean) }
     }
     const text = panel.textContent || ''
     if (text.includes('模型目录读取失败') || text.includes('The model catalog failed to load')) {
