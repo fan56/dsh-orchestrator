@@ -1,7 +1,18 @@
-<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg">
-  <path d="M3.5 8h12"/>
-  <path d="M13 5.5 15.5 8 13 10.5"/>
-  <circle cx="12" cy="16" r="1.6"/>
-  <path d="M16.5 16h4"/>
-  <path d="M18.5 13.5 21 16l-2.5 2.5"/>
+<svg width="36" height="36" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="orchestrator-top" x1="6" y1="12" x2="26" y2="12" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFA559" />
+      <stop offset="1" stop-color="#F05660" />
+    </linearGradient>
+    <linearGradient id="orchestrator-bottom" x1="15" y1="24" x2="30" y2="24" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#69C4FF" />
+      <stop offset="1" stop-color="#4B66ED" />
+    </linearGradient>
+  </defs>
+  <path d="M6.5 12H23.5" stroke="url(#orchestrator-top)" stroke-width="3" stroke-linecap="round" />
+  <path d="M19.8 8L24.2 12L19.8 16" stroke="#F05660" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M21 24H29.5" stroke="url(#orchestrator-bottom)" stroke-width="3" stroke-linecap="round" />
+  <path d="M26 20L30 24L26 28" stroke="#4B66ED" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />
+  <circle cx="15" cy="24" r="4.2" fill="#9E82FF" />
+  <circle cx="15" cy="24" r="1.6" fill="#FFFFFF" />
 </svg>
