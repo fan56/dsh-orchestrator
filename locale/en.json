@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Orchestrator",
-    "description": "Planner → executor → review loop as one Orchestrator model: the planner explores and plans (reads everything, writes long-term memory, runs no shell or file write) with optional dependency DAGs for parallelizable work, the executor runs independent subtasks concurrently within write scopes via subagents, and the planner reviews against an authoritative task-result ledger. Configure both routes, loop limits, parallel execution settings, and named combinations (orchestrator-<name>) on this page; then pick one in the model picker or run /orchestrator on [name]. Names are lowercase letters, digits and hyphens (case-sensitive); the default `orchestrator` cannot be deleted. A Decision tab configures the optional decision-model layer (TypeSafe Jev or the OpenCode Go gateway): one master switch plus independent switches for input classification, review verdicts and goal continuation, the backend/model pin, and the per-call timeout. Everything defaults to off, and every call fails open to the existing planner/executor path.",
-    "detail": "README.md"
+    "description": "A strong model plans and reviews; a cheap model does the work.",
+    "detail": "detail/DETAIL.md"
   }
 }

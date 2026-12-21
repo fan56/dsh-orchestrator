@@ -1,7 +1,7 @@
 {
   "name": "@aiwayds/dsh-orchestrator",
   "version": "1.11.2",
-  "description": "DSH plugin: agy-style planner → executor → review loop as loop-layer role switching, activated from the model picker or /orchestrator on.",
+  "description": "A strong model plans and reviews; a cheap model does the work.",
   "type": "module",
   "main": "./lib/index.js",
   "types": "./lib/index.d.ts",
@@ -41,6 +41,7 @@
     "!lib/test",
     "client",
     "locale/*.json",
+    "detail",
     "skills",
     "cordis.patch.yml",
     "README.md",
