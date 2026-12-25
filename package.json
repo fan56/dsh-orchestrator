@@ -1,6 +1,6 @@
 {
   "name": "@aiwayds/dsh-orchestrator",
-  "version": "1.15.0",
+  "version": "1.16.0",
   "description": "A strong model plans and reviews; a cheap model does the work.",
   "type": "module",
   "main": "./lib/index.js",
@@ -43,6 +43,7 @@
     "opentui",
     "locale/*.json",
     "detail",
+    "prompts",
     "skills",
     "cordis.patch.yml",
     "README.md",

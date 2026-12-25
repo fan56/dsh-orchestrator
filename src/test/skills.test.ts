@@ -1,13 +1,16 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  applyPlanProofMode,
   extractDependenciesFromInjectedMessages,
   extractSkillDependencies,
   isSkillName,
   matchMentionedUserOnlySkills,
   normalizeConfiguredSkills,
   parsePlanProof,
+  parsePlanProofMode,
   renderSkillContent,
+  truncatePlanPreservingProof,
 } from '../skills.js'
 
 const msg = (text: string, kind = 'user') => ({
@@ -199,4 +202,37 @@ test('parsePlanProof: only a standalone `required` in the Proof section triggers
   assert.equal(parsePlanProof('# P\n## Proof: required\n'), 'required')
   assert.equal(parsePlanProof('# P\n## Proof: none\n'), 'none')
   assert.equal(parsePlanProof('# P\n## Proof: <required | none>\n'), 'none')
+})
+
+test('parsePlanProofMode: handles full, quick, none, legacy required, and quick prose mentioning full', () => {
+  assert.equal(parsePlanProofMode('# P\n## Proof\nfull'), 'full')
+  assert.equal(parsePlanProofMode('# P\n## Proof\nrequired'), 'full')
+  assert.equal(parsePlanProofMode('# P\n## Proof: full — new auth flow'), 'full')
+  assert.equal(parsePlanProofMode('# P\n## Proof\nquick'), 'quick')
+  assert.equal(parsePlanProofMode('# P\n## Proof: quick — run pnpm test (skip full proof-it-works)'), 'quick')
+  assert.equal(parsePlanProofMode('# P\n## Proof\nfast — curl check only'), 'quick')
+  assert.equal(parsePlanProofMode('# P\n## Proof\nnone'), 'none')
+  assert.equal(parsePlanProofMode('# P\n## Proof\n<full | quick | none — reason>'), 'none')
+  assert.equal(parsePlanProofMode('# P\n## Goal\nno proof section'), 'none')
+  // Legacy parsePlanProof stays binary: only `full`/`required` returns `required`.
+  assert.equal(parsePlanProof('# P\n## Proof\nfull'), 'required')
+  assert.equal(parsePlanProof('# P\n## Proof\nquick'), 'none')
+})
+
+test('applyPlanProofMode and truncatePlanPreservingProof keep proof tier intact', () => {
+  assert.equal(applyPlanProofMode('# P\n## Goal\nx', 'quick'), '# P\n## Goal\nx\n\n## Proof\nquick')
+  assert.equal(parsePlanProofMode(applyPlanProofMode('# P\n## Proof\nfull\n## Acceptance\n- ok', 'quick')), 'quick')
+  assert.equal(parsePlanProofMode(applyPlanProofMode('# P\n## Proof: none', 'full')), 'full')
+  assert.equal(applyPlanProofMode('# P\n## Proof\nquick\n', 'quick'), '# P\n## Proof\nquick\n')
+
+  const long = `# P\n## Steps\n${'a'.repeat(500)}\n## Proof\nfull`
+  const cut = truncatePlanPreservingProof(long, 120)
+  assert.equal(cut.truncated, true)
+  assert.ok(cut.plan.length <= 120)
+  assert.equal(parsePlanProofMode(cut.plan), 'full')
+
+  const override = truncatePlanPreservingProof(long, 120, 'quick')
+  assert.equal(override.truncated, true)
+  assert.ok(override.plan.length <= 120)
+  assert.equal(parsePlanProofMode(override.plan), 'quick')
 })

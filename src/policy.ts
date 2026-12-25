@@ -29,6 +29,8 @@ export interface PlannerToolContext {
   extraTools?: ReadonlySet<string>
   /** When true, planner exploration tools require a todo_write checklist first. */
   requireTodoChecklist?: boolean
+  /** When true, the decision feature is enabled and properly configured for this session. */
+  decisionEnabled?: boolean
 }
 
 /** Read/search tools that trigger the planner's pre-exploration todo_write gate. */
@@ -107,6 +109,11 @@ const topicSave: PlannerToolCheck = (args) => {
   return undefined
 }
 
+const orchestratorDecide: PlannerToolCheck = (_args, context) => {
+  if (context?.decisionEnabled === true) return undefined
+  return 'the decision feature is disabled (decisionEnabled=false); do not call orchestrator_decide — decide directly yourself using the prompt rules'
+}
+
 /** Allowed names → per-call check (undefined = allow as-is). */
 export const PLANNER_ALLOWED: ReadonlyMap<string, PlannerToolCheck | undefined> = new Map<string, PlannerToolCheck | undefined>([
   // Files and web: reading only.
@@ -155,8 +162,9 @@ export const PLANNER_ALLOWED: ReadonlyMap<string, PlannerToolCheck | undefined> 
   ['working_directory', workingDirectory],
   ['todo_write', undefined],
   ['present', undefined],
-  // Read-only git inspection and the handoff itself.
+  // Read-only git inspection, planner decision model calls, and the handoff itself.
   ['git_inspect', undefined],
+  ['orchestrator_decide', orchestratorDecide],
   ['orchestrator_handoff', undefined],
 ])
 
@@ -256,7 +264,7 @@ export function plannerDenialReason(name: string, args?: unknown, context?: Plan
  * executor that could mark the goal complete would sign off its own work
  * without a review.
  */
-export const EXECUTOR_DENIED: readonly string[] = ['ask_user_question', 'create_goal', 'update_goal']
+export const EXECUTOR_DENIED: readonly string[] = ['ask_user_question', 'create_goal', 'update_goal', 'orchestrator_decide']
 
 /**
  * Why `name` is denied for the executor, or undefined. Pure like

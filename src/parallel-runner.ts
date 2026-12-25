@@ -137,9 +137,10 @@ export function buildWorkerPrompt(task: PlanTaskSpec, planGoal: string, cwd: str
     task.verify,
     '',
     'Rules:',
+    '- Execute mechanically per the instruction above; do not re-plan, over-think, or expand scope.',
     '- Stay strictly within your allowed write scope; modifying files outside it will be denied.',
     '- Do not spawn subagents or ask the user questions.',
-    '- Run the verification command/check above and report the real result honestly.',
+    '- Run ONLY the specified verification command/check above (no unrequested heavy proof suites) and report the real result concisely.',
     '- Finish with the structured result schema (`status`, `summary`, `filesChanged`, `verify`, optional `error` / `replanTrigger`).',
   )
   return lines.join('\n')

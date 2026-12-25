@@ -16,10 +16,15 @@ The plugin vendors eight skills from [mattpocock/skills](https://github.com/matt
 
 Injection rules:
 
-- The **planner's first pass** (before any plan exists) is preloaded with the audit set: `grill-me`, `grill-with-docs`, `grilling`, `domain-modeling`, `wayfinder`.
-- When a plan declares `## Proof: required`, the **executor** is injected with `proof-it-works` on every step, and the **planner** gets it again on each review round to check the report cites evidence files.
+- The **planner's first pass** (before any plan exists) preloads only the lean core skill: `grilling`.
+- Heavier bundled skills (`grill-me`, `grill-with-docs`, `domain-modeling`, `wayfinder`) load **on demand** from the package when mentioned in user/steering prose or configured in `plannerSkills` (and pull their transitive dependencies cleanly, excluding `research`/`prototype`).
+- **3-tier proof mode (`full` | `quick` | `none`)**: the planner chooses the tier explicitly via `## Proof` and the optional `proofMode` argument on `orchestrator_handoff`.
+  - `full` (and legacy `required`): injects `proof-it-works` on every executor step and planner review round; evidence files must live under `$DSH_PROOF_HOME` (default `~/.dsh/proof/<repo>/`).
+  - `quick`: fast command/test verification only — `proof-it-works` is NOT injected and no proof directory is required.
+  - `none`: no proof ceremony required.
 - `research` and `prototype` are **never** injected: both tell the reader to dispatch a background agent, and the planner cannot. `wayfinder`'s references to them stay in the text as documentation only.
 - User skills configured via `plannerSkills` or mentioned by name still inject through the skills service as before. A name that collides with a bundled one resolves to the **package** copy.
+- Static role prompts live in standalone `prompts/*.md` templates (loaded once at module startup with `policy.ts` / `PLAN_MAX_CHARS` placeholders for byte-invariant KV-cache stability), and `readBuiltin()` caches bundled `SKILL.md` reads in memory.
 
 ## When the loop does not activate
 
@@ -52,6 +57,7 @@ Workspace overrides only affect the default combination, not named ones. With `w
 An optional pre-judgement step in front of the loop. Each call site is switched on separately, and the layer is fail-open: a missing key, a timeout, an HTTP error or a response the strict validator rejects all resolve to "no judgement" and the loop keeps its normal behaviour. It never throws into a turn.
 
 - **Call sites.** `decisionClassify` labels the incoming user turn; `decisionReview` pre-screens the executor's report before the planner reads it; `decisionGoal` judges goal lifecycle (needs a goal / complete / blocked).
+- **Planner decision tool (`orchestrator_decide`).** Whenever `decisionEnabled` is on (even if the three automatic sites above are off), `orchestrator_decide` is stably mounted for the planner to ask 1–8 typed `choice` / `noul` / `score` questions on demand (proof tier, risk/ambiguity triage, option scoring, review criteria checks), with built-in outbound secret scanning and fail-open error handling. Executor calls are denied.
 - **Backends.** `native` talks to TypeSafe directly and uses `jev-1.13.0`; `go` goes through the OpenCode Go gateway and uses `jev-1.14` or `gemini-decision-1`. Model ids are pinned version strings, never aliases — a floating alias would silently change the model under a deployed config. `decisionModel: ''` means the backend's own pinned default.
 - **`zen` is reserved.** It is declared in the backend table but rejected at resolve time, so the config schema only accepts `native` and `go`.
 - **Review mode.** `hint` injects the verdict as review context and the planner still decides. `gate` lets a verdict at or above `decisionReviewThreshold` close the review round directly — except while an armed goal is active, where the host's `goal-round-driver` owns continuation and the verdict degrades back to a hint.
