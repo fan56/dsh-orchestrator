@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { modelQuestions, opsFromAnswers, parseRoutePick, pick, routeQuestions } from '../wizard.js'
 import type { LlmCatalog, WizardValues } from '../wizard.js'
-import { NOTICES, executorStateNotice, plannerStateNotice, staticOrchestratorPrompt } from '../prompts.js'
+import { NOTICES, decisionToolStateNotice, executorStateNotice, plannerStateNotice, staticOrchestratorPrompt } from '../prompts.js'
 
 const current: WizardValues = {
   planner: { provider: 'opencode-go', model: 'hy4-flash-free', effort: 'high' },
@@ -240,4 +240,50 @@ test('planner prompt guides brief multi-round progress updates alongside tool ca
   assert.match(sys, /Progress updates \(multi-round visibility\)/)
   assert.match(sys, /SAME assistant message alongside your tool calls/)
   assert.match(sys, /NEVER send a standalone text-only message mid-pass/)
+})
+
+test('prompts cover 3-tier proof modes, low-think plan contract, decision tool label, and leaner size', () => {
+  const sys = staticOrchestratorPrompt()
+  assert.ok(sys.length < 15000, `expected leaner static prompt (<15000 chars), got ${sys.length}`)
+  assert.match(sys, /## Tests & Verification/)
+  assert.match(sys, /## Return contract/)
+  assert.match(sys, /orchestrator_decide/)
+  assert.match(sys, /fall back immediately and make the decision directly/)
+
+  const first = plannerStateNotice({
+    plan: null,
+    reviewRound: 0,
+    maxReviewRounds: 2,
+    interrupted: false,
+    planTruncated: false,
+    decisionToolLabel: 'go/jev-1.14',
+  })
+  assert.match(first, /Decision tool available: `orchestrator_decide` \(go\/jev-1\.14\)/)
+
+  const cleared = plannerStateNotice({
+    plan: null,
+    reviewRound: 0,
+    maxReviewRounds: 2,
+    interrupted: false,
+    planTruncated: false,
+    decisionToolCleared: true,
+  })
+  assert.match(cleared, /Decision tool unavailable \(decision feature disabled\)/)
+
+  assert.match(decisionToolStateNotice('go/jev-1.14'), /Decision tool available: `orchestrator_decide` \(go\/jev-1\.14\)/)
+  assert.match(decisionToolStateNotice(undefined), /Decision tool unavailable \(decision feature disabled\)/)
+
+  const execQuick = executorStateNotice(NOTICES.handoff, '# P\n## Proof\nquick\n', null, false)
+  assert.match(execQuick, /Proof mode: quick/)
+  assert.doesNotMatch(execQuick, /proof-it-works/)
+  const execNone = executorStateNotice(NOTICES.handoff, '# P\n## Proof\nnone\n', null, false)
+  assert.match(execNone, /Proof mode: none/)
+  assert.doesNotMatch(execNone, /proof-it-works/)
+  const execFull = executorStateNotice(NOTICES.handoff, '# P\n## Proof\nfull\n', null, false)
+  assert.match(execFull, /proof-it-works/)
+
+  const reviewQuick = plannerStateNotice({ plan: '# P\n## Proof\nquick', reviewRound: 1, maxReviewRounds: 2, interrupted: false, planTruncated: false })
+  assert.match(reviewQuick, /Plan declares proof: quick/)
+  const reviewFull = plannerStateNotice({ plan: '# P\n## Proof\nfull', reviewRound: 1, maxReviewRounds: 2, interrupted: false, planTruncated: false })
+  assert.match(reviewFull, /Plan declares proof: full/)
 })

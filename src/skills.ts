@@ -9,6 +9,7 @@
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SkillDefinition } from '@deepseek-ai/dsh-skill'
+import type { PlanProofMode } from './types.js'
 
 const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
 
@@ -16,27 +17,141 @@ export function isSkillName(name: string): boolean {
   return SKILL_NAME.test(name)
 }
 
+const PROOF_PLACEHOLDER_RE = /(?:required|full|quick|none)/im
+const PROOF_INLINE_RE = /^##\s*Proof\s*[:\u2014-]\s*(.+)$/im
+const PROOF_BLOCK_RE = /^##\s*Proof\s*$/im
+
+function isProofPlaceholderLine(line: string): boolean {
+  return /^\s*</.test(line) && PROOF_PLACEHOLDER_RE.test(line)
+}
+
+function leadingProofToken(line: string): PlanProofMode | undefined {
+  const cleaned = line.trim().replace(/^[-*•>\s`"'[\]()]+/, '')
+  const match = /^([a-z]+)\b/i.exec(cleaned)
+  if (match === null) return undefined
+  const token = match[1]!.toLowerCase()
+  if (token === 'none') return 'none'
+  if (token === 'quick' || token === 'fast' || token === 'light') return 'quick'
+  if (token === 'full' || token === 'required') return 'full'
+  return undefined
+}
+
 /**
- * Parse a plan's `## Proof` declaration. `required` counts only as a
- * standalone word inside the section (a template placeholder like
- * `<required | none — …>` does not trigger); the section runs to the next
- * `## ` heading or the end of the plan, never just to the line end.
+ * Parse a plan's `## Proof` declaration into one of three tiers: `full`, `quick`,
+ * or `none`. Supports both inline (`## Proof: quick`) and block (`## Proof\nquick`)
+ * forms. Template placeholder lines (`<full | quick | none — ...>`) never trigger.
+ * The leading token on the first non-empty non-placeholder line wins so prose like
+ * `quick — skip full proof-it-works` resolves to `'quick'`.
+ */
+export function parsePlanProofMode(plan: string): PlanProofMode {
+  const inline = PROOF_INLINE_RE.exec(plan)
+  let section: string
+  if (inline !== null) {
+    section = inline[1]!
+  } else {
+    const heading = PROOF_BLOCK_RE.exec(plan)
+    if (heading === null) return 'none'
+    const rest = plan.slice(heading.index + heading[0].length)
+    const next = /^##\s/im.exec(rest)
+    section = next === null ? rest : rest.slice(0, next.index)
+  }
+
+  const lines = section.split('\n')
+    .map(l => l.trim())
+    .filter(l => l !== '' && !isProofPlaceholderLine(l))
+  if (lines.length === 0) return 'none'
+
+  const first = leadingProofToken(lines[0]!)
+  if (first !== undefined) return first
+
+  const filtered = lines.join('\n')
+  if (/(?<![\w<-])(?:required|full)(?![\w-])/im.test(filtered)) return 'full'
+  if (/(?<![\w<-])(?:quick|fast)(?![\w-])/im.test(filtered)) return 'quick'
+  return 'none'
+}
+
+/**
+ * Legacy binary parser retained for callers that only ask whether the heavy
+ * `proof-it-works` gate is required (`full` / legacy `required`).
  */
 export function parsePlanProof(plan: string): 'required' | 'none' {
-  // A template placeholder line (`<required | none — …>`) never triggers, even
-  // though its explanation text contains a standalone `required`.
-  const isPlaceholderLine = (text: string): boolean =>
-    text.split('\n').some(line => /^\s*</.test(line) && /required/im.test(line))
-  // Single-line form first: `## Proof: required` / `## Proof — none`.
-  const inline = /^##\s*Proof\s*[:\u2014-]\s*(.+)$/im.exec(plan)
-  if (inline !== null) return !isPlaceholderLine(inline[1]) && /(?<![\w<-])required(?![\w-])/im.test(inline[1]) ? 'required' : 'none'
-  const heading = /^##\s*Proof\s*$/im.exec(plan)
-  if (heading === undefined || heading === null) return 'none'
-  const rest = plan.slice(heading.index + heading[0].length)
-  const next = /^##\s/im.exec(rest)
-  const section = next === null ? rest : rest.slice(0, next.index)
-  if (isPlaceholderLine(section)) return 'none'
-  return /(?<![\w<-])required(?![\w-])/im.test(section) ? 'required' : 'none'
+  return parsePlanProofMode(plan) === 'full' ? 'required' : 'none'
+}
+
+const PROOF_HEADING_EXISTS_RE = /^##\s*Proof(?:\s*[:\u2014-]|\s*$)/im
+const SINGLE_MODE_TOKEN_RE = /^[-*•>\s`"'[\]()]*\b(?:none|quick|fast|light|full|required)\b\s*[`"'[\]()]*$/i
+
+/**
+ * Apply an explicit `proofMode` to a plan's `## Proof` section so the markdown
+ * text and the structured handoff parameter always agree.
+ */
+export function applyPlanProofMode(plan: string, mode: PlanProofMode | undefined): string {
+  if (mode === undefined) return plan
+  if (PROOF_HEADING_EXISTS_RE.test(plan) && parsePlanProofMode(plan) === mode) {
+    return plan
+  }
+  const inline = PROOF_INLINE_RE.exec(plan)
+  if (inline !== null) {
+    const body = inline[1]!.trim()
+    const sepMatch = /^[^:\u2014-]*?([:\u2014-]\s*.*)$/.exec(body)
+    const replaced = sepMatch !== null && !isProofPlaceholderLine(body)
+      ? `## Proof: ${mode} ${sepMatch[1]!.trim()}`
+      : `## Proof: ${mode}`
+    return `${plan.slice(0, inline.index)}${replaced}${plan.slice(inline.index + inline[0].length)}`
+  }
+  const heading = PROOF_BLOCK_RE.exec(plan)
+  if (heading !== null) {
+    const afterHeadingIdx = heading.index + heading[0].length
+    const rest = plan.slice(afterHeadingIdx)
+    const next = /^##\s/im.exec(rest)
+    const section = next === null ? rest : rest.slice(0, next.index)
+    const afterSection = next === null ? '' : rest.slice(next.index)
+    const sectionLines = section.replace(/^\r?\n/, '').split('\n')
+    let firstIdx = -1
+    for (let i = 0; i < sectionLines.length; i += 1) {
+      if (sectionLines[i]!.trim() !== '') {
+        firstIdx = i
+        break
+      }
+    }
+    if (firstIdx >= 0 && (SINGLE_MODE_TOKEN_RE.test(sectionLines[firstIdx]!) || isProofPlaceholderLine(sectionLines[firstIdx]!))) {
+      sectionLines[firstIdx] = mode
+    } else if (firstIdx >= 0) {
+      sectionLines[firstIdx] = sectionLines[firstIdx]!.replace(
+        /^([-*•>\s`"'[\]()]*)(?:none|quick|fast|light|full|required)\b/i,
+        `$1${mode}`,
+      )
+      if (parsePlanProofMode(`## Proof\n${sectionLines.join('\n')}`) !== mode) {
+        sectionLines.unshift(mode)
+      }
+    } else {
+      return `${plan.slice(0, afterHeadingIdx)}\n${mode}${section}${afterSection}`
+    }
+    return `${plan.slice(0, afterHeadingIdx)}\n${sectionLines.join('\n')}${afterSection}`
+  }
+  return `${plan.trimEnd()}\n\n## Proof\n${mode}`
+}
+
+/**
+ * Normalize `explicitMode` into the plan and truncate to `maxChars` while
+ * guaranteeing the resulting `## Proof` tier is never lost or flipped.
+ */
+export function truncatePlanPreservingProof(
+  plan: string,
+  maxChars: number,
+  explicitMode?: PlanProofMode,
+): { plan: string, truncated: boolean } {
+  const normalized = applyPlanProofMode(plan, explicitMode)
+  if (normalized.length <= maxChars) {
+    return { plan: normalized, truncated: false }
+  }
+  const mode = explicitMode ?? parsePlanProofMode(normalized)
+  let cut = normalized.slice(0, maxChars)
+  if (parsePlanProofMode(cut) !== mode) {
+    const suffix = `\n\n## Proof\n${mode}`
+    cut = `${normalized.slice(0, Math.max(0, maxChars - suffix.length))}${suffix}`
+  }
+  return { plan: cut, truncated: true }
 }
 
 /** Normalize configured skill names: trim, lowercase, drop invalid entries, deduplicate. */

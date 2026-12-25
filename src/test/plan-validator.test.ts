@@ -116,3 +116,16 @@ test('validatePlanTasks enforces anti-over-splitting and allows concurrent read-
   assert.equal(readOnly.parallelizable, true)
   assert.equal(readOnly.warnings.length, 1)
 })
+
+test('validatePlanTasks enforces TASK_INSTRUCTION_MAX_CHARS (4000)', () => {
+  const ok2500 = validatePlanTasks([
+    task({ id: 't1', writes: ['src/a.ts'], instruction: 'x'.repeat(2500) }),
+  ])
+  assert.equal(ok2500.ok, true)
+
+  const tooLong = validatePlanTasks([
+    task({ id: 't1', writes: ['src/a.ts'], instruction: 'x'.repeat(4001) }),
+  ])
+  assert.equal(tooLong.ok, false)
+  assert.match(tooLong.errors[0]!, /exceeds 4000 characters/)
+})

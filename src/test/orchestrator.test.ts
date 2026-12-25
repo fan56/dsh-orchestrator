@@ -2169,10 +2169,10 @@ test('planner skill injection: user mention loads user-only skills, transitive d
       assert.match(m.content[0]!.text, new RegExp(`<skill_content name="${m.source.name}">`), m.source.name)
     }
     assert.match(mentioned[0]!.content[0]!.text, /Call the Skill tool with "gamma-skill"/, 'alpha-skill body')
-    // The package built-ins still ride along on a plan-less first pass.
+    // The lean core built-in (`grilling`) still rides along on a plan-less first pass.
     assert.deepEqual(
       d1.messages.filter(m => !(m.source.name ?? '').endsWith('-skill')).map(m => m.source.name),
-      ['grill-me', 'grill-with-docs', 'grilling', 'domain-modeling', 'wayfinder'],
+      ['grilling'],
     )
 
     // 2. When decision.messages already carries alpha-skill, it is not
@@ -2257,7 +2257,7 @@ test('planner skill injection: cyclic dependencies terminate cleanly and inject 
     )
     assert.deepEqual(
       d.messages.filter(m => !(m.source.name ?? '').endsWith('-skill')).map(m => m.source.name),
-      ['grill-me', 'grill-with-docs', 'grilling', 'domain-modeling', 'wayfinder'],
+      ['grilling'],
     )
   } finally {
     await env.dispose()
@@ -2375,15 +2375,11 @@ test('bundled skills: without a skills service the plugin mounts cleanly and sti
       async () => ({ kind: 'enter', messages: [] }),
     ) as { kind: string, messages: Array<{ source: { kind: string, name?: string } }> }
     assert.equal(d.kind, 'enter')
-    // The five planner audit skills come straight from the package, no service needed.
+    // Only the lean core planner skill (`grilling`) comes straight from the package by default.
     assert.deepEqual(
       d.messages.map(m => [m.source.kind, m.source.name]),
       [
-        ['skill-invocation', 'grill-me'],
-        ['skill-invocation', 'grill-with-docs'],
         ['skill-invocation', 'grilling'],
-        ['skill-invocation', 'domain-modeling'],
-        ['skill-invocation', 'wayfinder'],
       ],
     )
   } finally {
@@ -2416,7 +2412,7 @@ test('bundled skills: planner first pass preloads the built-in audit set; execut
     const preStep = env.listeners.get('agent/pre-step')?.[0]
     assert.ok(preStep)
 
-    // 1. Planner first pass (plan === null): exactly the five built-in audit skills, no proof skill.
+    // 1. Planner first pass (plan === null): only the lean core skill (`grilling`), no heavy skills or proof skill.
     session.append([['user/message', userMsg('帮我实现登录页'), { surfaceOp: 'append' }]] as never)
     await Promise.resolve()
     const d1 = await preStep(
@@ -2426,11 +2422,7 @@ test('bundled skills: planner first pass preloads the built-in audit set; execut
     assert.deepEqual(
       d1.messages.map(m => [m.source.kind, m.source.name, m.source.form]),
       [
-        ['skill-invocation', 'grill-me', 'instructions'],
-        ['skill-invocation', 'grill-with-docs', 'instructions'],
         ['skill-invocation', 'grilling', 'instructions'],
-        ['skill-invocation', 'domain-modeling', 'instructions'],
-        ['skill-invocation', 'wayfinder', 'instructions'],
       ],
     )
     // Package text, never the decoy: frontmatter stripped, vendored marker kept.
@@ -2440,8 +2432,26 @@ test('bundled skills: planner first pass preloads the built-in audit set; execut
       assert.doesNotMatch(text, /\n---\nname:/, `${m.source.name}: frontmatter stripped`)
       assert.match(text, /<skill_content name="[a-z-]+">/, `${m.source.name}: canonical wrapper`)
     }
-    const grilling = (d1.messages[2]!.content as Array<{ type: string, text?: string }>).find(b => b.type === 'text')?.text ?? ''
+    const grilling = (d1.messages[0]!.content as Array<{ type: string, text?: string }>).find(b => b.type === 'text')?.text ?? ''
     assert.match(grilling, /vendored from mattpocock\/skills@/)
+
+    // 1b. Mentioning an on-demand bundled skill (`grill-with-docs`) pulls its package copy + transitive `domain-modeling` (never decoys).
+    const dMention = await preStep(
+      { agent, messages: [userMsg('用 grill-with-docs 过一遍')], signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [] }),
+    ) as { kind: string, messages: Array<{ source: { kind: string, name?: string, form?: string }, content: unknown }> }
+    assert.deepEqual(
+      dMention.messages.map(m => [m.source.kind, m.source.name, m.source.form]),
+      [
+        ['skill-invocation', 'grilling', 'instructions'],
+        ['skill-invocation', 'grill-with-docs', 'instructions'],
+        ['skill-invocation', 'domain-modeling', 'instructions'],
+      ],
+    )
+    for (const m of dMention.messages) {
+      const text = (m.content as Array<{ type: string, text?: string }>).find(b => b.type === 'text')?.text ?? ''
+      assert.doesNotMatch(text, /DECOY/, `${m.source.name}: package copy must beat decoy`)
+    }
 
     // 2. Hand off with a proof-requiring plan: the executor's first step gets ONLY proof-it-works.
     for (const m of d1.messages) session.append([['user/message', m, { surfaceOp: 'append' }]] as never)
@@ -2462,22 +2472,24 @@ test('bundled skills: planner first pass preloads the built-in audit set; execut
     assert.doesNotMatch(proofText, /DECOY/)
     assert.match(proofText, /\$DSH_PROOF_HOME/, 'the package proof skill, not the decoy')
 
-    // 3. A plan WITHOUT proof: executor gets nothing.
-    const env2 = await mountRealSessionOrchestrator({}, {
-      skills: { register: () => () => {}, list: async () => [...bodies.values()], get: async (name: string) => bodies.get(name) },
-    })
-    try {
-      const s2 = await activateReal(env2, 's-builtin-noproof')
-      const preStep2 = env2.listeners.get('agent/pre-step')?.[0]
-      assert.ok(preStep2)
-      await env2.tools.get('orchestrator_handoff')!.execute({ plan: '# Plan\n## Goal\nx\n## Steps\n1. a' }, { agent: s2.agent })
-      const dExec2 = await preStep2(
-        { agent: s2.agent, messages: [userMsg('Handoff accepted', 'steering')], signal: new AbortController().signal },
-        async () => ({ kind: 'enter', messages: [] }),
-      ) as { kind: string, messages: unknown[] }
-      assert.equal(dExec2.messages.length, 0)
-    } finally {
-      await env2.dispose()
+    // 3. A plan with Proof: quick or none: executor gets nothing (no heavy proof-it-works).
+    for (const proofLine of ['', '## Proof\nnone', '## Proof\nquick']) {
+      const env2 = await mountRealSessionOrchestrator({}, {
+        skills: { register: () => () => {}, list: async () => [...bodies.values()], get: async (name: string) => bodies.get(name) },
+      })
+      try {
+        const s2 = await activateReal(env2, `s-builtin-noproof-${proofLine.length}`)
+        const preStep2 = env2.listeners.get('agent/pre-step')?.[0]
+        assert.ok(preStep2)
+        await env2.tools.get('orchestrator_handoff')!.execute({ plan: `# Plan\n## Goal\nx\n## Steps\n1. a\n${proofLine}` }, { agent: s2.agent })
+        const dExec2 = await preStep2(
+          { agent: s2.agent, messages: [userMsg('Handoff accepted', 'steering')], signal: new AbortController().signal },
+          async () => ({ kind: 'enter', messages: [] }),
+        ) as { kind: string, messages: unknown[] }
+        assert.equal(dExec2.messages.length, 0, `no proof-it-works for "${proofLine}"`)
+      } finally {
+        await env2.dispose()
+      }
     }
   } finally {
     await env.dispose()
@@ -2984,7 +2996,7 @@ test('the tool-catalog source turns a scoped PTC view ([run_code]) into ptc-degr
     assert.equal(res.result.ok, true)
     assert.equal(res.result.value?.source, 'ptc-degraded')
     assert.equal(res.result.value?.reason, 'ptc')
-    assert.equal(res.result.value?.tools.length, 74)
+    assert.equal(res.result.value?.tools.length, 75)
   } finally {
     await env.fiber.dispose()
   }

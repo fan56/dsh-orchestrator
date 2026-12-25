@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.16.0 (2026-12-25)
+
+### Added
+
+- **Planner-callable decision model tool (`orchestrator_decide`)**: gated strictly on `decisionEnabled` + a valid backend/model pair (zero impact when disabled, denied by `tools/pre-execute` and `execute()` with explicit prompt-fallback guidance). Supports 1–8 typed `choice` / `noul` (bilateral criteria auto-fill) / `score` questions, built-in outbound secret scanning, fail-open `fallback: 'decide_directly'`, KV-cache-invariant mounting, and hot-toggle state notices.
+- **Explicit 3-tier proof mode (`full` | `quick` | `none`)**: planner chooses proof weight via `orchestrator_handoff({ proofMode })` and `## Proof` (`parsePlanProofMode`, `applyPlanProofMode`, `truncatePlanPreservingProof`, preserving legacy `required` alias). Only `full` injects `proof-it-works`; `quick` runs only the specified verification command(s) with no proof directory ceremony; `none` skips proof.
+
+### Changed
+
+- **Lean planner prompt & skill architecture**: extracted static role prompts into standalone `prompts/*.md` templates (`staticOrchestratorPrompt()` reduced ~36.5% while preserving byte-invariance and single-source policy placeholders), extracted `src/planner-skills.ts` with in-memory `SKILL.md` caching, and switched heavy bundled skills (`grill-me`, `grill-with-docs`, `domain-modeling`, `wayfinder`) to on-demand loading while preloading only `grilling` on first pass.
+- **Low-think executor plan contract & higher limits**: upgraded plan templates and worker instructions with explicit `## Tests & Verification` and `## Return contract`, raised `PLAN_MAX_CHARS` from `8000` to `16000` (preserving `## Proof` on truncation), and raised `TASK_INSTRUCTION_MAX_CHARS` from `2000` to `4000` to eliminate parallel handoff validation retry loops.
+
 ## 1.15.0 (2026-12-24)
 
 ### Added

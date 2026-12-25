@@ -13,9 +13,7 @@
  * touch the session's model selection, which also removes the one-step delay
  * an in-`pre-step` selection change used to cost.
  */
-import { existsSync, readFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { existsSync } from 'node:fs'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { LlmAdapter, ReasoningEffortId, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type {
@@ -44,9 +42,9 @@ import { nextReviewRound, roleEvent, roleProjectionDefinition, sameSelection } f
 import { baseValues, comboValues, isVirtualModel, resolveValues } from './workspace.js'
 import type { ConfigValues, RouteValues } from './workspace.js'
 import { ASK_RECORD, PHASE_RECORD, PLAN_MAX_CHARS, ROLE_RECORD, SUMMARY_MAX_CHARS, TASK_RECORD } from './types.js'
-import type { AskRecordPayload, PhaseTaskItem, PlanTaskSpec, Role, RoleEvent, RoleSelection, RoleUnitState, TaskRecordPayload, TaskResultSummary } from './types.js'
+import type { AskRecordPayload, PhaseTaskItem, PlanProofMode, PlanTaskSpec, Role, RoleEvent, RoleSelection, RoleUnitState, TaskRecordPayload, TaskResultSummary } from './types.js'
 import { BUILTIN_SKILLS } from './builtin-skills.js'
-import { NOTICES, decisionStyleStateNotice, executorStateNotice, extraToolsStateNotice, goalStatusStateNotice, plannerStateNotice, staticOrchestratorPrompt } from './prompts.js'
+import { NOTICES, decisionStyleStateNotice, decisionToolStateNotice, executorStateNotice, extraToolsStateNotice, goalStatusStateNotice, plannerStateNotice, staticOrchestratorPrompt } from './prompts.js'
 import { allTodosCompleted, hasInlineQuestions, looksDelivered } from './guards.js'
 import type {} from '@deepseek-ai/dsh-goal'
 import type { GoalActivation, GoalPhase } from '@deepseek-ai/dsh-goal'
@@ -89,13 +87,21 @@ import {
   type SaveState,
 } from './config-snapshot.js'
 import {
-  extractDependenciesFromInjectedMessages,
+  MAX_SKILL_INJECTIONS,
+  PLANNER_INJECTABLE,
+  collectBuiltinSkillQueue,
+  isInvocable,
+  readBuiltin,
+  skillInvocationMessage,
+  skillRunPlan,
+  slashSkillNames,
+} from './planner-skills.js'
+import { DECIDE, createPlannerDecideTool } from './planner-decide-tool.js'
+import {
   extractSkillDependencies,
   injectedSkillNamesIn,
-  matchMentionedUserOnlySkills,
   normalizeConfiguredSkills,
-  parsePlanProof,
-  renderSkillContent,
+  truncatePlanPreservingProof,
   visibleSkillInvocationsIn,
 } from './skills.js'
 import type { LlmCatalog, WizardValues } from './wizard.js'
@@ -115,146 +121,17 @@ declare module '@deepseek-ai/dsh-llm' {
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
 
 export const name = 'dsh-orchestrator'
+export { DECIDE } from './planner-decide-tool.js'
 export const ROUTE = 'dsh-orchestrator'
 export const HANDOFF = 'orchestrator_handoff'
 export const RUN_TASKS = 'orchestrator_run_tasks'
 /**
- * The planner's tools, as one set: the per-Agent registry adds or withdraws
- * both together, so a step never sees one without the other.
+ * Base planner tools (`orchestrator_handoff`, `git_inspect`). `orchestrator_decide`
+ * is mounted alongside them whenever `decisionEnabled` is true, staying stable
+ * across Planner ↔ Executor transitions for KV-cache invariance.
  */
-const PLANNER_TOOL_NAMES: readonly string[] = [HANDOFF, GIT_INSPECT]
-
-/** Built-in planner skills injected on the planner's first pass (plan-less). */
-const BUILTIN_PLANNER_SKILLS = ['grill-me', 'grill-with-docs', 'grilling', 'domain-modeling', 'wayfinder'] as const
-/** The proof gate skill, injected for the executor when the plan demands proof. */
-const PROOF_SKILL = 'proof-it-works' as const
-/**
- * The bundled skills the loop may inject at all. Every other bundled skill
- * (`research`, `prototype`) is reachable by name through the package but must
- * not be pulled in by dependency chasing: both tell the reader to dispatch a
- * background agent, which the planner cannot do, so injecting them into the
- * planner would only add dead instructions.
- */
-const PLANNER_INJECTABLE: ReadonlySet<string> = new Set([...BUILTIN_PLANNER_SKILLS, PROOF_SKILL])
-
-/**
- * A whitespace-bounded `/name` token in a direct user message, identical to
- * `dsh-tool-skill`'s `SKILL_GESTURE` (its `invokedSkillNames`, tool-skill
- * src/index.ts:429-450): only `source.kind === 'user'` text counts, so no
- * injected/steered source can forge a direct skill invocation.
- */
-const SLASH_SKILL_GESTURE = /(^|\s)\/([a-z0-9]+(?:-[a-z0-9]+)*)(?=\s|$)/g
-
-/** `/name` tokens from a step's direct user messages, deduped in first-seen order. */
-function slashSkillNames(messages: readonly UserMessage[]): string[] {
-  const names: string[] = []
-  for (const message of messages) {
-    if ((message.source as { kind?: unknown } | undefined)?.kind !== 'user') continue
-    SLASH_SKILL_GESTURE.lastIndex = 0
-    for (const block of message.content ?? []) {
-      if (block.type !== 'text' || typeof block.text !== 'string') continue
-      SLASH_SKILL_GESTURE.lastIndex = 0
-      for (const match of block.text.matchAll(SLASH_SKILL_GESTURE)) {
-        const name = match[2]
-        if (name !== undefined && !names.includes(name)) names.push(name)
-      }
-    }
-  }
-  return names
-}
-
-/** A minimal, schema-conformant plan for a direct skill run (Proof: none, single step). */
-function skillRunPlan(name: string): string {
-  return [
-    `# ${name} 直接执行`,
-    '',
-    '## Goal',
-    `按用户以 /${name} 直接调用的 user-only 技能指令完成工作，产出技能要求的文件。`,
-    '',
-    '## Steps',
-    `1. 严格按注入的 <skill_content name="${name}"> 执行，产出技能要求的文件 — verify: 读回产物文件确认内容非空`,
-    '',
-    '## Acceptance criteria',
-    '- 产物文件存在且内容非空；技能指令中的每一条要求都已落实。',
-    '',
-    '## Proof',
-    'none',
-    '',
-    '## Re-plan triggers',
-    '- 技能正文与用户参数冲突，或产物无法写入目标位置时，停止并报告给 planner。',
-  ].join('\n')
-}
-
-/** Package root (works from src/ at dev time and lib/ when installed). */
-const PACKAGE_ROOT = (() => {
-  const dir = dirname(fileURLToPath(import.meta.url))
-  const marker = (base: string): string => join(base, 'package.json')
-  for (const candidate of [dir, join(dir, '..')]) {
-    if (existsSync(marker(candidate))) return candidate
-  }
-  return join(dir, '..')
-})()
-
-/**
- * Strip a leading YAML frontmatter block (`---` / body / `---`) from a vendored
- * SKILL.md. `SkillDefinition.content` must be the instruction body after
- * metadata removal — the same shape the filesystem provider serves — so the
- * frontmatter (carried for the GitHub/manual install paths) is removed when
- * the file is registered. Tolerant: input that does not open with a `---`
- * line, or whose frontmatter block is never closed, is returned unchanged.
- */
-function stripFrontmatter(raw: string): string {
-  const firstLineEnd = raw.indexOf('\n')
-  if (firstLineEnd < 0 || raw.slice(0, firstLineEnd).replace(/\r$/, '') !== '---') return raw
-  let lineStart = firstLineEnd + 1
-  while (lineStart <= raw.length) {
-    const nextNewline = raw.indexOf('\n', lineStart)
-    const lineEnd = nextNewline < 0 ? raw.length : nextNewline
-    if (raw.slice(lineStart, lineEnd).replace(/\r$/, '') === '---') {
-      return raw.slice(nextNewline < 0 ? raw.length : nextNewline + 1).trim()
-    }
-    if (nextNewline < 0) return raw
-    lineStart = nextNewline + 1
-  }
-  return raw
-}
-
-/** The body of one bundled skill, or undefined when the package lacks it. */
-interface BuiltinBody {
-  readonly name: string
-  readonly content: string
-  readonly resourceBase: { kind: 'directory', path: string }
-}
-
-/**
- * Read a bundled skill straight from the package's `skills/` tree.
- *
- * This is the ONLY source for the loop's own skills: they are not registered
- * with the skills service, so a user's same-named copy under `~/.agents/skills`
- * can never shadow (or be shadowed by) the text the loop was built against.
- * A missing file is not fatal — the injection is simply skipped.
- */
-function readBuiltin(name: string): BuiltinBody | undefined {
-  const skill = BUILTIN_SKILLS.find(entry => entry.name === name)
-  if (skill === undefined) return undefined
-  try {
-    return {
-      name: skill.name,
-      content: stripFrontmatter(readFileSync(join(PACKAGE_ROOT, skill.contentPath), 'utf8')),
-      resourceBase: { kind: 'directory', path: join(PACKAGE_ROOT, dirname(skill.contentPath)) },
-    }
-  } catch {
-    return undefined
-  }
-}
-
-/** One skill injection: the canonical `<skill_content>` block as instructions context. */
-function skillInvocationMessage(skill: { name: string, content: string, provider: string, resourceBase?: unknown }): UserMessage {
-  return createUserMessage({
-    content: [{ type: 'text', text: renderSkillContent(skill as never) }],
-    source: { kind: 'skill-invocation', name: skill.name, form: 'instructions' },
-  })
-}
+const BASE_PLANNER_TOOL_NAMES: readonly string[] = [HANDOFF, GIT_INSPECT]
+const PLANNER_TOOL_NAMES_WITH_DECIDE: readonly string[] = [HANDOFF, GIT_INSPECT, DECIDE]
 
 const HANDOFF_DESCRIPTION
   = 'Planner only. Hand the plan to the executor model, which carries it out from the next step. '
@@ -491,16 +368,6 @@ export function describeOrchestratorError(phase: string, error: unknown): string
     return `dsh-orchestrator (${phase}) failed: ${detail} — @aiwayds/dsh-orchestrator loaded a different @deepseek-ai/dsh-session instance than the host (remove any nested node_modules/@deepseek-ai inside the plugin or cross-host pnpm link, then restart).`
   }
   return `dsh-orchestrator (${phase}) failed: ${detail}`
-}
-
-/** Upper bound on proxy-injected skills (direct + transitive) per step. */
-const MAX_SKILL_INJECTIONS = 12
-
-/** Can this user skill body be injected at all? (Built-ins skip this check.) */
-function isInvocable(skill: unknown): boolean {
-  if (typeof skill !== 'object' || skill === null) return false
-  const invocation = (skill as { invocation?: { userInvocable?: boolean, modelInvocable?: boolean } }).invocation
-  return invocation?.userInvocable === true || invocation?.modelInvocable === true
 }
 
 /** Auxiliary requests keep the planner route: larger window, strongest model. */
@@ -799,6 +666,8 @@ export default class Orchestrator extends Service {
   private readonly lastNotifiedGoalActive = new WeakMap<Session, boolean>()
   /** Canonical fingerprint (`extra.join('\0')`) of extra tools last notified to the planner. */
   private readonly lastNotifiedExtraTools = new WeakMap<Session, string>()
+  /** Last resolved `orchestrator_decide` label notified to the planner (`''` = off/unconfigured). */
+  private readonly lastNotifiedDecisionTool = new WeakMap<Session, string>()
   /**
    * A user Stop (`agent.cancel({kind:'user'})`) aborts the turn without ever
    * reaching `agent/turn-stopping`, so the role state stays frozen. Capture the
@@ -1023,6 +892,15 @@ export default class Orchestrator extends Service {
     const changed = (prev !== undefined && prev !== fp) || (prev === undefined && fp !== '')
     const cleared = prev !== undefined && prev !== '' && fp === ''
     return { tools, fp, changed, cleared }
+  }
+
+  /** Compare current `orchestrator_decide` availability against what the planner was last told. */
+  private decisionToolSnapshot(session: Session): { label: string, changed: boolean, cleared: boolean } {
+    const label = this.activeDecisionToolLabel() ?? ''
+    const prev = this.lastNotifiedDecisionTool.get(session)
+    const changed = (prev !== undefined && prev !== label) || (prev === undefined && label !== '')
+    const cleared = prev !== undefined && prev !== '' && label === ''
+    return { label, changed, cleared }
   }
 
   /**
@@ -1921,10 +1799,12 @@ export default class Orchestrator extends Service {
       }
       const extra = this.plannerExtraToolsOf(agent.session)
       const requireTodoChecklist = this.shouldRequirePlannerTodo(agent, exec.name)
-      const context: PlannerToolContext | undefined = (extra.length > 0 || requireTodoChecklist)
+      const decisionEnabled = this.activeDecisionToolLabel() !== undefined
+      const context: PlannerToolContext | undefined = (extra.length > 0 || requireTodoChecklist || decisionEnabled)
         ? {
           ...(extra.length > 0 ? { extraTools: new Set(extra) } : {}),
           ...(requireTodoChecklist ? { requireTodoChecklist: true } : {}),
+          ...(decisionEnabled ? { decisionEnabled: true } : {}),
         }
         : undefined
       return plannerDenialReason(exec.name, exec.arguments, context)
@@ -2092,6 +1972,11 @@ export default class Orchestrator extends Service {
           },
         },
         plan: { type: 'string', required: true, description: 'The complete plan as markdown, starting with a # heading.' },
+        proofMode: {
+          type: 'string',
+          enum: ['full', 'quick', 'none'],
+          description: 'Proof tier decided by planner: "full" (injects proof-it-works skill), "quick" (fast command/test verification only, no proof-it-works), or "none" (no proof needed).',
+        },
         notes: { type: 'string', description: 'Review notes: what the executor must fix on a send-back. Omit on the first handoff.' },
       },
       output: {
@@ -2151,7 +2036,15 @@ export default class Orchestrator extends Service {
           validatedTasks = rawTasks
           parallelizable = validation.parallelizable
         }
-        const truncated = plan.length > PLAN_MAX_CHARS
+        const rawProofMode = args.proofMode
+        if (rawProofMode !== undefined && rawProofMode !== 'full' && rawProofMode !== 'quick' && rawProofMode !== 'none') {
+          throw new Error(`Invalid proofMode "${String(rawProofMode)}"; expected "full", "quick", or "none"`)
+        }
+        const { plan: normalizedPlan, truncated } = truncatePlanPreservingProof(
+          plan,
+          PLAN_MAX_CHARS,
+          rawProofMode as PlanProofMode | undefined,
+        )
         const notes = args.notes?.trim() || null
         // Decision style fallback: the FIRST ask rides the session's
         // goal-setting moment (`create_goal`, before the planner writes the
@@ -2170,7 +2063,7 @@ export default class Orchestrator extends Service {
         try {
           this.roundTaskResults.delete(agent.session)
           event = this.transition(agent.session, 'executor', 'handoff', {
-            plan: truncated ? plan.slice(0, PLAN_MAX_CHARS) : plan,
+            plan: normalizedPlan,
             planTruncated: truncated,
             notes,
             selection: executor,
@@ -2207,6 +2100,13 @@ export default class Orchestrator extends Service {
       },
     })))
     ctx.effect(() => this.plannerToolRegistry.register(gitInspectTool), 'dsh-orchestrator: git_inspect tool')
+    ctx.effect(() => this.plannerToolRegistry.register(createPlannerDecideTool({
+      getRole: session => this.state(session).role,
+      isEnabled: () => this.config.decisionEnabled.get() === true,
+      timeoutMs: () => timeoutMsOf(this.config.decisionTimeoutMs.get()),
+      decide: (state, questions, signal) => this.caller().decide(state, questions, signal),
+      flushPendingUserRole: session => this.flushPendingUserRole(session),
+    })), 'dsh-orchestrator: orchestrator_decide tool')
 
     ctx.effect(() => this.executorToolRegistry.register(defineTool({
       name: RUN_TASKS,
@@ -3035,8 +2935,20 @@ export default class Orchestrator extends Service {
    * `set()` throws on a name the registry does not hold, so a registration
    * that failed to load would surface here instead of hiding silently.
    */
+  private activeDecisionToolLabel(): string | undefined {
+    if (this.config.decisionEnabled.get() !== true) return undefined
+    const route = decisionRouteLabels(this.config.decisionBackend.get(), this.config.decisionModel.get())
+    if (route.error !== undefined) return undefined
+    return `${route.backendLabel}/${route.modelLabel}`
+  }
+
   private syncPlannerTools(agent: Agent): void {
-    this.plannerToolRegistry.set(agent, this.plannerToolVisible(agent) ? PLANNER_TOOL_NAMES : [])
+    if (!this.plannerToolVisible(agent)) {
+      this.plannerToolRegistry.set(agent, [])
+      return
+    }
+    const tools = this.activeDecisionToolLabel() !== undefined ? PLANNER_TOOL_NAMES_WITH_DECIDE : BASE_PLANNER_TOOL_NAMES
+    this.plannerToolRegistry.set(agent, tools)
   }
 
   private subagentsService(): SubagentRuntimeLike | undefined {
@@ -3215,6 +3127,8 @@ export default class Orchestrator extends Service {
     this.lastNotifiedGoalActive.set(session, goalActive)
     const extra = this.extraToolsSnapshot(session)
     this.lastNotifiedExtraTools.set(session, extra.fp)
+    const dt = this.decisionToolSnapshot(session)
+    this.lastNotifiedDecisionTool.set(session, dt.label)
     return plannerStateNotice({
       plan: nextState.plan,
       reviewRound: nextState.reviewRound,
@@ -3226,6 +3140,8 @@ export default class Orchestrator extends Service {
       maxParallelTasks: limit(values.maxParallelTasks, 1, 8),
       ...(nextState.lastTaskResults.length > 0 ? { taskResults: nextState.lastTaskResults } : {}),
       ...(reviewHint === undefined ? {} : { reviewHint }),
+      ...(dt.label !== '' ? { decisionToolLabel: dt.label } : {}),
+      ...(dt.cleared ? { decisionToolCleared: true } : {}),
       ...(styleText === '' ? {} : { decisionStyleText: styleText }),
       extraTools: extra.tools,
       extraToolsCleared: extra.cleared,
@@ -3329,11 +3245,18 @@ export default class Orchestrator extends Service {
         const activated = this.state(session).role === 'planner' || this.pendingUserRole.get(session)?.role === 'planner'
         if (activated) {
           this.stepRole.set(session, 'planner')
+          let nextDecision = next
           const extra = this.extraToolsSnapshot(session)
           if (extra.tools.length > 0) {
             this.lastNotifiedExtraTools.set(session, extra.fp)
-            return withNotice(next, extraToolsStateNotice(extra.tools), 'Orchestrator: extra planner tools')
+            nextDecision = withNotice(nextDecision, extraToolsStateNotice(extra.tools), 'Orchestrator: extra planner tools')
           }
+          const dt = this.decisionToolSnapshot(session)
+          if (dt.label !== '') {
+            this.lastNotifiedDecisionTool.set(session, dt.label)
+            nextDecision = withNotice(nextDecision, decisionToolStateNotice(dt.label), 'Orchestrator: decision tool available')
+          }
+          return nextDecision
         }
         return next
       }
@@ -3431,17 +3354,20 @@ export default class Orchestrator extends Service {
       const goalActive = this.goalViewOf(agent)?.phase === 'active'
       const isGoalTurn = messages.some(message => message.source.kind === 'goal')
       const extra = this.extraToolsSnapshot(session)
+      const dt = this.decisionToolSnapshot(session)
       const needsNotice = state.role === 'executor'
         || state.plan !== null
         || isGoalTurn
         || this.dirtyDecisionStyle.has(session)
         || goalActive
         || extra.changed
+        || dt.changed
       if (!needsNotice) return decision
       const styleText = decisionStyleText(this.decisionStyle.get(session))
       if (styleText !== '') this.dirtyDecisionStyle.delete(session)
       this.lastNotifiedGoalActive.set(session, goalActive)
       this.lastNotifiedExtraTools.set(session, extra.fp)
+      this.lastNotifiedDecisionTool.set(session, dt.label)
       return withNotice(decision, plannerStateNotice({
         plan: null,
         reviewRound: 0,
@@ -3451,6 +3377,8 @@ export default class Orchestrator extends Service {
         goalActive,
         parallelEnabled: values.parallelEnabled,
         maxParallelTasks: limit(values.maxParallelTasks, 1, 8),
+        ...(dt.label !== '' ? { decisionToolLabel: dt.label } : {}),
+        ...(dt.cleared ? { decisionToolCleared: true } : {}),
         ...(styleText === '' ? {} : { decisionStyleText: styleText }),
         extraTools: extra.tools,
         extraToolsCleared: extra.cleared,
@@ -3508,6 +3436,15 @@ export default class Orchestrator extends Service {
         this.lastNotifiedExtraTools.set(session, extra.fp)
         nextDecision = withNotice(nextDecision, extraToolsStateNotice(extra.tools), 'Orchestrator: extra planner tools updated')
       }
+      const dt = this.decisionToolSnapshot(session)
+      if (dt.changed) {
+        this.lastNotifiedDecisionTool.set(session, dt.label)
+        nextDecision = withNotice(
+          nextDecision,
+          decisionToolStateNotice(dt.label || undefined),
+          dt.label !== '' ? 'Orchestrator: decision tool available' : 'Orchestrator: decision tool unavailable',
+        )
+      }
       return nextDecision
     }
     return decision
@@ -3547,47 +3484,32 @@ export default class Orchestrator extends Service {
 
       const visible = visibleSkillInvocationsIn(session)
       const alreadyInjected = injectedSkillNamesIn(decision.messages)
-      const queue: string[] = []
-      const queued = new Set<string>()
-      const enqueue = (name: string): void => {
-        if (!queued.has(name) && !alreadyInjected.has(name)) {
-          queued.add(name)
-          queue.push(name)
-        }
-      }
-
       const plan = this.state(session).plan
-      const proofRequired = plan !== null && parsePlanProof(plan) === 'required'
-
-      if (role === 'planner') {
-        if (hasUser) {
-          for (const name of normalizeConfiguredSkills(this.config.plannerSkills.get())) {
-            if (!visible.has(name)) enqueue(name)
-          }
-          // The loop's own audit skill set, planner first pass only (plan-less).
-          if (plan === null) {
-            for (const builtin of BUILTIN_PLANNER_SKILLS) enqueue(builtin)
-          }
-        }
-        // Review pass: the planner re-checks the proof gate with the same skill.
-        if (proofRequired) enqueue(PROOF_SKILL)
-        // Mention-based injection of user-only skills (planner only). Built-in
-        // names are always resolved from the package, so a user copy of
-        // `grilling` cannot replace the loop's own text.
-        const listed = skills === undefined ? [] : await skills.list(lookup)
+      let userOnlyNames: string[] = []
+      if (role === 'planner' && skills !== undefined) {
+        const listed = await skills.list(lookup)
         if (signal.aborted) return decision
-        const userOnlyNames = listed
+        userOnlyNames = listed
           .filter(s => !s.invocation.modelInvocable && s.invocation.userInvocable)
           .map(s => s.name)
-        for (const mentioned of matchMentionedUserOnlySkills(messages, userOnlyNames)) {
-          enqueue(mentioned)
+      }
+      const queue = collectBuiltinSkillQueue({
+        role,
+        plan,
+        hasUser,
+        messages,
+        configuredSkills: normalizeConfiguredSkills(this.config.plannerSkills.get()),
+        visible,
+        alreadyInjected,
+        decisionMessages: decision.messages,
+        userOnlyNames,
+      })
+      const queued = new Set(queue)
+      const enqueue = (skillName: string): void => {
+        if (!queued.has(skillName) && !alreadyInjected.has(skillName)) {
+          queued.add(skillName)
+          queue.push(skillName)
         }
-        for (const dep of extractDependenciesFromInjectedMessages(decision.messages)) {
-          if (!visible.has(dep)) enqueue(dep)
-        }
-      } else {
-        // Executor: only the proof gate, nothing else.
-        if (proofRequired) enqueue(PROOF_SKILL)
       }
 
       if (queue.length === 0) return decision
@@ -3739,6 +3661,7 @@ export default class Orchestrator extends Service {
     this.dirtyDecisionStyle.delete(session)
     this.lastNotifiedGoalActive.delete(session)
     this.lastNotifiedExtraTools.delete(session)
+    this.lastNotifiedDecisionTool.delete(session)
     this.plannerTools.delete(session)
     this.plannerTodoGateStep.delete(session)
     this.telemetryPending.delete(session)

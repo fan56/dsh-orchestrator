@@ -21,6 +21,7 @@ import {
   JevInvalidResponseError,
   type JevAnswer,
   type JevAnswers,
+  type JevQuestions,
 } from '@aiwayds/dsh-jev-core'
 import { modelFor, resolveBackend } from './backends.js'
 import { isDecisionConfigured, resolveDecisionKey } from './key.js'
@@ -51,6 +52,19 @@ export type DecisionResult =
     answers: JevAnswers
     /** Confidence of the primary answer, in [0, 1]; undefined when the model gave none. */
     confidence: number | undefined
+    latencyMs: number
+    model: string
+    /** True when the state was cut before sending. */
+    truncated: boolean
+  }
+
+/** Outcome of an ad-hoc planner `decide()` call (outside the 3 fixed telemetry sites). */
+export type DecisionCustomResult =
+  | { kind: 'off' }
+  | { kind: 'failed', code: string, message: string }
+  | {
+    kind: 'ok'
+    answers: JevAnswers
     latencyMs: number
     model: string
     /** True when the state was cut before sending. */
@@ -153,6 +167,8 @@ export interface DecisionCaller {
   classify(text: string, signal?: AbortSignal, messageId?: string): Promise<DecisionResult>
   review(report: string, plan: string | null, signal?: AbortSignal, messageId?: string): Promise<DecisionResult>
   goal(context: string, signal?: AbortSignal, messageId?: string): Promise<DecisionResult>
+  /** Ad-hoc planner decision call gated only by `decisionEnabled` (does not alter `bySite`). */
+  decide(state: string, questions: JevQuestions, signal?: AbortSignal): Promise<DecisionCustomResult>
   /** A notice for a classification result, or undefined when there is nothing to inject. */
   classifyNotice(result: DecisionResult): string | undefined
   /** A review hint for a result, or undefined. */
@@ -279,24 +295,23 @@ export function decisionCaller(deps: DecisionCallerDeps): DecisionCaller {
     return result
   }
 
-  async function attempt(
-    site: DecisionSite,
+  async function executeDecision(
     state: string,
+    questions: JevQuestions,
     signal: AbortSignal | undefined,
     aborted: () => boolean,
-  ): Promise<DecisionResult> {
+    site?: DecisionSite,
+  ): Promise<
+    | { kind: 'off' }
+    | { kind: 'failed', code: string, message: string }
+    | { kind: 'ok', answers: JevAnswers, latencyMs: number, model: string, truncated: boolean }
+  > {
     let backend
     let model
     try {
       backend = resolveBackend(deps.config.decisionBackend.get())
-      // Resolved here, before any counter moves: `modelFor` rejects a pin that
-      // the backend cannot serve (e.g. `gemini-decision-1` on `native`), and a
-      // config mistake must land as a skipped attempt, not as a throw out of a
-      // `turn-stopping` listener or as a phantom call in the usage counter.
       model = modelFor(backend, deps.config.decisionModel.get())
     } catch (error: unknown) {
-      // A reserved/unknown backend or an unservable model pin is a config
-      // state, never a loop-breaking throw.
       stats.skipped += 1
       return { kind: 'failed', code: 'backend', message: error instanceof Error ? error.message : String(error) }
     }
@@ -310,12 +325,11 @@ export function decisionCaller(deps: DecisionCallerDeps): DecisionCaller {
       stats.skipped += 1
       return { kind: 'failed', code: 'no-key', message: `no API key for the ${backend.name} decision backend` }
     }
-    const questions = site === 'classify' ? classifyQuestions() : site === 'review' ? reviewQuestions() : goalQuestions()
     const timeoutMs = deps.config.decisionTimeoutMs.get()
     const { text, truncated } = truncateState(state)
     const started = now()
     stats.calls += 1
-    stats.bySite[site] += 1
+    if (site !== undefined) stats.bySite[site] += 1
     try {
       const result = await askDecision(
         { backend, model, timeoutMs },
@@ -330,24 +344,12 @@ export function decisionCaller(deps: DecisionCallerDeps): DecisionCaller {
       const elapsed = now() - started
       return {
         kind: 'ok',
-        site,
         answers: result.answers,
-        confidence: confidenceOf(site, result.answers),
-        // jev-core reports the wire exchange; a transport that measured nothing
-        // falls back to our own clock so the field is never zero.
         latencyMs: result.latencyMs > 0 ? result.latencyMs : elapsed,
         model: result.model,
         truncated,
       }
     } catch (error: unknown) {
-      // A step cancelled mid-flight is not a decision failure: nothing is
-      // wrong with the layer, so the failure counter must not move. The call
-      // itself stays counted — the request did reach the wire, and pretending
-      // otherwise under-reports what the provider may bill.
-      //
-      // A deadline is not a cancellation even though it arrives as one: it is
-      // a real outcome (`failed/timeout`) the status line has to show, and it
-      // reads identically on both transports.
       if (aborted() && !timedOut(signal) && !(error instanceof JevError)) {
         return { kind: 'off' }
       }
@@ -364,6 +366,46 @@ export function decisionCaller(deps: DecisionCallerDeps): DecisionCaller {
     }
   }
 
+  async function attempt(
+    site: DecisionSite,
+    state: string,
+    signal: AbortSignal | undefined,
+    aborted: () => boolean,
+  ): Promise<DecisionResult> {
+    const questions = site === 'classify' ? classifyQuestions() : site === 'review' ? reviewQuestions() : goalQuestions()
+    const res = await executeDecision(state, questions, signal, aborted, site)
+    if (res.kind !== 'ok') return res
+    return {
+      kind: 'ok',
+      site,
+      answers: res.answers,
+      confidence: confidenceOf(site, res.answers),
+      latencyMs: res.latencyMs,
+      model: res.model,
+      truncated: res.truncated,
+    }
+  }
+
+  async function decide(
+    state: string,
+    questions: JevQuestions,
+    signal?: AbortSignal,
+  ): Promise<DecisionCustomResult> {
+    try {
+      if (deps.config.decisionEnabled.get() !== true) return { kind: 'off' }
+      const aborted = (): boolean => signal?.aborted === true
+      if (aborted() && !timedOut(signal)) return { kind: 'off' }
+      return await executeDecision(state, questions, signal, aborted)
+    } catch (error: unknown) {
+      stats.skipped += 1
+      return {
+        kind: 'failed',
+        code: 'internal',
+        message: error instanceof Error ? error.message : String(error),
+      }
+    }
+  }
+
   return {
     classify: (text, signal, messageId) => run('classify', text, signal, messageId),
     review: (report, plan, signal, messageId) => {
@@ -373,6 +415,7 @@ export function decisionCaller(deps: DecisionCallerDeps): DecisionCaller {
       return run('review', state, signal, messageId)
     },
     goal: (context, signal, messageId) => run('goal', context, signal, messageId),
+    decide,
     classifyNotice: (result) => (result.kind === 'ok' ? renderClassifyNotice(result.answers as never) : undefined),
     reviewHint: (result) => (result.kind === 'ok' ? renderReviewHint(result.answers as never) : undefined),
     goalHint: (result) => (result.kind === 'ok' ? renderGoalHint(result.answers as never) : undefined),

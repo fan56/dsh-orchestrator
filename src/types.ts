@@ -378,8 +378,11 @@ declare module '@deepseek-ai/dsh-session/types' {
   }
 }
 
-/** Plan text longer than this is cut (the executor gets the head). */
-export const PLAN_MAX_CHARS = 8000
+/** Plan proof tier decided by planner: full (heavy proof-it-works skill), quick (fast check only), or none. */
+export type PlanProofMode = 'full' | 'quick' | 'none'
+
+/** Plan text longer than this is cut (the executor gets the head; proof section preserved). */
+export const PLAN_MAX_CHARS = 16000
 
 /** Final summary text longer than this is cut when frozen into a `'done'` record. */
 export const SUMMARY_MAX_CHARS = 4000
@@ -406,7 +409,7 @@ export const MAX_PLAN_TASKS = 20
 export const TASK_TITLE_MAX_CHARS = 120
 
 /** Maximum chars for a single task's self-contained instruction. */
-export const TASK_INSTRUCTION_MAX_CHARS = 2000
+export const TASK_INSTRUCTION_MAX_CHARS = 4000
 
 /** Maximum chars for a single task's verify command or check. */
 export const TASK_VERIFY_MAX_CHARS = 500

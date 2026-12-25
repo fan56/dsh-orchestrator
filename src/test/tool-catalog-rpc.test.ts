@@ -81,7 +81,7 @@ test('toolCatalogOf: an empty list falls back to the static catalog with source 
   const reply = toolCatalogOf([], undefined, {}, 0)
   assert.equal(reply.source, 'static')
   assert.equal(reply.reason, 'empty')
-  assert.equal(reply.tools.length, 74)
+  assert.equal(reply.tools.length, 75)
   // A non-empty raw list whose entries all get filtered out degrades the same way.
   const filtered = toolCatalogOf([{ name: 'not valid', description: '' }, { name: 'orchestrator_run_tasks', description: '' }], undefined, {}, 0)
   assert.equal(filtered.source, 'static')
@@ -92,7 +92,7 @@ test('toolCatalogOf: a lone run_code entry is detected as ptc-degraded', () => {
   const reply = toolCatalogOf([{ name: 'run_code', description: 'PTC entry' }], undefined, {}, 0)
   assert.equal(reply.source, 'ptc-degraded')
   assert.equal(reply.reason, 'ptc')
-  assert.equal(reply.tools.length, 74)
+  assert.equal(reply.tools.length, 75)
   assert.equal(reply.tools.some(tool => tool.name === 'run_code' && tool.denied), true)
   // run_code with a companion is a normal live list (not the PTC root shape).
   const live = toolCatalogOf([{ name: 'run_code', description: '' }, { name: 'read', description: '' }], undefined, {}, 0)
@@ -112,11 +112,11 @@ test('toolCatalogOf: a lone run_code entry is detected as ptc-degraded', () => {
   assert.equal(duplicated.source, 'ptc-degraded')
 })
 
-test('toolCatalogOf: the static catalog equals PLANNER_ALLOWED_TOOLS plus PLANNER_DENIED_GROUPS (74 names, single source of truth)', () => {
+test('toolCatalogOf: the static catalog equals PLANNER_ALLOWED_TOOLS plus PLANNER_DENIED_GROUPS (75 names, single source of truth)', () => {
   const expected = new Set<string>([...PLANNER_ALLOWED_TOOLS, ...DENIED_NAMES])
   const reply = toolCatalogOf([], undefined, {}, 0)
-  assert.equal(reply.tools.length, 74)
-  assert.equal(expected.size, 74)
+  assert.equal(reply.tools.length, 75)
+  assert.equal(expected.size, 75)
   assert.deepEqual(new Set(reply.tools.map(tool => tool.name)), expected)
   for (const tool of reply.tools) {
     assert.equal(tool.description, '')
@@ -137,12 +137,12 @@ test('toolCatalogOf: ToolRegistryUnavailableError by code or name degrades with 
   const unavailable = toolCatalogOf(undefined, 'unavailable', {}, 0)
   assert.equal(unavailable.source, 'static')
   assert.equal(unavailable.reason, 'unavailable')
-  assert.equal(unavailable.tools.length, 74)
+  assert.equal(unavailable.tools.length, 75)
 
   const composition = toolCatalogOf(undefined, 'composition', {}, 0)
   assert.equal(composition.source, 'static')
   assert.equal(composition.reason, 'composition')
-  assert.equal(composition.tools.length, 74)
+  assert.equal(composition.tools.length, 75)
 })
 
 test('toolCatalogOf: used counts overlay every branch and sessions is passed through', () => {
@@ -323,7 +323,7 @@ test('the route degrades to unavailable when listTools returns undefined or a no
     if (json.result.ok) {
       assert.equal(json.result.value.source, 'static')
       assert.equal(json.result.value.reason, 'unavailable')
-      assert.equal(json.result.value.tools.length, 74)
+      assert.equal(json.result.value.tools.length, 75)
     }
   }
 })
