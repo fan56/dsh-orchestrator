@@ -5,7 +5,6 @@
   <p>
     <a href="https://www.npmjs.com/package/@aiwayds/dsh-orchestrator"><img src="https://img.shields.io/npm/v/@aiwayds/dsh-orchestrator" alt="npm version"></a>
     <a href="https://github.com/fan56/dsh-orchestrator/actions/workflows/ci.yml"><img src="https://github.com/fan56/dsh-orchestrator/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-    <a href="https://github.com/fan56/dsh-orchestrator/blob/master/package.json"><img src="https://img.shields.io/badge/license-Apache--2.0-2f6f4f" alt="License: Apache-2.0"></a>
     <a href="https://github.com/fan56/dsh-orchestrator/stargazers"><img src="https://img.shields.io/github/stars/fan56/dsh-orchestrator" alt="GitHub stars"></a>
   </p>
   <p>English | <a href="README.zh-CN.md">简体中文</a></p>
@@ -84,5 +83,5 @@ If the requirement is unclear, the planner asks you questions first; if the revi
 <div align="center">
   <p><strong>If this loop saves you time</strong></p>
   <p><a href="https://github.com/fan56/dsh-orchestrator/stargazers">Star it on GitHub</a> · <a href="https://xhslink.cn/o/Qf1iWPJZiM">Follow the author on Xiaohongshu</a></p>
-  <p><sub>Apache-2.0 License · <a href="https://github.com/fan56/dsh-orchestrator">fan56/dsh-orchestrator</a></sub></p>
+  <p><sub>Apache 2.0-NC License · <a href="https://github.com/fan56/dsh-orchestrator">fan56/dsh-orchestrator</a></sub></p>
 </div>

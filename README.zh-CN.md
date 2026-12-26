@@ -5,7 +5,6 @@
   <p>
     <a href="https://www.npmjs.com/package/@aiwayds/dsh-orchestrator"><img src="https://img.shields.io/npm/v/@aiwayds/dsh-orchestrator" alt="npm 版本"></a>
     <a href="https://github.com/fan56/dsh-orchestrator/actions/workflows/ci.yml"><img src="https://github.com/fan56/dsh-orchestrator/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-    <a href="https://github.com/fan56/dsh-orchestrator/blob/master/package.json"><img src="https://img.shields.io/badge/license-Apache--2.0-2f6f4f" alt="License: Apache-2.0"></a>
     <a href="https://github.com/fan56/dsh-orchestrator/stargazers"><img src="https://img.shields.io/github/stars/fan56/dsh-orchestrator" alt="GitHub stars"></a>
   </p>
   <p><a href="README.md">English</a> | 简体中文</p>
@@ -84,5 +83,5 @@ dsh plugin --profile desktop add @aiwayds/dsh-orchestrator
 <div align="center">
   <p><strong>如果这套循环帮你省下了时间</strong></p>
   <p><a href="https://github.com/fan56/dsh-orchestrator/stargazers">去 GitHub 点个 Star</a> · <a href="https://xhslink.cn/o/Qf1iWPJZiM">关注作者小红书主页</a></p>
-  <p><sub>Apache-2.0 License · <a href="https://github.com/fan56/dsh-orchestrator">fan56/dsh-orchestrator</a></sub></p>
+  <p><sub>Apache 2.0-NC License · <a href="https://github.com/fan56/dsh-orchestrator">fan56/dsh-orchestrator</a></sub></p>
 </div>
