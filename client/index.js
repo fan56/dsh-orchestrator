@@ -47,6 +47,8 @@ window.__ModuleLoader__.load({
     const PANEL_ID = 'orchestrator'
     /** Key the Plugins page dispatches for this bundle's row (see cordis.patch.yml). */
     const ROW_KEY = '@aiwayds/dsh-orchestrator#dsh-orchestrator'
+    /** Key the Plugin Detail Settings tab dispatches for this bundle (`plugins.bundle.config`). */
+    const BUNDLE_KEY = '@aiwayds/dsh-orchestrator'
     /** The plugin's own virtual route; a role must never point at it. */
     const VIRTUAL = 'dsh-orchestrator'
     /** Scope sentinel for the global layer; workspace scopes are absolute paths. */
@@ -208,6 +210,10 @@ window.__ModuleLoader__.load({
         workspaceScopedTitle: '按工作区独立保存',
         workspaceScopedOn: '开：改动写入当前工作区，其他工作区不受影响。',
         workspaceScopedOff: '关：所有工作区共用下面的全局配置，已保存的工作区配置保留但不生效。',
+        showInSidebarTitle: '显示在左侧导航栏',
+        showInSidebarHintOn: '开：左侧导航栏显示 Orchestrator 快捷入口。',
+        showInSidebarHintOff: '关：隐藏左侧导航栏入口；仍可在插件详情的「设置」中打开并重新开启。',
+        showInSidebarScopeOnly: '（仅全局作用域可改）',
         noWorkspaces: '还没有已注册的工作区：先在左侧添加工作区，或先在全局作用域配置。',
         workspaceOnlyHint: '这一层只写与全局不同的值；改回与全局一致会自动继承全局。',
         workspaceFallback: '（工作区）',
@@ -551,6 +557,10 @@ window.__ModuleLoader__.load({
         workspaceScopedTitle: 'Separate configuration per workspace',
         workspaceScopedOn: 'On: changes go to the current workspace and leave other workspaces alone.',
         workspaceScopedOff: 'Off: every workspace uses the global configuration below; saved workspace values stay on disk but are ignored.',
+        showInSidebarTitle: 'Show in left sidebar',
+        showInSidebarHintOn: 'On: show the Orchestrator shortcut in the left sidebar.',
+        showInSidebarHintOff: 'Off: hide the sidebar entry; you can still manage and re-enable it here in Plugin Settings.',
+        showInSidebarScopeOnly: '(global scope only)',
         noWorkspaces: 'No workspace is registered yet: add one in the sidebar first, or configure the global scope.',
         workspaceOnlyHint: 'This layer stores only values that differ from the global one; matching the global value inherits it again.',
         workspaceFallback: '(workspace)',
@@ -840,6 +850,11 @@ window.__ModuleLoader__.load({
       return !(values !== null && typeof values === 'object' && values.workspaceScoped === false)
     }
 
+    /** Whether the left-sidebar shortcut is visible (schema default: on). */
+    function showInSidebarOf(values) {
+      return !(values !== null && typeof values === 'object' && values.showInSidebar === false)
+    }
+
     /** The saved per-workspace overrides, tolerant of a missing or invalid map. */
     function overridesOf(values) {
       const map = values !== null && typeof values === 'object' ? values.workspaces : undefined
@@ -888,6 +903,7 @@ window.__ModuleLoader__.load({
       return {
         enabled: values !== null && typeof values === 'object' && values.enabled === true,
         workspaceScoped: scopedOf(values),
+        showInSidebar: showInSidebarOf(values),
         planner: routeOf(values, 'planner'),
         executor: routeOf(values, 'executor'),
         combos: combosOf(values),
@@ -1020,6 +1036,7 @@ window.__ModuleLoader__.load({
       }
       put(['enabled'], next.enabled, accepted.enabled)
       put(['workspaceScoped'], next.workspaceScoped, accepted.workspaceScoped)
+      put(['showInSidebar'], next.showInSidebar, accepted.showInSidebar)
       put(['quotaEnabled'], next.quotaEnabled, accepted.quotaEnabled)
       put(['parallelEnabled'], next.parallelEnabled, accepted.parallelEnabled)
       put(['parallelFailurePolicy'], next.parallelFailurePolicy, accepted.parallelFailurePolicy)
@@ -1313,6 +1330,7 @@ window.__ModuleLoader__.load({
       return {
         enabled: typeof source.enabled === 'boolean' ? source.enabled : base.enabled,
         workspaceScoped: base.workspaceScoped,
+        showInSidebar: base.showInSidebar,
         planner: route('planner'),
         executor: route('executor'),
         combos: base.combos,
@@ -3139,6 +3157,25 @@ window.__ModuleLoader__.load({
             fbSpan('workspaceScoped'),
           ),
         ),
+        h('div', { style: S.switchRow },
+          h('input', {
+            id: 'dsh-orchestrator-show-in-sidebar',
+            type: 'checkbox',
+            className: 'dsh-orc-cfg__switch',
+            style: S.switch,
+            checked: values.showInSidebar !== false,
+            disabled: disabled || scopedPath !== null,
+            'data-field': 'showInSidebar',
+            onChange: event => { change(current => ({ ...current, showInSidebar: event.target.checked }), { field: 'showInSidebar' }) },
+          }),
+          h('div', {},
+            h('label', { htmlFor: 'dsh-orchestrator-show-in-sidebar', style: S.label }, t('showInSidebarTitle')),
+            h('p', { style: S.hint },
+              t(values.showInSidebar !== false ? 'showInSidebarHintOn' : 'showInSidebarHintOff'),
+              scopedPath !== null ? ` ${t('showInSidebarScopeOnly')}` : ''),
+            fbSpan('showInSidebar'),
+          ),
+        ),
         scoped
           ? h('div', { style: S.scopeGroup },
             h('span', { style: S.scopeLabel }, t('scopeTitle')),
@@ -3967,25 +4004,38 @@ window.__ModuleLoader__.load({
      */
     function OrchestratorPanel(props) {
       const t = (typeof props.t === 'function' ? props.t : (key) => key)
-      const form = props.orchestratorForm
-      const [state, setState] = useState(() => (form && typeof form.getSnapshot === 'function' ? form.getSnapshot() : undefined))
+      const providedForm = props.form !== undefined ? props.form : undefined
+      const liveForm = props.orchestratorForm
+      const [liveState, setLiveState] = useState(() => (liveForm && typeof liveForm.getSnapshot === 'function' ? liveForm.getSnapshot() : undefined))
       useEffect(() => {
-        if (!form || typeof form.subscribe !== 'function') return undefined
-        setState(form.getSnapshot())
-        return form.subscribe(() => { setState(form.getSnapshot()) })
-      }, [form])
+        if (providedForm !== undefined || !liveForm || typeof liveForm.subscribe !== 'function') return undefined
+        setLiveState(liveForm.getSnapshot())
+        return liveForm.subscribe(() => { setLiveState(liveForm.getSnapshot()) })
+      }, [providedForm, liveForm])
+
+      const state = providedForm !== undefined
+        ? providedForm.state
+        : (liveForm && typeof liveForm.getSnapshot === 'function' ? liveState : (liveForm ? liveForm.state : undefined))
+      const mutate = providedForm !== undefined
+        ? providedForm.mutate
+        : (liveForm && typeof liveForm.mutate === 'function' ? (ops, revision) => liveForm.mutate(ops, revision) : undefined)
+
+      if (props.embedded === true) {
+        if (!state) return h('p', { style: S.status }, t('unavailable'))
+        return h(FormBody, { t, state, mutate, layout: 'row' })
+      }
 
       // The panel root is the token-scope root AND the scroll root of the
       // sidebar slot (bounded flex, PANEL_CSS `.dsh-orc-cfg--panel`); the
       // inline height/overflow/padding of the old S.panel moved there.
       return h('div', { className: 'dsh-orc-cfg dsh-orc-cfg--panel', style: S.panel, 'data-orchestrator-panel': '' },
-        // Title block renders here only; the row path never produces this DOM.
+        // Title block renders here only; the row and bundle paths never produce this DOM.
         h('header', { className: 'dsh-orc-cfg__head', style: S.panelHead },
           h('h1', { style: S.panelTitle }, t('panelTitle')),
           h('p', { style: S.panelDesc }, t('panelDesc')),
         ),
-        form && state
-          ? h(FormBody, { t, state, mutate: (ops, revision) => form.mutate(ops, revision), layout: 'panel' })
+        state
+          ? h(FormBody, { t, state, mutate, layout: 'panel' })
           : h('p', { style: S.status }, t('unavailable')),
       )
     }
@@ -6008,7 +6058,7 @@ body[data-ds-dark-theme] .dsh-orc-cfg{
 .dsh-orc-cfg--panel > *{flex-shrink:0}
 .dsh-orc-cfg--panel .dsh-orc-cfg__body{max-width:1040px;margin-inline:auto;width:100%}
 .dsh-orc-cfg--panel[data-narrow="1"]{padding:calc(14px + min(var(--dsh-frame-top-clearance,0px), var(--dsh-frame-leading-clearance,0px))) 16px 32px}
-.dsh-orc-cfg--row{max-width:960px;margin-inline:auto}
+.dsh-orc-cfg--row{max-width:960px;margin-inline:auto;width:100%;box-sizing:border-box;min-width:0}
 /* Both paths query this box; the row root carries it directly. */
 .dsh-orc-cfg__body{container-type:inline-size;container-name:dsh-orc-cfg;display:grid;gap:12px;min-width:0}
 /* ---- sticky tab bar (panel path only; row path never sticks) ---- */
@@ -6954,14 +7004,30 @@ body[data-ds-dark-theme] .dsh-orc-cfg{
      * the Plugins row page is handed. Module-level because the toggle renders
      * outside `apply`'s scope; `pluginCtx` carries the context in.
      */
-    function panelFormOf(ctx) {
+    function rawPanelFormOf(ctx) {
       const forms = typeof ctx.get === 'function' ? ctx.get('configForms') : undefined
-      const form = forms && typeof forms.get === 'function' ? forms.get(ENTRY_ID) : undefined
+      return forms && typeof forms.get === 'function' ? forms.get(ENTRY_ID) : undefined
+    }
+
+    function panelFormOf(ctx) {
+      const form = rawPanelFormOf(ctx)
       if (!form) return undefined
       return {
         getSnapshot: () => form.getSnapshot(),
         subscribe: (listener) => form.subscribe(listener),
         mutate: (ops, revision) => form.mutate(ops, revision),
+      }
+    }
+
+    /** Fail-open sidebar visibility read: visible unless config is ready with `showInSidebar === false`. */
+    function sidebarVisibleFromForm(form) {
+      if (!form || typeof form.getSnapshot !== 'function') return true
+      try {
+        const snapshot = form.getSnapshot()
+        if (!snapshot || snapshot.status !== 'ready') return true
+        return snapshot.value?.showInSidebar !== false
+      } catch (_formFailure) {
+        return true
       }
     }
 
@@ -7259,6 +7325,13 @@ body[data-ds-dark-theme] .dsh-orc-cfg{
         locale: NS,
       }, RowConfigPage)), 'dsh-orchestrator: row configuration page')
 
+      ctx.effect(() => ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
+        name: 'plugins.bundle.config',
+        key: BUNDLE_KEY,
+        locale: NS,
+        inject: () => ({ orchestratorForm: panelFormOf(ctx), embedded: true }),
+      }, OrchestratorPanel)), 'dsh-orchestrator: bundle configuration page')
+
       // The central page behind the sidebar entry. Registered as its own main
       // key, so selecting it never binds a Session and leaving it returns to
       // the conversation untouched.
@@ -7272,14 +7345,70 @@ body[data-ds-dark-theme] .dsh-orc-cfg{
       }), 'dsh-orchestrator: settings panel')
 
       // One id, two seats: the panel list draws the label and owns selection,
-      // this half owns the glyph and the page.
-      ctx.effect(() => ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
-        name: 'sidebar.panellist',
-        id: PANEL_ID,
-        order: 20,
-        label: () => ctx.locale.bind(NS)('panelLabel'),
-        locale: NS,
-      }, OrchestratorPanelIcon)), 'dsh-orchestrator: sidebar entry')
+      // this half owns the glyph and the page. Reactively mount/unmount based
+      // on `showInSidebar` (fail-open to visible while configForms is absent
+      // or loading/error).
+      let sidebarDispose = null
+      let sidebarFormUnsub = null
+      let sidebarForm = null
+      let sidebarDisposed = false
+      const syncSidebar = (form) => {
+        if (sidebarDisposed) return
+        const show = sidebarVisibleFromForm(form)
+        if (show && sidebarDispose === null) {
+          sidebarDispose = ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+            name: 'sidebar.panellist',
+            id: PANEL_ID,
+            order: 20,
+            label: () => ctx.locale.bind(NS)('panelLabel'),
+            locale: NS,
+          }, OrchestratorPanelIcon))
+        } else if (!show && sidebarDispose !== null) {
+          const dispose = sidebarDispose
+          sidebarDispose = null
+          if (typeof dispose === 'function') dispose()
+        }
+      }
+      const bindSidebarForm = (form) => {
+        if (sidebarDisposed) return
+        if (form === sidebarForm) {
+          syncSidebar(form)
+          return
+        }
+        if (typeof sidebarFormUnsub === 'function') {
+          sidebarFormUnsub()
+          sidebarFormUnsub = null
+        }
+        sidebarForm = form
+        if (form && typeof form.subscribe === 'function') {
+          sidebarFormUnsub = form.subscribe(() => { syncSidebar(form) })
+        }
+        syncSidebar(form)
+      }
+      ctx.effect(() => {
+        sidebarDisposed = false
+        bindSidebarForm(rawPanelFormOf(ctx))
+        return () => {
+          sidebarDisposed = true
+          if (typeof sidebarFormUnsub === 'function') {
+            sidebarFormUnsub()
+            sidebarFormUnsub = null
+          }
+          sidebarForm = null
+          if (typeof sidebarDispose === 'function') {
+            const dispose = sidebarDispose
+            sidebarDispose = null
+            dispose()
+          }
+        }
+      }, 'dsh-orchestrator: sidebar entry')
+      if (typeof ctx.inject === 'function') {
+        ctx.inject(['configForms'], (scope) => {
+          const forms = scope && scope.configForms ? scope.configForms : (typeof ctx.get === 'function' ? ctx.get('configForms') : undefined)
+          const form = forms && typeof forms.get === 'function' ? forms.get(ENTRY_ID) : undefined
+          if (form) bindSidebarForm(form)
+        })
+      }
 
       // Role transitions as transcript rows. The engine matches the plugin
       // records by type, so each switch keeps its log position across reloads.
@@ -7361,7 +7490,7 @@ body[data-ds-dark-theme] .dsh-orc-cfg{
       inject: ['slots', 'locale', 'remote', 'remote:models', 'remote:session', 'uiConversation'],
       apply,
       __test: {
-        NS, ROW_KEY, VIRTUAL, ROLE_RECORD, PHASE_RECORD, LIMITS, DOCK_CSS, TOGGLE_CSS, PANEL_CSS, dictionaries, normalize, combosOf, routeText, sameRoute, routeReady, routeTouched, validate, errorsToFields, diffOps, planSteps, stepChips, stripMarkdownLine, cardOf, mutePhaseReplies, isTranscriptMutation, modelLabel, REASON_KEYS, clockOf, plannerTimelineDefinition, executorTimelineDefinition, finalTimelineDefinition, offTimelineDefinition, OffBoundaryCard, statusKeyOf, OrchestratorPhaseCard, FinalReplyCard, CardMarkdown, cardCopyText, copyToClipboard, CardActions,
+        NS, ROW_KEY, BUNDLE_KEY, VIRTUAL, ROLE_RECORD, PHASE_RECORD, LIMITS, DOCK_CSS, TOGGLE_CSS, PANEL_CSS, dictionaries, normalize, showInSidebarOf, sidebarVisibleFromForm, combosOf, routeText, sameRoute, routeReady, routeTouched, validate, errorsToFields, diffOps, planSteps, stepChips, stripMarkdownLine, cardOf, mutePhaseReplies, isTranscriptMutation, modelLabel, REASON_KEYS, clockOf, plannerTimelineDefinition, executorTimelineDefinition, finalTimelineDefinition, offTimelineDefinition, OffBoundaryCard, statusKeyOf, OrchestratorPhaseCard, FinalReplyCard, CardMarkdown, cardCopyText, copyToClipboard, CardActions,
         flowKindOf, reasoningTextOf, liveThinkTextOf, responseTextOf, liveResponseTextOf, sameReplyPreview, THINK_SPAN_BOUNDARY_KINDS,
         inspectorStore, OrchestratorInspector, phaseLogOf, inspectorReplyCountOf,
         CARD_FOLD_KEY, CARD_FOLD_KEYS, cardFoldStore,

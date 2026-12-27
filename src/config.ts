@@ -108,6 +108,8 @@ export interface Config {
   plannerExtraTools: Volatile<string[]>
   /** Dock quota chip master switch; off = the chip never renders and the host never queries usage endpoints. */
   quotaEnabled: Volatile<boolean>
+  /** Show the Orchestrator shortcut in the left sidebar (default true); toggling updates the UI live. */
+  showInSidebar: Volatile<boolean>
   /**
    * Decision-model layer (Jev / Gemini Decisions). The master switch is off by
    * default: while off the plugin makes ZERO decision calls, exactly like
@@ -221,6 +223,7 @@ export const Config = z.object({
   plannerSkills: z.array(z.string()).default([]).volatile(),
   plannerExtraTools: z.array(z.string()).default([]).volatile(),
   quotaEnabled: z.boolean().default(false).volatile(),
+  showInSidebar: z.boolean().default(true).volatile(),
   decisionEnabled: z.boolean().default(false).volatile(),
   decisionClassify: z.boolean().default(false).volatile(),
   decisionReview: z.boolean().default(false).volatile(),
