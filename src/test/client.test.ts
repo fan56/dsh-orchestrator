@@ -459,7 +459,7 @@ describe('client bundle contract', () => {
   it('loads under the package name so the loader attaches it to the bundle row', () => {
     assert.equal(id, '@aiwayds/dsh-orchestrator')
     // connection is read via ctx.get, not injected, so surfaces without it still load the bundle.
-    assert.deepEqual(mod.inject, ['slots', 'locale', 'remote', 'remote.models', 'remote.session', 'uiConversation'])
+    assert.deepEqual(mod.inject, ['slots', 'locale', 'remote', 'remote:models', 'remote:session', 'uiConversation'])
   })
 
   it('registers the row configuration page, sidebar, dock, and all transcript card renderers', () => {

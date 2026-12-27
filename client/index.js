@@ -7358,7 +7358,7 @@ body[data-ds-dark-theme] .dsh-orc-cfg{
     }
 
     return {
-      inject: ['slots', 'locale', 'remote', 'remote.models', 'remote.session', 'uiConversation'],
+      inject: ['slots', 'locale', 'remote', 'remote:models', 'remote:session', 'uiConversation'],
       apply,
       __test: {
         NS, ROW_KEY, VIRTUAL, ROLE_RECORD, PHASE_RECORD, LIMITS, DOCK_CSS, TOGGLE_CSS, PANEL_CSS, dictionaries, normalize, combosOf, routeText, sameRoute, routeReady, routeTouched, validate, errorsToFields, diffOps, planSteps, stepChips, stripMarkdownLine, cardOf, mutePhaseReplies, isTranscriptMutation, modelLabel, REASON_KEYS, clockOf, plannerTimelineDefinition, executorTimelineDefinition, finalTimelineDefinition, offTimelineDefinition, OffBoundaryCard, statusKeyOf, OrchestratorPhaseCard, FinalReplyCard, CardMarkdown, cardCopyText, copyToClipboard, CardActions,

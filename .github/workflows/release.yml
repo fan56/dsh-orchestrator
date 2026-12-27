@@ -46,7 +46,7 @@ jobs:
       - name: Install dependencies (frozen lockfile)
         run: pnpm install --frozen-lockfile
 
-      - name: Install dsh CLI (pinned to the supported 0.3.0-rc.4 line; wave-pinned closure)
+      - name: Install dsh CLI (pinned to the supported 0.4.0-rc.1 line; wave-pinned closure)
         run: |
           # The supported dsh host is an explicit constant, NOT derived from
           # package.json and never floated across dist-tags: dsh `latest` is
@@ -56,7 +56,7 @@ jobs:
           # BUMP RULE: raising SUPPORTED must land in the SAME PR that adapts
           # src/ to the new host closure (this workflow compiles, tests and
           # boot-smokes against it). Policy (2026-12-12): rolling is retired.
-          SUPPORTED='0.3.0-rc.4'
+          SUPPORTED='0.4.0-rc.1'
           DSH_VERSION="$SUPPORTED"
           # The install goes into a scratch prefix as the publish wave's OWN
           # closure: every @deepseek-ai/* range the resolved version declares
@@ -118,7 +118,7 @@ jobs:
           echo "DSH_CLOSURE_DIR=${DSH_CLOSURE_DIR:?missing DSH_CLOSURE_DIR from pinned host install}"
           node - "$DSH_CLOSURE_DIR" <<'NODE'
           const fs = require('node:fs'), path = require('node:path')
-          const expected = '0.3.0-rc.4'
+          const expected = '0.4.0-rc.1'
           const hostDir = process.argv[2]
           const hostPkg = path.join(hostDir, 'dsh', 'package.json')
           const hostVer = fs.existsSync(hostPkg) ? JSON.parse(fs.readFileSync(hostPkg, 'utf8')).version : '<missing>'

@@ -113,7 +113,9 @@ export { COMBO_PREFIX, Config, DEFAULT_COMBO } from './config.js'
 export type { ComboConfig, Config as OrchestratorConfig } from './config.js'
 export type * from './types.js'
 
-declare module '@deepseek-ai/dsh-llm' {
+import type {} from '@deepseek-ai/dsh-llm/types'
+
+declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
     'dsh-orchestrator': { kind: 'dsh-orchestrator' } & ContextFormed
   }

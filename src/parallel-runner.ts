@@ -739,7 +739,6 @@ export async function runParallelTasks(options: RunParallelTasksOptions): Promis
             parent: parentAgent,
             signal: startController.signal,
             ...(executorOptions === undefined ? {} : { agentOptions: executorOptions }),
-            outputSchema: WORKER_OUTPUT_SCHEMA,
           })
         } catch (err: unknown) {
           signal.removeEventListener('abort', onAbortStart)
