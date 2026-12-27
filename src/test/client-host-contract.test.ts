@@ -112,14 +112,14 @@ function requireHostClosure(t: TestContext): boolean {
 }
 
 describe('client/index.js against real dsh host closure', () => {
-  it('declares only remote.<ns> services mounted by dsh-api-remotes', async (t) => {
+  it('declares only remote:<ns> services mounted by dsh-api-remotes', async (t) => {
     if (!requireHostClosure(t)) return
     const { namespaces } = await loadHostSurface()
     const client = loadOrchestratorClient()
-    const remoteInjects = client.inject.filter(name => name.startsWith('remote.'))
+    const remoteInjects = client.inject.filter(name => name.startsWith('remote:'))
     assert.ok(remoteInjects.length > 0, 'client bundle must inject at least one remote namespace')
     for (const service of remoteInjects) {
-      const ns = service.slice('remote.'.length)
+      const ns = service.slice('remote:'.length)
       assert.ok(namespaces.has(ns), `injected service ${service} is not mounted by @deepseek-ai/dsh-api-remotes`)
     }
   })
