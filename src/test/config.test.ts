@@ -33,6 +33,17 @@ test('quotaEnabled defaults to false and accepts an explicit true', () => {
   assert.equal(on.quotaEnabled.get(), true)
 })
 
+test('showInSidebar defaults to true, validates boolean, and is volatile', () => {
+  const defaults = Config({})
+  assert.equal(defaults.showInSidebar.get(), true)
+  const off = Config({ showInSidebar: false })
+  assert.equal(off.showInSidebar.get(), false)
+  const on = Config({ showInSidebar: true })
+  assert.equal(on.showInSidebar.get(), true)
+  assert.equal(typeof defaults.showInSidebar.get, 'function')
+  assert.throws(() => Config({ showInSidebar: 'yes' as unknown as boolean }))
+})
+
 test('Config(...) accepts plannerSkills and keeps skill allowed for planner', async () => {
   const config = Config({ plannerSkills: ['wayfinder', 'grill-me'] })
   assert.deepEqual(config.plannerSkills.get(), ['wayfinder', 'grill-me'])

@@ -14,10 +14,13 @@ interface Mod {
   __test: {
     NS: string
     ROW_KEY: string
+    BUNDLE_KEY: string
     VIRTUAL: string
     DOCK_CSS: string
     PANEL_CSS: string
     normalize: (value: unknown) => Draft
+    showInSidebarOf: (value: unknown) => boolean
+    sidebarVisibleFromForm: (form: unknown) => boolean
     combosOf?: (value: unknown) => Record<string, { planner: Route, executor: Route }>
     comboOptionsOf?: (values: unknown, catalog: unknown) => { name: string, model: string }[]
     COMBO_NAME_RE?: RegExp
@@ -181,6 +184,7 @@ interface ToolCatalogEntry {
 interface Draft {
   enabled: boolean
   workspaceScoped?: boolean
+  showInSidebar?: boolean
   planner: Route
   executor: Route
   combos?: Record<string, { planner: Route, executor: Route }>
@@ -426,6 +430,8 @@ function fakeContext(services: { configForms?: { get: (entryId: string) => unkno
 const route = (provider: string, model: string, effort = ''): Route => ({ provider, model, effort })
 const draft = (over: Partial<Draft> = {}): Draft => ({
   enabled: true,
+  workspaceScoped: true,
+  showInSidebar: true,
   planner: route('p', 'strong'),
   executor: route('p', 'cheap', 'low'),
   combos: {},
@@ -466,12 +472,21 @@ describe('client bundle contract', () => {
     const { ctx, registrations, locales } = fakeContext()
     mod.apply(ctx)
     assert.deepEqual(locales, ['dshOrchestrator'])
-    assert.equal(registrations.length, 9)
+    assert.equal(registrations.length, 10)
     assert.equal(registrations[0]?.options.name, 'plugins.row.config')
     assert.equal(registrations[0]?.options.key, ROW_KEY)
     assert.equal(registrations[0]?.options.key, `${'@aiwayds/dsh-orchestrator'}#${'dsh-orchestrator'}`)
     assert.equal(registrations[0]?.options.locale, 'dshOrchestrator')
     assert.equal(typeof registrations[0]?.Component, 'function')
+    const bundle = registrations.find(entry => entry.options.name === 'plugins.bundle.config')
+    assert.ok(bundle, 'plugins.bundle.config must be registered')
+    assert.equal(bundle?.options.key, '@aiwayds/dsh-orchestrator')
+    assert.equal(bundle?.options.key, __test.BUNDLE_KEY)
+    assert.equal(bundle?.options.locale, 'dshOrchestrator')
+    assert.equal(typeof bundle?.Component, 'function')
+    const bundleInject = (bundle?.options.inject as () => Record<string, unknown>)()
+    assert.equal(bundleInject.embedded, true)
+    assert.equal(bundleInject.orchestratorForm, undefined)
     const chatKeys = registrations
       .filter(entry => entry.options.name === 'conversation.chat.node')
       .map(entry => entry.options.key)
@@ -513,6 +528,7 @@ describe('draft normalization', () => {
     assert.deepEqual(__test.normalize(undefined), {
       enabled: false,
       workspaceScoped: true,
+      showInSidebar: true,
       planner: route('', ''),
       executor: route('', ''),
       combos: {},
@@ -606,6 +622,17 @@ describe('draft normalization', () => {
     assert.equal(__test.normalize({ quotaEnabled: true }).quotaEnabled, true)
     assert.equal(__test.normalize({ quotaEnabled: false }).quotaEnabled, false)
     assert.equal(__test.normalize({ quotaEnabled: 'x' }).quotaEnabled, false)
+  })
+
+  it('defaults showInSidebar to true and flips only on explicit false', () => {
+    assert.equal(__test.showInSidebarOf(undefined), true)
+    assert.equal(__test.normalize({}).showInSidebar, true)
+    assert.equal(__test.normalize({ showInSidebar: true }).showInSidebar, true)
+    assert.equal(__test.normalize({ showInSidebar: false }).showInSidebar, false)
+    assert.equal(__test.normalize({ showInSidebar: 'false' }).showInSidebar, true)
+    assert.deepEqual(__test.diffOps(draft({ showInSidebar: true }), draft({ showInSidebar: false })), [
+      { op: 'set', path: ['showInSidebar'], value: false },
+    ])
   })
 
   it('reads a stored route and ignores wrong types', () => {
@@ -1034,13 +1061,142 @@ describe('sidebar panel', () => {
 
   it('adds one sidebar entry that opens the main panel of the same id', () => {
     const { injects, panel, entry, injected } = registered()
-    assert.deepEqual([...new Set(injects)].sort(), ['conversation.chat.node', 'conversation.input.dock', 'conversation.input.model.options', 'main', 'plugins.row.config', 'sidebar.panellist'])
+    assert.deepEqual([...new Set(injects)].sort(), ['conversation.chat.node', 'conversation.input.dock', 'conversation.input.model.options', 'main', 'plugins.bundle.config', 'plugins.row.config', 'sidebar.panellist'])
     assert.equal(panel?.options.key, 'orchestrator')
     assert.equal(entry?.options.id, 'orchestrator')
     assert.equal(typeof entry?.Component, 'function')
     const label = entry?.options.label as () => string
     assert.equal(label(), 'panelLabel')
     assert.equal(injected().orchestratorForm, undefined)
+  })
+
+  it('mounts and unmounts sidebar.panellist reactively on showInSidebar while keeping main registered', () => {
+    const makeTrackedCtx = (configForms?: { get: (entryId: string) => unknown }) => {
+      const base = fakeContext({ configForms })
+      let sidebarInjects = 0
+      let sidebarDisposes = 0
+      let activeSidebar = 0
+      const injectCallbacks = new Map<string, (scope: Record<string, unknown>) => void>()
+      const ctx = {
+        ...base.ctx,
+        inject: (names: string[], cb: (scope: Record<string, unknown>) => void) => {
+          for (const name of names) injectCallbacks.set(name, cb)
+        },
+        slots: {
+          ...base.ctx.slots,
+          inject: (name: string, callback: () => unknown) => {
+            const dispose = base.ctx.slots.inject(name, callback)
+            if (name === 'sidebar.panellist') {
+              sidebarInjects += 1
+              activeSidebar += 1
+              return () => {
+                sidebarDisposes += 1
+                activeSidebar -= 1
+                dispose()
+              }
+            }
+            return dispose
+          },
+        },
+      }
+      return {
+        ctx,
+        registrations: base.registrations,
+        injectCallbacks,
+        counts: () => ({ sidebarInjects, sidebarDisposes, activeSidebar }),
+      }
+    }
+
+    // Fail-open when configForms is absent or loading/error
+    const loadingForm = quotaForm({ showInSidebar: false }, 'loading')
+    const trackedLoading = makeTrackedCtx(loadingForm)
+    mod.apply(trackedLoading.ctx)
+    assert.equal(trackedLoading.counts().activeSidebar, 1, 'loading state fails open to visible')
+    assert.ok(trackedLoading.registrations.some(entry => entry.options.name === 'main'))
+
+    const errorForm = quotaForm({ showInSidebar: false }, 'error')
+    const trackedError = makeTrackedCtx(errorForm)
+    mod.apply(trackedError.ctx)
+    assert.equal(trackedError.counts().activeSidebar, 1, 'error state fails open to visible')
+
+    // Reactive hide -> show on ready form
+    const form = quotaForm({ showInSidebar: true }, 'ready')
+    const tracked = makeTrackedCtx(form)
+    mod.apply(tracked.ctx)
+    assert.equal(tracked.counts().activeSidebar, 1)
+    assert.ok(tracked.registrations.some(entry => entry.options.name === 'main'))
+
+    form.set({ showInSidebar: false })
+    assert.equal(tracked.counts().activeSidebar, 0, 'sidebar unmounts immediately on false')
+    assert.equal(tracked.counts().sidebarDisposes, 1)
+    assert.ok(tracked.registrations.some(entry => entry.options.name === 'main'), 'main stays registered')
+
+    form.set({ showInSidebar: true })
+    assert.equal(tracked.counts().activeSidebar, 1, 'sidebar remounts immediately on true')
+    assert.equal(tracked.counts().sidebarInjects, 2)
+
+    // Late configForms activation via ctx.inject(['configForms'], ...)
+    const lateForm = quotaForm({ showInSidebar: false }, 'ready')
+    const trackedLate = makeTrackedCtx(undefined)
+    mod.apply(trackedLate.ctx)
+    assert.equal(trackedLate.counts().activeSidebar, 1, 'absent configForms fails open')
+    const cb = trackedLate.injectCallbacks.get('configForms')
+    assert.ok(cb, 'registers late configForms injector')
+    cb!({ configForms: lateForm })
+    assert.equal(trackedLate.counts().activeSidebar, 0, 'late configForms with false unmounts sidebar')
+    lateForm.set({ showInSidebar: true })
+    assert.equal(trackedLate.counts().activeSidebar, 1, 'late configForms flip to true remounts sidebar')
+  })
+
+  it('renders plugins.bundle.config cleanly when props.form is undefined and toggles showInSidebar via form.mutate', async () => {
+    const calls: Array<{ ops: unknown[], revision?: unknown }> = []
+    const form = {
+      getSnapshot: () => ({ status: 'ready', value: { enabled: false, showInSidebar: true, workspaceScoped: true }, revision: 7, writable: true }),
+      subscribe: () => () => {},
+      mutate: async (ops: unknown[], revision?: unknown) => { calls.push({ ops, revision }); return true },
+    }
+    const { ctx, registrations } = fakeContext({ configForms: { get: () => form } })
+    mod.apply(ctx)
+    const bundle = registrations.find(entry => entry.options.name === 'plugins.bundle.config')
+    assert.ok(bundle)
+    const injected = (bundle?.options.inject as () => Record<string, unknown>)()
+    resetFakeState()
+    const el = renderWithState(() => (bundle?.Component as (p: unknown) => unknown)({
+      t,
+      view: 'page',
+      form: undefined,
+      ...injected,
+    }))
+    const expanded = expandNode(el) as FakeElement
+    assert.equal(expanded.props.className, 'dsh-orc-cfg dsh-orc-cfg--row dsh-orc-cfg__body', 'bundle path uses embedded row layout without standalone scroll wrapper')
+    const hasClass = (node: unknown, cls: string): boolean => {
+      if (!node || typeof node !== 'object') return false
+      const f = node as FakeElement
+      if (typeof f.props?.className === 'string' && f.props.className.split(/\s+/).includes(cls)) return true
+      return Array.isArray(f.children) && f.children.some(child => hasClass(child, cls))
+    }
+    assert.equal(hasClass(expanded, 'dsh-orc-cfg--panel'), false, 'no standalone panel scroll root')
+    assert.equal(hasClass(expanded, 'dsh-orc-cfg__head'), false, 'no duplicate panel title header')
+
+    const findField = (node: unknown, key: string): Record<string, unknown> | undefined => {
+      if (!node || typeof node !== 'object') return undefined
+      const f = node as FakeElement
+      if (f.props?.['data-field'] === key) return f.props
+      if (Array.isArray(f.children)) {
+        for (const child of f.children) {
+          const hit = findField(child, key)
+          if (hit) return hit
+        }
+      }
+      return undefined
+    }
+    const toggle = findField(expanded, 'showInSidebar')
+    assert.ok(toggle, 'showInSidebar switch renders in bundle settings view')
+    assert.equal(toggle?.checked, true)
+    assert.equal(toggle?.disabled, false)
+    ;(toggle?.onChange as (event: { target: { checked: boolean } }) => void)({ target: { checked: false } })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(calls, [{ ops: [{ op: 'set', path: ['showInSidebar'], value: false }], revision: undefined }])
   })
 
   it('hands the panel the same configForms entry the row page edits', () => {
