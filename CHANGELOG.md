@@ -6,6 +6,12 @@
 
 - Switch license from Apache-2.0 to Apache 2.0-NC (source-available, No Claude exclusion; see LICENSE).
 
+## 1.19.1 (2026-12-28)
+
+### Fixed
+
+- **Preserve assistant `replayState` across virtual-route forwarding**: `OrchestratorAdapter.stream` now restores the real `provider`/`model` recorded in each historical assistant message's `replayState.response` (supporting both `pi-ai` v2 envelopes and model-only envelopes such as `deepseek-messages` v1 when matching the target model) via a non-mutating copy before calling `ctx.llm.stream`. This prevents `LlmRuntime.forAdapter()` from stripping `replayState` and downstream replay validators from degrading every virtual-route assistant message to `foreignAssistant` (which previously dropped `rs_*`/`encrypted_content`/`msg_*`/`fc_*` and flattened thinking blocks into plain text), while preserving cross-adapter isolation.
+
 ## 1.19.0 (2026-12-28)
 
 ### Changed

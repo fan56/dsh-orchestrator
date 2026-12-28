@@ -1,8 +1,11 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { ROUTE } from '../index.js'
+import { Context } from '@deepseek-ai/cordis'
+import { LlmAdapter, LlmRuntime, MessageId, createUserMessage } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, RequestMessage, StreamChunk } from '@deepseek-ai/dsh-llm'
+import { OrchestratorAdapter, ROUTE, restoreReplayMessageSources } from '../index.js'
 import { plannerStateNotice } from '../prompts.js'
-import { makeFakeAgent, mountRealSessionOrchestrator, createSession } from './harness.js'
+import { makeConfig, makeFakeAgent, mountRealSessionOrchestrator, createSession } from './harness.js'
 
 function userMsg(text: string, kind: 'user' | 'steering' | 'goal' = 'user') {
   return {
@@ -669,5 +672,220 @@ test('cache-invariance: orchestrator_run_tasks stays mounted identically across 
     assert.deepEqual(visibleToolSet(agent), expected)
   } finally {
     await env.dispose()
+  }
+})
+
+function deepFreeze<T>(value: T): T {
+  if (typeof value === 'object' && value !== null && !Object.isFrozen(value)) {
+    Object.freeze(value)
+    for (const child of Object.values(value as Record<string, unknown>)) deepFreeze(child)
+  }
+  return value
+}
+
+function makePiAiAssistantMessage(provider = 'digitalvolvo-ext', model = 'volvo-auto', id = 'asst-1'): RequestMessage {
+  return {
+    id: MessageId(id),
+    role: 'assistant',
+    content: [{ type: 'reasoning', text: 'thinking' }, { type: 'text', text: 'ok' }],
+    source: {
+      kind: 'model',
+      provider: ROUTE,
+      model: 'orchestrator',
+      replayState: {
+        response: {
+          kind: 'pi-ai',
+          version: 2,
+          api: 'openai-responses',
+          provider,
+          model,
+          responseId: 'resp_1',
+          stopReason: 'toolUse',
+        },
+        blocks: [
+          { type: 'reasoning', thinkingSignature: '{"id":"rs_1","encrypted_content":"enc_1"}' },
+          { type: 'text', textSignature: '{"v":1,"id":"msg_1"}' },
+        ],
+      },
+    },
+  }
+}
+
+test('cache-invariance: restoreReplayMessageSources restores pi-ai v2 provider/model without mutating frozen input', () => {
+  const original = deepFreeze([
+    makePiAiAssistantMessage('digitalvolvo-ext', 'volvo-auto', 'asst-pi-1'),
+    createUserMessage({ content: [{ type: 'text', text: 'next' }], source: { kind: 'user' } }),
+  ] as RequestMessage[])
+
+  const restored = restoreReplayMessageSources(original, { provider: 'digitalvolvo-ext', model: 'volvo-auto' })
+  assert.ok(restored)
+  assert.notEqual(restored, original)
+  const assistant = restored[0]
+  assert.equal(assistant?.role, 'assistant')
+  if (assistant?.role === 'assistant') {
+    assert.equal(assistant.source.provider, 'digitalvolvo-ext')
+    assert.equal(assistant.source.model, 'volvo-auto')
+    assert.deepEqual(assistant.source.replayState, (original[0] as Extract<RequestMessage, { role: 'assistant' }>).source.replayState)
+  }
+  assert.equal(restored[1], original[1], 'non-assistant message keeps original reference')
+  assert.equal((original[0] as Extract<RequestMessage, { role: 'assistant' }>).source.provider, ROUTE, 'frozen input is not mutated')
+
+  const seen: GenerateOptions[] = []
+  const ctx = new Context()
+  ctx.provide('llm', {
+    stream(options: GenerateOptions) {
+      seen.push(options)
+      return (async function * () {})()
+    },
+  } as never)
+  const adapter = new OrchestratorAdapter(
+    ctx,
+    makeConfig({
+      planner: { provider: 'digitalvolvo-ext', model: 'volvo-auto', effort: 'max' },
+      executor: { provider: 'digitalvolvo-ext', model: 'volvo-auto', effort: 'low' },
+    }),
+  )
+  void adapter.stream({ provider: ROUTE, model: 'orchestrator', messages: original } as GenerateOptions)
+  assert.equal(seen.length, 1)
+  const forwardedAssistant = seen[0]!.messages[0]
+  assert.equal(forwardedAssistant?.role, 'assistant')
+  if (forwardedAssistant?.role === 'assistant') {
+    assert.equal(forwardedAssistant.source.provider, 'digitalvolvo-ext')
+    assert.equal(forwardedAssistant.source.model, 'volvo-auto')
+    assert.ok(forwardedAssistant.source.replayState !== undefined)
+  }
+})
+
+test('cache-invariance: restoreReplayMessageSources handles deepseek-messages model-only response envelopes', () => {
+  const deepseekMsg: RequestMessage = deepFreeze({
+    id: MessageId('asst-ds-1'),
+    role: 'assistant',
+    content: [{ type: 'reasoning', text: 'plan' }],
+    source: {
+      kind: 'model',
+      provider: ROUTE,
+      model: 'orchestrator',
+      replayState: {
+        response: { kind: 'deepseek-messages', version: 1, model: 'deepseek-chat' },
+        blocks: [{ type: 'reasoning', signature: 'sig_1' }],
+      },
+    },
+  })
+
+  const matched = restoreReplayMessageSources([deepseekMsg], { provider: 'deepseek-account', model: 'deepseek-chat' })
+  assert.ok(matched)
+  assert.equal((matched[0] as Extract<RequestMessage, { role: 'assistant' }>).source.provider, 'deepseek-account')
+  assert.equal((matched[0] as Extract<RequestMessage, { role: 'assistant' }>).source.model, 'deepseek-chat')
+
+  const mismatchedInput = [deepseekMsg]
+  const mismatched = restoreReplayMessageSources(mismatchedInput, { provider: 'deepseek-account', model: 'deepseek-reasoner' })
+  assert.equal(mismatched, mismatchedInput, 'mismatched model leaves message untouched')
+})
+
+test('cache-invariance: restoreReplayMessageSources passes through untouched messages and guards against ROUTE loops', () => {
+  const user: RequestMessage = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] })
+  const foreign: RequestMessage = {
+    id: MessageId('asst-foreign'),
+    role: 'assistant',
+    content: [{ type: 'text', text: 'ok' }],
+    source: {
+      kind: 'model',
+      provider: 'digitalvolvo-ext',
+      model: 'volvo-auto',
+      replayState: { response: { provider: 'digitalvolvo-ext', model: 'volvo-auto' } },
+    },
+  }
+  const missingReplay: RequestMessage = {
+    id: MessageId('asst-missing'),
+    role: 'assistant',
+    content: [{ type: 'text', text: 'ok' }],
+    source: { kind: 'model', provider: ROUTE, model: 'orchestrator' },
+  }
+  const malformedReplay: RequestMessage = {
+    id: MessageId('asst-malformed'),
+    role: 'assistant',
+    content: [{ type: 'text', text: 'ok' }],
+    source: { kind: 'model', provider: ROUTE, model: 'orchestrator', replayState: { response: [] } },
+  }
+  const routeLoop: RequestMessage = makePiAiAssistantMessage(ROUTE, 'orchestrator', 'asst-loop')
+
+  const input = [user, foreign, missingReplay, malformedReplay, routeLoop]
+  const out = restoreReplayMessageSources(input, { provider: 'digitalvolvo-ext', model: 'volvo-auto' })
+  assert.equal(out, input, 'no-op pass returns original array reference')
+})
+
+test('cache-invariance: LlmRuntime.forAdapter preserves replayState for target adapter and still strips cross-adapter replayState', async () => {
+  class RecordingAdapter extends LlmAdapter {
+    readonly calls: GenerateOptions[] = []
+    override providerInfo(provider: string) {
+      return { id: provider, name: provider }
+    }
+    override listModels() {
+      return Promise.resolve([])
+    }
+    override resolveModel(provider: string, model: string) {
+      return Promise.resolve({
+        provider,
+        id: model,
+        name: model,
+        reasoning: { efforts: [{ id: 'low' as never, name: 'Low' }, { id: 'max' as never, name: 'Max' }] },
+      })
+    }
+    override async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+      this.calls.push(options)
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+
+  const ctx = new Context()
+  const runtimeFiber = await ctx.plugin(LlmRuntime)
+  try {
+    const target = new RecordingAdapter()
+    const other = new RecordingAdapter()
+    ctx.llm.registerAdapter(['digitalvolvo-ext'], target)
+    ctx.llm.registerAdapter(['other-adapter'], other)
+    const orchestrator = new OrchestratorAdapter(
+      ctx,
+      makeConfig({
+        planner: { provider: 'digitalvolvo-ext', model: 'volvo-auto', effort: 'max' },
+        executor: { provider: 'digitalvolvo-ext', model: 'volvo-auto', effort: 'low' },
+      }),
+    )
+    ctx.llm.registerAdapter([ROUTE], orchestrator)
+
+    const sameAdapterMsg = makePiAiAssistantMessage('digitalvolvo-ext', 'volvo-auto', 'asst-same')
+    const crossAdapterMsg = makePiAiAssistantMessage('other-adapter', 'other-model', 'asst-cross')
+    const user: RequestMessage = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] })
+    const messages = deepFreeze([sameAdapterMsg, crossAdapterMsg, user])
+
+    const chunks: StreamChunk[] = []
+    for await (const chunk of ctx.llm.stream({
+      provider: ROUTE,
+      model: 'orchestrator',
+      messages,
+    } as GenerateOptions)) {
+      chunks.push(chunk)
+    }
+
+    assert.equal(target.calls.length, 1, `expected target stream call, got chunks: ${JSON.stringify(chunks)}`)
+    const receivedSame = target.calls[0]!.messages[0]
+    const receivedCross = target.calls[0]!.messages[1]
+    assert.equal(receivedSame?.role, 'assistant')
+    assert.equal(receivedCross?.role, 'assistant')
+    if (receivedSame?.role === 'assistant') {
+      assert.equal(receivedSame.source.provider, 'digitalvolvo-ext')
+      assert.equal(receivedSame.source.model, 'volvo-auto')
+      assert.deepEqual(
+        receivedSame.source.replayState,
+        (sameAdapterMsg as Extract<RequestMessage, { role: 'assistant' }>).source.replayState,
+      )
+    }
+    if (receivedCross?.role === 'assistant') {
+      assert.equal(receivedCross.source.provider, 'other-adapter')
+      assert.equal(receivedCross.source.model, 'other-model')
+      assert.equal(receivedCross.source.replayState, undefined, 'cross-adapter replayState must still be stripped by LlmRuntime.forAdapter')
+    }
+  } finally {
+    await runtimeFiber.dispose()
   }
 })
