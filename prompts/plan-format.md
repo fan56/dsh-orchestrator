@@ -6,7 +6,7 @@
 ## Parallelism (optional — when handing off parallel `tasks`)
 <2–3 lines: critical path and parallel waves>
 ## Steps
-1. <exact file path + symbol/anchor + concrete edit> — verify: <exact command / check>
+1. [<leaf-id>] <exact file path + symbol/anchor + concrete edit> — verify: <exact command / check>
 2. …
 ## Tests & Verification
 - <exact command(s) to run and expected key output>

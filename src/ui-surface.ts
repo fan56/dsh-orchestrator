@@ -9,7 +9,7 @@
  * @module @aiwayds/dsh-orchestrator/ui-surface
  */
 
-import type { OrchestratorView, PhaseLogEntry, RoleActivity } from './types.js'
+import type { OrchestratorView, PhaseLogEntry, PhaseTimelineSnapshot, RoleActivity } from './types.js'
 import { PHASE_RECORD, ROLE_RECORD } from './types.js'
 
 export const ORCHESTRATOR_PLUGIN_ID = '@aiwayds/dsh-orchestrator'
@@ -195,6 +195,37 @@ function taskCounts(view: OrchestratorView): { done: number; running: number; fa
   return { done, running, failed, total: view.taskItems.length }
 }
 
+function timelineProgressDetail(tl: PhaseTimelineSnapshot): string {
+  const parts: string[] = [`${Math.round(tl.progress * 100)}%`]
+  if (tl.counts.paused > 0) parts.push(`${tl.counts.paused} paused`)
+  if (tl.counts.blocked > 0) parts.push(`${tl.counts.blocked} blocked`)
+  return parts.join(' · ')
+}
+
+function timelineTreeRows(tl: PhaseTimelineSnapshot): string[][] {
+  const byParent = new Map<string | null, typeof tl.tasks>()
+  for (const task of tl.tasks) {
+    const list = byParent.get(task.parent)
+    if (list === undefined) byParent.set(task.parent, [task])
+    else list.push(task)
+  }
+  const rows: string[][] = []
+  const visit = (parent: string | null, prefix: string) => {
+    const items = byParent.get(parent) ?? []
+    items.forEach((task, idx) => {
+      const isLast = idx === items.length - 1
+      const branch = parent === null ? '' : `${prefix}${isLast ? '└─ ' : '├─ '}`
+      const nextPrefix = parent === null ? '' : `${prefix}${isLast ? '   ' : '│  '}`
+      const pct = `${Math.round(task.progress * 100)}%`
+      const prio = task.priority ?? '—'
+      rows.push([`${branch}${task.id}`, task.status, pct, prio, task.title])
+      if (task.kind === 'group') visit(task.id, nextPrefix)
+    })
+  }
+  visit(null, '')
+  return rows
+}
+
 function todoCounts(view: OrchestratorView): { done: number; total: number } {
   let done = 0
   for (const todo of view.sessionTodos) {
@@ -263,6 +294,14 @@ export function buildOrchestratorDockSpec(
       total: tasks.total,
       ...(detailParts.length > 0 ? { detail: detailParts.join(' · ') } : {}),
     })
+  } else if (view.timeline !== null && view.timeline !== undefined && view.timeline.counts.total > 0) {
+    blocks.push({
+      type: 'progress',
+      label: 'Timeline',
+      done: view.timeline.counts.done,
+      total: view.timeline.counts.total,
+      detail: timelineProgressDetail(view.timeline),
+    })
   } else {
     const todos = todoCounts(view)
     if (todos.total > 0) {
@@ -292,9 +331,11 @@ export function buildOrchestratorStatusSpec(view: OrchestratorView): UiStatusSpe
   const tasks = taskCounts(view)
   const suffix = tasks.total > 0
     ? ` · ${tasks.done}/${tasks.total}`
-    : view.reviewRound > 0
-      ? ` · R${view.reviewRound}`
-      : ''
+    : view.timeline !== null && view.timeline !== undefined && view.timeline.counts.total > 0
+      ? ` · ${Math.round(view.timeline.progress * 100)}%`
+      : view.reviewRound > 0
+        ? ` · R${view.reviewRound}`
+        : ''
   return {
     id: STATUS_ID,
     text: `${roleLabel}${suffix}`,
@@ -351,7 +392,21 @@ export function buildOrchestratorInspectorBlocks(
     },
   ]
 
-  if (view.sessionTodos.length > 0) {
+  if (view.timeline !== null && view.timeline !== undefined && view.timeline.tasks.length > 0) {
+    overviewBody.push({ type: 'divider' })
+    overviewBody.push({
+      type: 'progress',
+      label: `Timeline · ${view.timeline.title}`,
+      done: view.timeline.counts.done,
+      total: view.timeline.counts.total,
+      detail: timelineProgressDetail(view.timeline),
+    })
+    overviewBody.push({
+      type: 'table',
+      columns: ['ID', 'Status', '%', 'Priority', 'Title'],
+      rows: timelineTreeRows(view.timeline),
+    })
+  } else if (view.sessionTodos.length > 0) {
     overviewBody.push({ type: 'divider' })
     overviewBody.push({
       type: 'table',

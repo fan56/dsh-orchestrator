@@ -39,14 +39,16 @@ import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import type { CommandDefinitionId } from '@deepseek-ai/dsh-commands'
 import { COMBO_PREFIX, Config, DEFAULT_COMBO } from './config.js'
 import type { Config as OrchestratorConfig } from './config.js'
-import { nextReviewRound, roleEvent, roleProjectionDefinition, sameSelection } from './projection.js'
+import { nextReviewRound, planTodosOf, roleEvent, roleProjectionDefinition, sameSelection } from './projection.js'
 import { baseValues, comboValues, isVirtualModel, resolveValues } from './workspace.js'
 import type { ConfigValues, RouteValues } from './workspace.js'
 import { ASK_RECORD, PHASE_RECORD, PLAN_MAX_CHARS, ROLE_RECORD, SUMMARY_MAX_CHARS, TASK_RECORD } from './types.js'
 import type { AskRecordPayload, PhaseTaskItem, PlanProofMode, PlanTaskSpec, Role, RoleEvent, RoleSelection, RoleUnitState, TaskRecordPayload, TaskResultSummary } from './types.js'
 import { BUILTIN_SKILLS } from './builtin-skills.js'
 import { NOTICES, decisionStyleStateNotice, decisionToolStateNotice, executorStateNotice, extraToolsStateNotice, goalStatusStateNotice, plannerStateNotice, staticOrchestratorPrompt } from './prompts.js'
-import { allTodosCompleted, hasInlineQuestions, looksDelivered } from './guards.js'
+import { allTodosCompleted, hasInlineQuestions, hasRunnableTimelineWork, isPlanWorkSettled, looksDelivered } from './guards.js'
+import { formatTimelineReportStyleHint } from './timeline-fold.js'
+import type { TaskTrackerMode } from './types.js'
 import type {} from '@deepseek-ai/dsh-goal'
 import type { GoalActivation, GoalPhase } from '@deepseek-ai/dsh-goal'
 import { PLANNER_EXPLORATION_TOOLS, effectivePlannerExtraTools, executorDenialReason, plannerDenialReason } from './policy.js'
@@ -374,7 +376,25 @@ export function describeOrchestratorError(phase: string, error: unknown): string
 }
 
 /** Auxiliary requests keep the planner route: larger window, strongest model. */
-const PLANNER_PURPOSES: ReadonlySet<string> = new Set(['session-title', 'compaction'])
+const PLANNER_PURPOSES: ReadonlySet<string> = new Set(['session-title', 'compaction', 'timeline-report'])
+
+/** Append concise unslop + talk-like-human writing rules to `timeline-report` requests without mutating the input array. */
+function appendTimelineReportStyle(messages: GenerateOptions['messages']): GenerateOptions['messages'] {
+  if (!Array.isArray(messages) || messages.length === 0) return messages
+  let lastUserIdx = -1
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i]?.role === 'user') { lastUserIdx = i; break }
+  }
+  if (lastUserIdx === -1) return messages
+  const target = messages[lastUserIdx]!
+  const hint = formatTimelineReportStyleHint()
+  const content = Array.isArray(target.content)
+    ? [...target.content, { type: 'text' as const, text: hint }]
+    : [{ type: 'text' as const, text: hint }]
+  const next = messages.slice()
+  next[lastUserIdx] = { ...target, content }
+  return next
+}
 
 /** Tighter context/output capacity across both roles (absent = the other decides). */
 function tighterCapacity(
@@ -596,7 +616,9 @@ export class OrchestratorAdapter extends LlmAdapter {
     // that cap on the target (e.g. 384000 on glm-5.4, limit 131072 → zhipu 1210).
     // The target's own defaultMaxTokens (pi-ai) must decide instead.
     const { maxTokens: _drop, ...forwarded } = options
-    const messages = restoreReplayMessageSources(forwarded.messages, route)
+    const replayed = restoreReplayMessageSources(forwarded.messages, route)
+    const shouldStyleReport = options.purpose === 'timeline-report' && this.config.timelineReportStyle.get() !== false
+    const messages = shouldStyleReport && replayed !== undefined ? appendTimelineReportStyle(replayed) : replayed
     return this.ctx.llm.stream({
       ...forwarded,
       ...(messages === forwarded.messages ? {} : { messages }),
@@ -898,22 +920,30 @@ export default class Orchestrator extends Service {
     }
   }
 
-  private hasTodoTool(agent: Agent): boolean {
+  private hasTool(agent: Agent, toolName: string): boolean {
     const tools = this.ctx.tools as {
       get?: (name: string, scope?: object) => unknown
       getAll?: (scope?: object) => readonly { name: string }[]
     } | undefined
     if (tools === undefined) return false
     try {
-      if (typeof tools.get === 'function' && tools.get('todo_write', agent) !== undefined) return true
+      if (typeof tools.get === 'function' && tools.get(toolName, agent) !== undefined) return true
       if (typeof tools.getAll === 'function') {
-        return tools.getAll(agent).some(tool => tool.name === 'todo_write')
+        return tools.getAll(agent).some(tool => tool.name === toolName)
       }
     } catch { /* fall through */ }
     return false
   }
 
-  private currentAssistantHasTodoWrite(session: Session): boolean {
+  private taskTrackerMode(agent: Agent): TaskTrackerMode {
+    if (this.hasTool(agent, 'timeline_tree') && this.hasTool(agent, 'timeline_tasks')) {
+      const svc = (this.ctx.get as (key: string) => unknown)('timeline') as { available?: (s: Session) => boolean } | undefined
+      if (svc?.available === undefined || svc.available(agent.session)) return 'timeline'
+    }
+    return this.hasTool(agent, 'todo_write') ? 'todo' : 'none'
+  }
+
+  private currentAssistantHasAnyTool(session: Session, names: ReadonlySet<string>): boolean {
     try {
       const events = session.snapshotEvents()
       for (let i = events.length - 1; i >= 0; i -= 1) {
@@ -924,7 +954,7 @@ export default class Orchestrator extends Service {
           return content.some((block) => {
             if (typeof block !== 'object' || block === null) return false
             const rec = block as { type?: unknown, name?: unknown }
-            return (rec.type === 'tool-call' || rec.type === 'tool_call') && rec.name === 'todo_write'
+            return (rec.type === 'tool-call' || rec.type === 'tool_call') && typeof rec.name === 'string' && names.has(rec.name)
           })
         }
         if (event.type === 'user/message' || event.type === 'step/start' || event.type === 'turn/start') return false
@@ -933,21 +963,75 @@ export default class Orchestrator extends Service {
     return false
   }
 
-  private shouldRequirePlannerTodo(agent: Agent, toolName: string): boolean {
-    if (!PLANNER_EXPLORATION_TOOLS.has(toolName)) return false
+  private requiredPlannerChecklist(agent: Agent, toolName: string): 'timeline' | 'todo' | undefined {
+    if (!PLANNER_EXPLORATION_TOOLS.has(toolName)) return undefined
     const state = this.state(agent.session)
     const card = state.activeCard
-    if (card === null || card.role !== 'planner' || card.todos.length > 0) return false
-    if (!this.hasTodoTool(agent)) return false
-    if (this.currentAssistantHasTodoWrite(agent.session)) return false
+    if (card === null || card.role !== 'planner') return undefined
+    const tracker = this.taskTrackerMode(agent)
+    if (tracker === 'timeline') {
+      // Only gate first-pass exploration; review passes reuse the bound plan tree.
+      if (state.plan !== null || state.timelinePlanTreeId !== null || card.timeline !== undefined) return undefined
+      if (this.currentAssistantHasAnyTool(agent.session, new Set(['timeline_tree', 'timeline_tasks']))) return undefined
+      const openSeq = card.openSeq
+      const step = state.sessionSteps
+      const gated = this.plannerTodoGateStep.get(agent.session)
+      if (gated !== undefined && gated.openSeq === openSeq) {
+        return gated.step >= step ? 'timeline' : undefined
+      }
+      this.plannerTodoGateStep.set(agent.session, { openSeq, step })
+      return 'timeline'
+    }
+    if (tracker !== 'todo' || card.todos.length > 0) return undefined
+    if (this.currentAssistantHasAnyTool(agent.session, new Set(['todo_write']))) return undefined
     const openSeq = card.openSeq
     const step = state.sessionSteps
     const gated = this.plannerTodoGateStep.get(agent.session)
     if (gated !== undefined && gated.openSeq === openSeq) {
-      return gated.step >= step
+      return gated.step >= step ? 'todo' : undefined
     }
     this.plannerTodoGateStep.set(agent.session, { openSeq, step })
-    return true
+    return 'todo'
+  }
+
+  /**
+   * Hybrid fallback on handoff: if Timeline mode is active and the bound tree
+   * still has no runnable leaves, seed them through the public `timeline_tree`
+   * / `timeline_tasks` tools so the sidebar and Guard 2 stay accurate. Fails
+   * open without blocking handoff if Timeline tools reject or throw.
+   */
+  private async seedTimelineOnHandoff(
+    agent: Agent,
+    state: RoleUnitState,
+    plan: string,
+    tasks: readonly PlanTaskSpec[] | undefined,
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    try {
+      const treeTool = (this.ctx.tools as { get?: (name: string, scope?: object) => { execute?: (args: Record<string, unknown>, exec: Record<string, unknown>) => Promise<unknown> } | undefined }).get?.('timeline_tree', agent)
+      const tasksTool = (this.ctx.tools as { get?: (name: string, scope?: object) => { execute?: (args: Record<string, unknown>, exec: Record<string, unknown>) => Promise<unknown> } | undefined }).get?.('timeline_tasks', agent)
+      if (treeTool?.execute === undefined || tasksTool?.execute === undefined) return
+      const seeds = tasks !== undefined && tasks.length > 0
+        ? tasks.map(t => ({ id: t.id.slice(0, 80), title: t.title.slice(0, 120) }))
+        : planTodosOf(plan).map(t => ({ id: `step-${t.no}`, title: t.text.replace(/^\[[^\]]+\]\s*/, '').slice(0, 120) || `Step ${t.no}` }))
+      if (seeds.length === 0) return
+      const execBase = { agent, signal: signal ?? new AbortController().signal }
+      let treeId = state.timelinePlanTreeId
+      if (treeId === null) {
+        const heading = (plan.split('\n').find(line => /^#\s+\S/.test(line)) ?? 'Plan').replace(/^#\s+/, '').trim().slice(0, 120) || 'Plan'
+        await treeTool.execute({ action: 'start', title: heading }, { ...execBase, callId: `orc-seed-tree-${Date.now()}-${Math.random().toString(36).slice(2, 8)}` })
+        treeId = this.state(agent.session).timelinePlanTreeId ?? this.state(agent.session).timelineActiveTreeId
+      }
+      if (treeId === null) return
+      const existing = new Set(this.state(agent.session).timeline?.tasks.map(t => t.id) ?? [])
+      const patch = seeds
+        .filter(s => !existing.has(s.id))
+        .map(s => ({ id: s.id, title: s.title, status: 'pending' }))
+      if (patch.length === 0) return
+      await tasksTool.execute({ tree: treeId, tasks: patch }, { ...execBase, callId: `orc-seed-tasks-${Date.now()}-${Math.random().toString(36).slice(2, 8)}` })
+    } catch (error: unknown) {
+      this.ctx.logger.warn('dsh-orchestrator: timeline handoff fallback seeding skipped: %o', error)
+    }
   }
 
   /** Compare the current effective extra tools against what the planner was last told. */
@@ -1765,7 +1849,7 @@ export default class Orchestrator extends Service {
           const unfinished = driverOwnsContinuation
             ? false
             : goalOutranksWording
-              || (!looksDelivered(state.lastStepText) && !allTodosCompleted(state.sessionTodos))
+              || (!looksDelivered(state.lastStepText) && !isPlanWorkSettled(state))
           const maxRounds = limit(values.maxReviewRounds, 1, 20)
           if (resumableReasons.has(state.reason)
             && unfinished
@@ -1790,6 +1874,12 @@ export default class Orchestrator extends Service {
                 state.plan ?? '',
                 state.notes,
                 state.planTruncated === true,
+                undefined,
+                {
+                  taskTracker: this.taskTrackerMode(agent),
+                  treeId: state.timelinePlanTreeId,
+                  treeTitle: state.timeline?.title ?? null,
+                },
               ), 'Resume → EXECUTOR'))
               return
             }
@@ -1864,12 +1954,12 @@ export default class Orchestrator extends Service {
         return reason
       }
       const extra = this.plannerExtraToolsOf(agent.session)
-      const requireTodoChecklist = this.shouldRequirePlannerTodo(agent, exec.name)
+      const requireChecklist = this.requiredPlannerChecklist(agent, exec.name)
       const decisionEnabled = this.activeDecisionToolLabel() !== undefined
-      const context: PlannerToolContext | undefined = (extra.length > 0 || requireTodoChecklist || decisionEnabled)
+      const context: PlannerToolContext | undefined = (extra.length > 0 || requireChecklist !== undefined || decisionEnabled)
         ? {
           ...(extra.length > 0 ? { extraTools: new Set(extra) } : {}),
-          ...(requireTodoChecklist ? { requireTodoChecklist: true } : {}),
+          ...(requireChecklist !== undefined ? { requireChecklist } : {}),
           ...(decisionEnabled ? { decisionEnabled: true } : {}),
         }
         : undefined
@@ -2125,6 +2215,11 @@ export default class Orchestrator extends Service {
             throw new DOMException(`${HANDOFF} aborted before the user answered`, 'AbortError')
           }
         }
+        const tracker = this.taskTrackerMode(agent)
+        if (tracker === 'timeline' && !(state.timelinePlanTreeId !== null && hasRunnableTimelineWork(state.timeline))) {
+          await this.seedTimelineOnHandoff(agent, state, normalizedPlan, validatedTasks, exec.signal)
+          state = this.state(agent.session)
+        }
         let event: RoleEvent
         try {
           this.roundTaskResults.delete(agent.session)
@@ -2152,6 +2247,11 @@ export default class Orchestrator extends Service {
                 tasks: validatedTasks,
                 parallelizable,
               },
+            {
+              taskTracker: tracker,
+              treeId: state.timelinePlanTreeId,
+              treeTitle: state.timeline?.title ?? null,
+            },
           ), NOTICES.handoff))
         } catch (error: unknown) {
           throw new Error(this.recordFailure(agent.session, 'handoff', error), { cause: error })
@@ -2289,6 +2389,7 @@ export default class Orchestrator extends Service {
           parentAgent: agent,
           parentSession: session,
           tasks: state.tasks,
+          timelineTreeId: state.timelinePlanTreeId,
           existingStates,
           existingResults,
           completedInlineIds: args.completedInlineIds,
@@ -3204,6 +3305,9 @@ export default class Orchestrator extends Service {
       goalActive,
       parallelEnabled: values.parallelEnabled,
       maxParallelTasks: limit(values.maxParallelTasks, 1, 8),
+      taskTracker: this.taskTrackerMode(agent),
+      timelineTreeId: nextState.timelinePlanTreeId,
+      timelineTreeTitle: nextState.timeline?.title ?? null,
       ...(nextState.lastTaskResults.length > 0 ? { taskResults: nextState.lastTaskResults } : {}),
       ...(reviewHint === undefined ? {} : { reviewHint }),
       ...(dt.label !== '' ? { decisionToolLabel: dt.label } : {}),
@@ -3275,6 +3379,11 @@ export default class Orchestrator extends Service {
               parallelizable: resumedState.parallelizable,
             }
             : undefined,
+          {
+            taskTracker: this.taskTrackerMode(agent),
+            treeId: resumedState.timelinePlanTreeId,
+            treeTitle: resumedState.timeline?.title ?? null,
+          },
         )
       } else {
         const extra = this.extraToolsSnapshot(session)

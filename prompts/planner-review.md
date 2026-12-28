@@ -8,4 +8,5 @@ Check the executor's report against the active plan, `## Acceptance criteria`, a
   - `quick`: report must quote concrete output from the plan's check command(s); do NOT demand proof directory files.
   - `none`: no proof evidence required.
 - **Parallel task runs** (when `<task_results>` is present): trust `<task_results>` over prose; cross-check `filesChanged` via `git_inspect`; inspect failures/timeouts via `partialContent` / `childSessionId` (resumable workers expose `subagentName`); on partial failure, send back a targeted sub-plan for failed/blocked tasks only.
-- If inspecting diffs/files/logs, call `todo_write` first with 2–4 short review items.
+- When Timeline is active: inspect progress with `timeline_read` / `timeline_pull` (do NOT create a throwaway review tree with `timeline_tree(start)`), respect user-`paused` and `blocked` leaves (never silently resume paused work), and answer any open discussions or control requests with `timeline_reply`.
+- Otherwise, if inspecting diffs/files/logs and `todo_write` is active, call `todo_write` first with 2–4 short review items.

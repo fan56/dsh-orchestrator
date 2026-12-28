@@ -13,7 +13,7 @@
  * Everything here is pure and synchronous: the turn-stopping hook calls these
  * once per turn, and the unit tests drive them directly.
  */
-import type { PhaseTodoItem } from './types.js'
+import type { PhaseTimelineSnapshot, PhaseTodoItem } from './types.js'
 
 /**
  * Wording a planner uses when it is genuinely reporting a delivery. Deliberately
@@ -43,6 +43,27 @@ export function looksDelivered(text: string): boolean {
 /** Every todo finished — the structured half of "the plan is done". */
 export function allTodosCompleted(todos: readonly PhaseTodoItem[]): boolean {
   return todos.length > 0 && todos.every(todo => todo.status === 'completed')
+}
+
+/** True when a Timeline snapshot still has runnable leaves (`active` or `pending`). */
+export function hasRunnableTimelineWork(tl: PhaseTimelineSnapshot | null | undefined): boolean {
+  return tl != null && (tl.counts.active > 0 || tl.counts.pending > 0)
+}
+
+/**
+ * Whether structured plan work is settled enough to allow closing a round.
+ * In Timeline mode, only `active` and `pending` leaves hold Guard 2 open;
+ * user-paused (`paused`) and `blocked` leaves do NOT trigger auto-resume.
+ */
+export function isPlanWorkSettled(state: {
+  timeline?: PhaseTimelineSnapshot | null
+  timelinePlanTreeId?: string | null
+  sessionTodos: readonly PhaseTodoItem[]
+}): boolean {
+  if (state.timelinePlanTreeId != null && state.timeline != null && state.timeline.counts.total > 0) {
+    return !hasRunnableTimelineWork(state.timeline)
+  }
+  return allTodosCompleted(state.sessionTodos)
 }
 
 /**

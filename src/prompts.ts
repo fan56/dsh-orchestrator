@@ -16,7 +16,7 @@ import {
   TASK_SUMMARY_MAX_CHARS,
   TASK_VERIFY_SNIPPET_MAX_CHARS,
 } from './types.js'
-import type { PlanTaskSpec, TaskResultSummary } from './types.js'
+import type { PlanTaskSpec, TaskResultSummary, TaskTrackerMode } from './types.js'
 import { PLANNER_ALLOWED_TOOLS, PLANNER_DENIED_GROUPS } from './policy.js'
 import { PACKAGE_ROOT } from './planner-skills.js'
 import { parsePlanProofMode } from './skills.js'
@@ -107,6 +107,12 @@ export interface PlannerView {
   extraTools?: readonly string[]
   /** True when previously notified extraTools were cleared back to empty. */
   extraToolsCleared?: boolean
+  /** Active task-tracking backend ('timeline' | 'todo' | 'none'). */
+  taskTracker?: TaskTrackerMode
+  /** Bound Timeline tree ID for this plan/round, if any. */
+  timelineTreeId?: string | null
+  /** Bound Timeline tree title for this plan/round, if any. */
+  timelineTreeTitle?: string | null
 }
 
 function clampStr(value: string | null | undefined, limit: number): string {
@@ -174,7 +180,13 @@ export function plannerStateNotice(view: PlannerView, lead?: string): string {
   if (lead !== undefined && lead !== '') lines.push(lead)
 
   if (firstPass) {
-    lines.push('Active role: PLANNER (first pass — no active plan). Follow the first-pass rules: call `todo_write` FIRST before any exploration tool, write a mechanical low-think plan with explicit `proofMode` (`full|quick|none`), `## Tests & Verification`, and `## Return contract`, then call `orchestrator_handoff`.')
+    if (view.taskTracker === 'timeline') {
+      lines.push(`Task tracker: Timeline${view.timelineTreeId ? ` (tree: ${view.timelineTreeId}${view.timelineTreeTitle ? ` "${view.timelineTreeTitle}"` : ''})` : ' (start a shared deliverable tree with timeline_tree + timeline_tasks before exploration)'}.`)
+      lines.push('Active role: PLANNER (first pass — no active plan). Follow the first-pass rules: call `timeline_tree` / `timeline_tasks` FIRST before any exploration tool, label each `## Steps` item with `[<leaf-id>]`, mark planning-only leaves `done` before handoff, write a mechanical low-think plan with explicit `proofMode` (`full|quick|none`), `## Tests & Verification`, and `## Return contract`, then call `orchestrator_handoff`.')
+    } else {
+      if (view.taskTracker === 'todo') lines.push('Task tracker: Todo (`todo_write`).')
+      lines.push('Active role: PLANNER (first pass — no active plan). Follow the first-pass rules: call `todo_write` FIRST before any exploration tool, write a mechanical low-think plan with explicit `proofMode` (`full|quick|none`), `## Tests & Verification`, and `## Return contract`, then call `orchestrator_handoff`.')
+    }
     if (view.parallelEnabled !== undefined) {
       lines.push(view.parallelEnabled
         ? `Parallel mode: on (max ${view.maxParallelTasks ?? 3} concurrent subagents). Provide \`dependencyAnalysis\` and \`tasks[]\` when work has independent parallel units; omit \`tasks\` for simple/serial tasks.`
@@ -212,7 +224,13 @@ export function plannerStateNotice(view: PlannerView, lead?: string): string {
         lines.push('- Plan declares proof: quick — verify the executor ran the exact check commands and quoted concrete output (do not require proof directory files); with no rounds left, report missing output as open.')
       }
     } else {
-      lines.push(`Active role: PLANNER (review pass — Review round ${reviewRound}/${maxReviewRounds}). If this review inspects diffs/files/logs, call \`todo_write\` first with 2–4 short review items. Two outcomes only: **Continue / send back** via \`orchestrator_handoff(plan, proofMode, notes)\` (do not redo the work yourself), or **End of round** with a reply that has **no tool call at all**.`)
+      if (view.taskTracker === 'timeline') {
+        lines.push(`Task tracker: Timeline${view.timelineTreeId ? ` (tree: ${view.timelineTreeId}${view.timelineTreeTitle ? ` "${view.timelineTreeTitle}"` : ''})` : ''}.`)
+        lines.push(`Active role: PLANNER (review pass — Review round ${reviewRound}/${maxReviewRounds}). Use \`timeline_read\` / \`timeline_pull\` to verify progress (do NOT start a throwaway review tree); reply to open discussions via \`timeline_reply\`; respect user-\`paused\` leaves. Two outcomes only: **Continue / send back** via \`orchestrator_handoff(plan, proofMode, notes)\` (do not redo the work yourself), or **End of round** with a reply that has **no tool call at all**.`)
+      } else {
+        if (view.taskTracker === 'todo') lines.push('Task tracker: Todo (`todo_write`).')
+        lines.push(`Active role: PLANNER (review pass — Review round ${reviewRound}/${maxReviewRounds}). If this review inspects diffs/files/logs, call \`todo_write\` first with 2–4 short review items. Two outcomes only: **Continue / send back** via \`orchestrator_handoff(plan, proofMode, notes)\` (do not redo the work yourself), or **End of round** with a reply that has **no tool call at all**.`)
+      }
       if (view.parallelEnabled !== undefined) {
         lines.push(view.parallelEnabled
           ? `Parallel mode: on (max ${view.maxParallelTasks ?? 3} concurrent subagents).`
@@ -262,6 +280,12 @@ export interface ExecutorParallelNotice {
   parallelizable: boolean
 }
 
+export interface ExecutorTimelineNotice {
+  taskTracker: TaskTrackerMode
+  treeId?: string | null
+  treeTitle?: string | null
+}
+
 /** Tail notice injected when handing off or resuming the EXECUTOR role. */
 export function executorStateNotice(
   lead: string,
@@ -269,10 +293,14 @@ export function executorStateNotice(
   notes: string | null,
   planTruncated: boolean,
   parallel?: ExecutorParallelNotice,
+  timeline?: ExecutorTimelineNotice,
 ): string {
   const lines: string[] = ['<orchestrator-state role="executor">']
   if (lead !== '') lines.push(lead)
   lines.push('Active role: EXECUTOR. Execute the plan below mechanically; never re-plan on your own.')
+  if (timeline?.taskTracker === 'timeline') {
+    lines.push(`- Task tracker: Timeline${timeline.treeId ? ` (tree: ${timeline.treeId}${timeline.treeTitle ? ` "${timeline.treeTitle}"` : ''})` : ''}. Update each leaf with \`timeline_tasks\` (include a brief \`note\`), call \`timeline_pull\` before stopping, respect user-\`paused\` leaves, and NEVER call \`timeline_reply\`.`)
+  }
   if (notes !== null) {
     lines.push('- The last review sent the work back; fix exactly those points in `<review_notes>` first, then re-verify everything the acceptance criteria list.')
   }
@@ -345,7 +373,7 @@ export const NOTICES = {
   /** Completion card summary when the planner's final reply was cut off by an abort during review. */
   abortedSummary: '本轮编排已完成：执行者已交付并通过复核，最终答复在整理时被中断。',
   /** Steered back to the executor when a review reply ended with neither a handoff nor a delivery. */
-  resume: 'Resume notice: the planner\'s last reply ended without a handoff and without stating a delivery, so the loop is continuing instead of stopping. Carry on from the first todo that is not `completed`. If the work is now truly finished, report it with explicit delivery wording (what changed, how it was verified) — the planner reviews that report.',
+  resume: 'Resume notice: the planner\'s last reply ended without a handoff and without stating a delivery, so the loop is continuing instead of stopping. Continue from the first runnable Timeline leaf (`timeline_pull`) or the first todo that is not `completed`. If the work is now truly finished, report it with explicit delivery wording (what changed, how it was verified) — the planner reviews that report.',
   /** Steered back to the planner when it wrote its questions into the reply body. */
   interceptQuestions: 'Your reply wrote the questions into the body instead of asking them. Re-ask them now with a single `ask_user_question` call carrying the whole batch, then wait for the answers. Do not write them into prose again.',
 } as const

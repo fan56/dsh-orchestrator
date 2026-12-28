@@ -1,0 +1,1818 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>dsh-orchestrator · Timeline 替代 Todo 交互与视觉预览</title>
+<style>
+  :root{
+    --bg:#eef0f4; --surface:#fff; --surface-sub:#f6f7f9; --surface-inset:#f2f4f8;
+    --fx:#1b1c1f; --fx-2:#4f5663; --muted:#7a8190;
+    --border:rgba(20,22,26,.12); --border-soft:rgba(20,22,26,.08);
+    --accent:#3d63e0; --accent-soft:rgba(61,99,224,.10); --accent-line:rgba(61,99,224,.28);
+    --ok:#1a8f5b; --ok-soft:rgba(26,143,91,.11); --ok-line:rgba(26,143,91,.28);
+    --warn:#b7791f; --warn-soft:rgba(183,121,31,.12); --warn-line:rgba(183,121,31,.30);
+    --err:#c53030; --err-soft:rgba(197,48,48,.10); --err-line:rgba(197,48,48,.28);
+    --handoff:#5b4de0; --handoff-soft:rgba(91,77,224,.09); --handoff-line:rgba(91,77,224,.28);
+    --chip:rgba(20,22,26,.06);
+    --shadow:0 1px 2px rgba(16,20,30,.05),0 6px 18px rgba(16,20,30,.05);
+    --term-bg:#11141b; --term-fg:#d8deea; --term-muted:#7d879d; --term-border:rgba(255,255,255,.10);
+    --tree-line:rgba(79,86,99,.32);
+    --bar-bg:rgba(20,22,26,.07);
+    --stripe-a:rgba(183,121,31,.26);
+    --stripe-b:rgba(255,255,255,.90);
+  }
+  [data-theme="dark"]{
+    --bg:#0d1015; --surface:#1a1e25; --surface-sub:#21262f; --surface-inset:#14181f;
+    --fx:#e9ecf2; --fx-2:#b6bcc8; --muted:#8c93a3;
+    --border:rgba(255,255,255,.11); --border-soft:rgba(255,255,255,.08);
+    --accent:#8aa2ff; --accent-soft:rgba(138,162,255,.16); --accent-line:rgba(138,162,255,.34);
+    --ok:#66d19e; --ok-soft:rgba(102,209,158,.15); --ok-line:rgba(102,209,158,.32);
+    --warn:#ecc94b; --warn-soft:rgba(236,201,75,.15); --warn-line:rgba(236,201,75,.34);
+    --err:#fc8181; --err-soft:rgba(252,129,129,.15); --err-line:rgba(252,129,129,.34);
+    --handoff:#a79bff; --handoff-soft:rgba(167,155,255,.14); --handoff-line:rgba(167,155,255,.34);
+    --chip:rgba(255,255,255,.08);
+    --shadow:0 1px 3px rgba(0,0,0,.35),0 8px 22px rgba(0,0,0,.28);
+    --term-bg:#090b10; --term-fg:#e4e9f2; --term-muted:#7d879d; --term-border:rgba(255,255,255,.11);
+    --tree-line:rgba(182,188,200,.28);
+    --bar-bg:rgba(255,255,255,.08);
+    --stripe-a:rgba(236,201,75,.34);
+    --stripe-b:rgba(20,24,31,.92);
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0;background:var(--bg);color:var(--fx);padding-bottom:64px;
+    font:13.5px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+    -webkit-font-smoothing:antialiased;
+  }
+  button{font:inherit;color:inherit;cursor:pointer}
+  code{
+    font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
+    font-size:11.5px;background:var(--chip);padding:1px 5px;border-radius:4px;
+  }
+  .page{max-width:1280px;margin:0 auto;padding:22px 18px 40px}
+
+  /* Header */
+  .head{display:flex;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:14px}
+  .head h1{margin:0;font-size:19px;font-weight:700;letter-spacing:-.01em}
+  .head p{margin:4px 0 0;color:var(--muted);font-size:12.5px;max-width:760px}
+  .controls{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .btn{
+    border:1px solid var(--border);background:var(--surface);border-radius:8px;
+    padding:6px 12px;font-size:12.5px;font-weight:500;
+    transition:border-color .15s,background .15s,color .15s;
+  }
+  .btn:hover{border-color:var(--accent-line);background:var(--accent-soft);color:var(--accent)}
+  .btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .btn.primary:hover{filter:brightness(1.07);color:#fff}
+  .btn.sm{padding:3px 9px;font-size:11.5px;border-radius:6px}
+  .btn:disabled{opacity:.45;cursor:default}
+
+  /* Architecture Pill Strip */
+  .archStrip{
+    display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;
+    margin-bottom:20px;
+  }
+  @media(max-width:1024px){.archStrip{grid-template-columns:repeat(2,minmax(0,1fr))}}
+  @media(max-width:600px){.archStrip{grid-template-columns:1fr}}
+  .archCard{
+    background:var(--surface);border:1px solid var(--border);border-radius:10px;
+    padding:10px 12px;box-shadow:var(--shadow);display:flex;flex-direction:column;gap:4px;
+  }
+  .archTag{
+    display:inline-flex;align-self:flex-start;align-items:center;gap:5px;
+    padding:1px 7px;border-radius:999px;font-size:10.5px;font-weight:700;
+  }
+  .tag-blue{background:var(--accent-soft);color:var(--accent);border:1px solid var(--accent-line)}
+  .tag-green{background:var(--ok-soft);color:var(--ok);border:1px solid var(--ok-line)}
+  .tag-purple{background:var(--handoff-soft);color:var(--handoff);border:1px solid var(--handoff-line)}
+  .tag-warn{background:var(--warn-soft);color:var(--warn);border:1px solid var(--warn-line)}
+  .tag-err{background:var(--err-soft);color:var(--err);border:1px solid var(--err-line)}
+  .archCard b{font-size:12.5px}
+  .archCard span{font-size:11.5px;color:var(--fx-2);line-height:1.45}
+
+  /* Sections */
+  h2.sec{
+    font-size:15px;font-weight:700;margin:28px 0 10px;
+    display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+  }
+  h2.sec small{font-weight:400;color:var(--muted);font-size:12px}
+
+  /* Walkthrough Toolbar */
+  .stepToolbar{
+    display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+    margin-bottom:12px;padding:10px 12px;border-radius:10px;
+    background:var(--surface);border:1px solid var(--border);
+  }
+  .stepPills{display:flex;gap:6px;flex-wrap:wrap;flex:1;min-width:0}
+  .stepPill{
+    border:1px solid var(--border);background:var(--surface-sub);border-radius:999px;
+    padding:4px 11px;font-size:11.5px;color:var(--fx-2);transition:all .15s;
+  }
+  .stepPill:hover{border-color:var(--accent-line);color:var(--accent)}
+  .stepPill.on{background:var(--accent-soft);border-color:var(--accent-line);color:var(--accent);font-weight:650}
+  .stepNav{display:flex;gap:6px;flex:none}
+
+  /* Main Split Stage */
+  .stage{
+    display:grid;grid-template-columns:minmax(0,1.42fr) minmax(320px,1fr);
+    gap:14px;align-items:start;
+  }
+  @media(max-width:1020px){.stage{grid-template-columns:1fr}}
+
+  .pane{
+    background:var(--surface);border:1px solid var(--border);border-radius:12px;
+    box-shadow:var(--shadow);overflow:hidden;min-width:0;
+  }
+  .paneHead{
+    display:flex;align-items:center;gap:8px;padding:9px 13px;
+    border-bottom:1px solid var(--border-soft);background:var(--surface-sub);
+    font-size:12px;font-weight:650;color:var(--fx-2);
+  }
+  .paneHead .right{margin-left:auto;display:flex;align-items:center;gap:6px}
+  .paneBody{padding:12px;display:flex;flex-direction:column;gap:10px;min-width:0}
+
+  .paneFlash{animation:paneFlash .9s ease}
+  @keyframes paneFlash{
+    0%{box-shadow:0 0 0 0 var(--accent-line),var(--shadow)}
+    35%{box-shadow:0 0 0 4px var(--accent-line),var(--shadow)}
+    100%{box-shadow:0 0 0 0 transparent,var(--shadow)}
+  }
+
+  /* Orchestrator Transcript Cards */
+  .stack{display:flex;flex-direction:column;gap:9px}
+  .card{
+    display:flex;flex-direction:column;border-radius:11px;border:1px solid var(--border);
+    background:var(--surface);overflow:hidden;min-width:0;
+  }
+  .card[data-role="planner"]{border-left:3px solid var(--accent)}
+  .card[data-role="executor"]{border-left:3px solid var(--ok)}
+  .card[data-role="handoff"]{border-left:3px solid var(--handoff)}
+  .card[data-role="done"]{border-left:3px solid var(--ok);background:color-mix(in srgb,var(--ok-soft) 34%,var(--surface))}
+  .card[data-closed="1"][data-role="planner"]{background:color-mix(in srgb,var(--accent-soft) 28%,var(--surface))}
+  .card[data-closed="1"][data-role="executor"]{background:color-mix(in srgb,var(--ok-soft) 26%,var(--surface))}
+  .cardHead{
+    display:flex;align-items:center;gap:7px;flex-wrap:wrap;
+    padding:7px 11px;border-bottom:1px solid var(--border-soft);background:var(--surface-sub);
+  }
+  .card[data-closed="1"] .cardHead,.card[data-role="done"] .cardHead{background:transparent}
+  .badge{
+    display:inline-flex;align-items:center;gap:5px;padding:1px 8px;border-radius:999px;
+    font-size:11px;font-weight:650;border:1px solid var(--accent-line);
+    background:var(--accent-soft);color:var(--accent);line-height:18px;
+  }
+  .badge.executor{border-color:var(--ok-line);background:var(--ok-soft);color:var(--ok)}
+  .badge.handoff{border-color:var(--handoff-line);background:var(--handoff-soft);color:var(--handoff)}
+  .badge.done{border-color:var(--ok-line);background:var(--ok-soft);color:var(--ok)}
+  .badge.err{border-color:var(--err-line);background:var(--err-soft);color:var(--err)}
+  .pulse{width:6px;height:6px;border-radius:50%;background:currentColor;animation:pulse 1.3s ease-in-out infinite}
+  @keyframes pulse{50%{opacity:.28;transform:scale(.8)}}
+  .status{font-size:12px;font-weight:500;color:var(--fx-2)}
+  .meta{
+    margin-left:auto;display:flex;align-items:center;gap:6px;
+    font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums;
+  }
+  .model{
+    font-family:ui-monospace,Menlo,monospace;font-size:10.5px;padding:0 6px;border-radius:5px;
+    background:var(--chip);border:1px solid var(--border-soft);color:var(--fx-2);
+  }
+  .cardBody{padding:9px 11px;display:flex;flex-direction:column;gap:8px;min-width:0}
+
+  /* Live Activity Sweep Pills */
+  .activity{display:flex;gap:7px;flex-wrap:wrap}
+  .actCell{
+    position:relative;display:inline-flex;align-items:center;gap:5px;
+    padding:3px 9px 5px;border-radius:999px;border:1px solid var(--border-soft);
+    background:var(--surface-sub);font-size:11px;color:var(--accent);overflow:hidden;
+  }
+  .actCell.ok{color:var(--ok)}
+  .actCell b{font-variant-numeric:tabular-nums}
+  .actCell::after{
+    content:"";position:absolute;left:8px;right:8px;bottom:2px;height:2px;border-radius:2px;
+    background:linear-gradient(90deg,transparent,currentColor,transparent);
+    background-size:200% 100%;animation:sweep 1.8s linear infinite;
+  }
+  @keyframes sweep{0%{background-position:0% 50%}100%{background-position:200% 50%}}
+
+  /* Tool Rows & Denied / Guard Banners */
+  .toolRow{
+    display:flex;align-items:center;gap:7px;padding:5px 9px;border-radius:8px;
+    border:1px solid var(--border-soft);background:var(--surface-sub);font-size:11.5px;min-width:0;
+  }
+  .toolRow.denied{border-color:var(--err-line);background:var(--err-soft)}
+  .toolName{
+    font-family:ui-monospace,Menlo,monospace;font-size:11px;font-weight:600;
+    background:var(--chip);padding:0 6px;border-radius:5px;color:var(--fx);flex:none;
+  }
+  .toolRow.denied .toolName{color:var(--err);background:color-mix(in srgb,var(--err-soft) 70%,var(--surface))}
+  .toolArg{
+    flex:1;min-width:0;font-family:ui-monospace,Menlo,monospace;font-size:11px;
+    color:var(--fx-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  }
+  .toolState{font-size:10.5px;font-weight:650;flex:none;color:var(--muted)}
+  .toolState.done{color:var(--ok)}
+  .toolState.run{color:var(--accent)}
+  .toolState.err{color:var(--err)}
+
+  .callout{
+    padding:8px 10px;border-radius:8px;font-size:12px;line-height:1.5;
+    border:1px solid var(--border);background:var(--surface-sub);color:var(--fx-2);
+  }
+  .callout.info{border-color:var(--accent-line);background:var(--accent-soft);color:var(--fx)}
+  .callout.ok{border-color:var(--ok-line);background:var(--ok-soft);color:var(--fx)}
+  .callout.warn{border-color:var(--warn-line);background:var(--warn-soft);color:var(--fx)}
+  .callout.err{border-color:var(--err-line);background:var(--err-soft);color:var(--fx)}
+  .callout b{font-weight:700}
+
+  /* Segmented Progress Bar (adapted from dsh-timeline/timeline.css) */
+  .tlBar{
+    position:relative;display:flex;height:8px;min-width:0;flex:1;
+    background:var(--bar-bg);border:1px solid var(--border-soft);
+    border-radius:999px;overflow:hidden;
+  }
+  .tlBar.sm{height:5px}
+  .tlSeg{
+    flex:none;height:100%;transition:width .32s cubic-bezier(.2,.8,.2,1);
+    position:relative;overflow:hidden;
+  }
+  .tlSeg.done{background:var(--ok)}
+  .tlSeg.active{background:var(--accent)}
+  .tlSeg.active::after{
+    content:"";position:absolute;inset:0;
+    background:linear-gradient(100deg,transparent 15%,rgba(255,255,255,.45) 50%,transparent 85%);
+    transform:translateX(-100%);animation:tlFlow 2.6s linear infinite;
+  }
+  @keyframes tlFlow{to{transform:translateX(100%)}}
+  .tlSeg.blocked{
+    background:repeating-linear-gradient(135deg,var(--stripe-a) 0 3px,var(--stripe-b) 3px 6px);
+  }
+  .tlSeg.paused{background:color-mix(in srgb,var(--warn) 55%,var(--bar-bg))}
+  .tlSeg.pending{background:transparent}
+
+  /* Embedded Timeline Tree Inside Transcript Card */
+  .tlBox{
+    border:1px solid var(--border);border-radius:9px;background:var(--surface);
+    padding:8px 10px;display:flex;flex-direction:column;gap:7px;min-width:0;
+  }
+  [data-theme="dark"] .tlBox{background:var(--surface-inset)}
+  .tlBox.planner{border-color:var(--accent-line);background:color-mix(in srgb,var(--accent-soft) 18%,var(--surface))}
+  .tlBox.executor{border-color:var(--ok-line);background:color-mix(in srgb,var(--ok-soft) 16%,var(--surface))}
+  .tlHead{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px}
+  .tlHead b{font-weight:700;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .tlPct{font-variant-numeric:tabular-nums;font-weight:700;font-size:12px;color:var(--fx);flex:none}
+  .tlCounts{font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
+  .tlJump{
+    margin-left:auto;border:1px solid var(--accent-line);background:var(--accent-soft);
+    color:var(--accent);border-radius:6px;padding:2px 8px;font-size:11px;font-weight:600;
+  }
+  .tlJump:hover{background:var(--accent);color:#fff}
+
+  .tlList,.tlList ul{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px}
+  .tlList ul{margin-left:10px;padding-left:11px;border-left:1.5px solid var(--tree-line)}
+  .tlList ul>li{position:relative}
+  .tlList ul>li::before{
+    content:"";position:absolute;left:-11px;top:12px;width:9px;
+    border-top:1.5px solid var(--tree-line);pointer-events:none;
+  }
+  .tlRow{
+    display:flex;align-items:center;gap:6px;padding:3px 6px;border-radius:6px;
+    font-size:12px;line-height:18px;min-width:0;
+  }
+  .tlRow.group{font-weight:650;color:var(--fx)}
+  .tlRow:hover{background:var(--surface-sub)}
+  .tlRow[data-status="active"]{background:var(--accent-soft)}
+  .tlRow[data-status="paused"]{background:color-mix(in srgb,var(--warn-soft) 50%,transparent)}
+  .tlRow[data-status="blocked"]{background:color-mix(in srgb,var(--warn-soft) 45%,transparent)}
+  .tlIcon{
+    flex:none;width:15px;height:15px;display:inline-flex;align-items:center;justify-content:center;
+    font-size:11.5px;font-weight:700;
+  }
+  .st-done{color:var(--ok)}
+  .st-active{color:var(--accent)}
+  .st-paused{color:var(--warn)}
+  .st-blocked{color:var(--warn)}
+  .st-pending{color:var(--muted)}
+  .st-retired{color:var(--muted);opacity:.65}
+  .tlId{
+    flex:none;font-family:ui-monospace,Menlo,monospace;font-size:10.5px;
+    color:var(--muted);background:var(--chip);padding:0 5px;border-radius:4px;
+  }
+  .tlTitle{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .tlRow[data-status="done"] .tlTitle{color:var(--muted);text-decoration:line-through;text-decoration-color:var(--border)}
+  .tlRow[data-status="retired"] .tlTitle{color:var(--muted);text-decoration:line-through;opacity:.7}
+  .tlNote{
+    margin-left:21px;font-size:10.5px;color:var(--muted);
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-bottom:2px;
+  }
+  .prio{
+    flex:none;font-size:10px;font-weight:700;padding:0 5px;border-radius:4px;line-height:16px;
+  }
+  .prio-P0{color:var(--err);background:var(--err-soft);border:1px solid var(--err-line)}
+  .prio-P1{color:var(--warn);background:var(--warn-soft);border:1px solid var(--warn-line)}
+  .prio-P2{color:var(--accent);background:var(--accent-soft);border:1px solid var(--accent-line)}
+  .prio-P3{color:var(--muted);background:var(--chip);border:1px solid var(--border-soft)}
+  .stBadge{
+    flex:none;font-size:10px;font-weight:650;padding:0 5px;border-radius:999px;line-height:16px;
+  }
+  .stBadge.done{color:var(--ok);background:var(--ok-soft)}
+  .stBadge.active{color:var(--accent);background:var(--accent-soft);border:1px solid var(--accent-line)}
+  .stBadge.paused{color:var(--warn);background:var(--warn-soft);border:1px solid var(--warn-line)}
+  .stBadge.blocked{color:var(--warn);background:var(--warn-soft);border:1px solid var(--warn-line)}
+  .stBadge.pending{color:var(--muted);background:var(--chip)}
+  .stBadge.retired{color:var(--muted);background:var(--chip);opacity:.75}
+  .tlPctSm{flex:none;font-size:10.5px;color:var(--muted);font-variant-numeric:tabular-nums;min-width:34px;text-align:right}
+
+  /* Inline Toggle Group */
+  .segToggle{
+    display:inline-flex;border:1px solid var(--border);border-radius:8px;overflow:hidden;
+    background:var(--surface-inset);padding:2px;gap:2px;
+  }
+  .segToggle button{
+    border:0;background:transparent;padding:4px 10px;border-radius:6px;
+    font-size:11.5px;color:var(--fx-2);font-weight:500;
+  }
+  .segToggle button.on{background:var(--surface);color:var(--accent);font-weight:650;box-shadow:0 1px 2px rgba(0,0,0,.08)}
+
+  /* Dual Input Docks */
+  .dockWrap{
+    border-top:1px solid var(--border-soft);background:var(--surface-inset);
+    padding:9px 12px;display:flex;flex-direction:column;gap:6px;
+  }
+  .dockBar{
+    display:flex;align-items:center;gap:9px;padding:6px 10px;border-radius:8px;
+    background:var(--surface);border:1px solid var(--border);font-size:12px;min-width:0;
+  }
+  .dockLabel{font-size:10px;font-weight:700;color:var(--muted);text-transform:uppercase;flex:none;letter-spacing:.03em}
+  .dockTitle{font-weight:600;max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:none}
+  .dockPct{font-variant-numeric:tabular-nums;font-weight:650;font-size:11.5px;color:var(--fx-2);flex:none}
+
+  /* Right Sidebar (dsh-timeline) */
+  .sideTabs{
+    display:flex;border-bottom:1px solid var(--border-soft);padding:0 12px;gap:16px;
+    background:var(--surface);
+  }
+  .sideTab{
+    border:0;background:none;padding:9px 0;font-size:12.5px;font-weight:600;
+    color:var(--muted);position:relative;display:flex;align-items:center;gap:6px;
+  }
+  .sideTab.on{color:var(--accent)}
+  .sideTab.on::after{
+    content:"";position:absolute;left:0;right:0;bottom:-1px;height:2px;
+    background:var(--accent);border-radius:2px;
+  }
+  .sideCount{
+    font-size:10px;padding:1px 5px;border-radius:5px;
+    background:var(--chip);color:var(--fx-2);font-variant-numeric:tabular-nums;
+  }
+  .sideOverview{
+    border:1px solid var(--border-soft);border-radius:10px;padding:11px 12px;
+    background:var(--surface-sub);display:flex;flex-direction:column;gap:8px;
+  }
+  .bigPctRow{display:flex;align-items:center;gap:12px}
+  .bigPct{font-size:26px;font-weight:600;line-height:1;font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+  .bigPct span{font-size:14px;color:var(--muted);margin-left:1px}
+  .legend{display:flex;gap:10px;flex-wrap:wrap;font-size:11px;color:var(--fx-2);font-variant-numeric:tabular-nums}
+  .legend i{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:4px;vertical-align:-1px}
+  .sideCtrlBtn{
+    border:1px solid var(--border);background:var(--surface);border-radius:5px;
+    padding:1px 6px;font-size:10px;color:var(--fx-2);flex:none;
+  }
+  .sideCtrlBtn:hover{border-color:var(--accent-line);color:var(--accent)}
+  .sideCtrlBtn.on{border-color:var(--warn-line);background:var(--warn-soft);color:var(--warn);font-weight:700}
+  .sideCtrlBtn.p0on{border-color:var(--err-line);background:var(--err-soft);color:var(--err);font-weight:700}
+
+  .annBox{
+    border:1px solid var(--border-soft);border-radius:9px;padding:9px 10px;
+    background:var(--surface-sub);display:flex;flex-direction:column;gap:6px;font-size:12px;
+  }
+  .annHead{display:flex;align-items:center;gap:6px;font-size:11px;font-weight:650;color:var(--fx-2)}
+  .annReply{
+    border-left:2px solid var(--accent);padding:5px 8px;border-radius:0 6px 6px 0;
+    background:var(--accent-soft);font-size:11.5px;color:var(--fx);
+  }
+  .repCard{
+    border:1px solid var(--border-soft);border-radius:9px;padding:10px 11px;
+    background:var(--surface-sub);display:flex;flex-direction:column;gap:7px;font-size:12px;
+  }
+  .repHead{display:flex;align-items:center;gap:7px;font-size:11.5px;font-weight:650}
+  .repList{margin:0;padding-left:16px;display:flex;flex-direction:column;gap:4px;color:var(--fx-2)}
+  .repList li{line-height:1.45}
+
+  /* Two-column Grids */
+  .grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;align-items:start}
+  @media(max-width:940px){.grid2{grid-template-columns:1fr}}
+
+  /* Old Flat Todo Box */
+  .oldTodoList{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px}
+  .oldTodoItem{
+    display:flex;align-items:center;gap:7px;padding:4px 8px;border-radius:6px;
+    font-size:12px;background:var(--surface-sub);border:1px solid var(--border-soft);
+  }
+  .oldTodoItem.done{color:var(--muted);text-decoration:line-through}
+  .issueList{margin:6px 0 0;padding-left:16px;font-size:11.5px;color:var(--err);display:flex;flex-direction:column;gap:3px}
+  .goodList{margin:6px 0 0;padding-left:16px;font-size:11.5px;color:var(--ok);display:flex;flex-direction:column;gap:3px}
+
+  /* Validation Chips */
+  .valRow{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+  .vChip{
+    font-size:10.5px;font-weight:650;padding:1px 7px;border-radius:999px;
+    border:1px solid var(--ok-line);background:var(--ok-soft);color:var(--ok);
+  }
+  .vChip.bad{border-color:var(--err-line);background:var(--err-soft);color:var(--err)}
+  .jsonPre{
+    margin:0;padding:9px 11px;border-radius:8px;background:var(--term-bg);color:var(--term-fg);
+    font:11.5px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;overflow-x:auto;white-space:pre-wrap;
+    word-break:break-word;border:1px solid var(--term-border);
+  }
+  .proofTree{
+    font:11.5px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;
+    padding:9px 11px;border-radius:8px;background:var(--surface-inset);border:1px solid var(--border-soft);
+    color:var(--fx-2);white-space:pre;overflow-x:auto;
+  }
+
+  /* Terminal Multi-surface Preview */
+  .termWrap{
+    background:var(--term-bg);color:var(--term-fg);border:1px solid var(--term-border);
+    border-radius:12px;overflow:hidden;box-shadow:var(--shadow);
+  }
+  .termHead{
+    display:flex;align-items:center;gap:7px;padding:7px 12px;
+    border-bottom:1px solid var(--term-border);font-size:11.5px;color:var(--term-muted);
+    font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
+  }
+  .dots{display:flex;gap:5px;margin-right:4px}
+  .dots i{width:9px;height:9px;border-radius:50%;display:block}
+  .dots i:nth-child(1){background:#ff5f56}
+  .dots i:nth-child(2){background:#ffbd2e}
+  .dots i:nth-child(3){background:#27c93f}
+  .termBody{
+    padding:12px 14px;font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    display:flex;flex-direction:column;gap:10px;overflow-x:auto;
+  }
+  .termDock{
+    padding:5px 10px;border-radius:6px;background:rgba(122,162,247,.12);
+    border:1px solid rgba(122,162,247,.30);color:#9cc0ff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  }
+  .termInsp{
+    padding:9px 12px;border-radius:6px;background:rgba(255,255,255,.03);
+    border:1px solid var(--term-border);white-space:pre;overflow-x:auto;color:#cfd6e6;
+  }
+  .t-green{color:#9ece6a}
+  .t-blue{color:#7aa2f7}
+  .t-warn{color:#e0af68}
+  .t-err{color:#f7768e}
+  .t-muted{color:#6f778d}
+  .t-purple{color:#bb9af7}
+  .t-white{color:#edf1f8}
+  .termTabs{margin-left:auto;display:inline-flex;gap:3px;padding:2px;border-radius:6px;background:rgba(255,255,255,.06);border:1px solid var(--term-border)}
+  .termTab{border:0;background:transparent;color:var(--term-muted);font:inherit;font-size:11px;padding:2px 8px;border-radius:4px;cursor:pointer}
+  .termTab.on{background:rgba(122,162,247,.22);color:#d7e5ff;font-weight:600}
+  .termCard{border-radius:6px;background:rgba(255,255,255,.025);border:1px solid rgba(255,255,255,.07);border-left:3px solid #7aa2f7;overflow:hidden}
+  .termCard.executor{border-left-color:#9ece6a}
+  .termCard.handoff,.termCard.done{border-left-color:#bb9af7}
+  .termCard.collapsed .termCardHead{opacity:.82}
+  .termCardHead{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:5px 10px;background:rgba(255,255,255,.04);font-size:11.5px}
+  .termPill{display:inline-flex;align-items:center;padding:0 6px;border-radius:3px;font-weight:700;font-size:11px;line-height:18px;color:#0b0e14;background:#7aa2f7}
+  .termPill.executor{background:#9ece6a}
+  .termPill.handoff{background:#bb9af7}
+  .termPill.done{background:#73daca}
+  .termCardMeta{margin-left:auto;color:var(--term-muted);font-size:11px;white-space:nowrap}
+  .termCardBody{padding:8px 10px;display:flex;flex-direction:column;gap:7px}
+  .termInset{background:rgba(0,0,0,.28);border:1px solid rgba(255,255,255,.08);border-radius:5px;padding:7px 10px;white-space:pre;overflow-x:auto;font-size:11.5px;line-height:1.58;color:#cfd6e6}
+  .termToolLine{font-size:11.5px;color:#c9d2e3;white-space:pre-wrap;word-break:break-word;padding:2px 2px 0}
+  .termToolLine.denied{color:#f7768e}
+  .termGuardLine{font-size:11.5px;padding:5px 8px;border-radius:5px;border:1px solid rgba(158,206,106,.30);background:rgba(158,206,106,.09);color:#b9e88c;white-space:pre-wrap}
+  .termGuardLine.warn{border-color:rgba(224,175,104,.35);background:rgba(224,175,104,.10);color:#ecc97c}
+  .termGuardLine.err{border-color:rgba(247,118,142,.35);background:rgba(247,118,142,.10);color:#ff9bab}
+  .termHandoffDiv{text-align:center;font-size:11px;color:#bb9af7;padding:2px 8px;border-top:1px dashed rgba(187,154,247,.38);border-bottom:1px dashed rgba(187,154,247,.38);background:rgba(187,154,247,.06);border-radius:4px}
+  .piPre{white-space:pre;overflow-x:auto;font:11.5px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;padding:8px 10px;border-radius:6px;background:rgba(255,255,255,.02);border:1px solid rgba(255,255,255,.07);color:#cfd6e6}
+  .piDock{display:flex;align-items:center;gap:10px;padding:5px 10px;border-radius:6px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.12);color:#e4e9f2;white-space:nowrap;overflow-x:auto;font-size:11.5px}
+  .piDock .right{margin-left:auto;color:var(--term-muted)}
+  .planPre{
+    margin:0;padding:8px 10px;border-radius:8px;background:var(--surface-inset);
+    border:1px solid var(--border-soft);font:11.5px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;
+    color:var(--fx-2);white-space:pre-wrap;
+  }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <!-- Header -->
+  <header class="head">
+    <div>
+      <h1>dsh-orchestrator · Timeline 替代 Todo 交互与视觉预览</h1>
+      <p>面向 <code>@deepseek-ai/dsh-timeline@0.4.0-rc.1</code> 与 <code>dsh-orchestrator@1.19.1</code> 的完整设计演示。支持 6 步流程演练、主对话与右侧边栏联动、Handoff 正常/兜底切换、用户暂停与 P0 交互模拟、报告语言对比及终端多端预览。</p>
+    </div>
+    <div class="controls">
+      <button type="button" class="btn" id="btnAuto">▶ 自动演示</button>
+      <button type="button" class="btn" id="btnReset">重置</button>
+      <button type="button" class="btn" id="btnTheme">🌙 暗色</button>
+    </div>
+  </header>
+
+  <!-- Architecture Pill Strip -->
+  <section class="archStrip" aria-label="核心架构决策">
+    <div class="archCard">
+      <span class="archTag tag-blue">双轨探测</span>
+      <b>Timeline 优先 / Todo 兜底</b>
+      <span>零新增 runtime 依赖；通过 <code>ctx.tools</code> 与 <code>ctx.get('timeline')</code> 探测，历史 <code>todo/write</code> 日志 100% 兼容回放。</span>
+    </div>
+    <div class="archCard">
+      <span class="archTag tag-green">单一共享树</span>
+      <b>Planner 建树 → Executor 推进</b>
+      <span>不限制 <code>timeline_tree</code>，Executor 按 <code>[&lt;leaf-id&gt;]</code> 更新叶子；<code>timeline_reply</code> 归 <code>EXECUTOR_DENIED</code>。</span>
+    </div>
+    <div class="archCard">
+      <span class="archTag tag-purple">混合兜底</span>
+      <b>Handoff 自动补树</b>
+      <span>正常路径由 Planner 建好树（Host 零干预）；缺失未完成叶子时经公开工具从 <code>## Steps</code> 自动补齐。</span>
+    </div>
+    <div class="archCard">
+      <span class="archTag tag-warn">定时报告</span>
+      <b>Planner + 去 AI 味语言优化</b>
+      <span><code>timeline-report</code> 路由至 Planner 并融合 <code>unslop</code> / <code>talk-like-human</code>；与 <code>proof-it-works</code> 互补。</span>
+    </div>
+  </section>
+
+  <!-- Section 1: Interactive 6-step Walkthrough -->
+  <h2 class="sec">
+    1. 全流程同步演练
+    <small>主对话区（左）与模拟 <code>dsh-timeline</code> 右侧边栏（右）实时联动</small>
+  </h2>
+
+  <div class="stepToolbar">
+    <div class="stepPills" id="stepPills"></div>
+    <div class="stepNav">
+      <button type="button" class="btn sm" id="btnPrev">← 上一步</button>
+      <button type="button" class="btn sm primary" id="btnNext">下一步 →</button>
+    </div>
+  </div>
+
+  <div class="stage">
+    <!-- Left Pane: Transcript + Dual Docks -->
+    <section class="pane" id="leftPane">
+      <div class="paneHead">
+        <span>主对话流 · dsh-orchestrator</span>
+        <span class="right">
+          <span class="pill" id="modeBadge" style="font-size:10.5px;color:var(--accent);font-weight:650">Task tracker: Timeline</span>
+        </span>
+      </div>
+      <div class="paneBody" id="transcriptArea"></div>
+      <div class="dockWrap" id="dockArea"></div>
+    </section>
+
+    <!-- Right Pane: dsh-timeline Sidebar -->
+    <aside class="pane" id="rightPane">
+      <div class="paneHead">
+        <span>右侧边栏 · @deepseek-ai/dsh-timeline</span>
+        <span class="right">
+          <span style="font-size:10.5px;color:var(--muted)" id="sideTreeTag">tree-8f2a9c41</span>
+        </span>
+      </div>
+      <div class="sideTabs">
+        <button type="button" class="sideTab on" data-sidetab="tasks">
+          任务树 <span class="sideCount" id="sideTaskCount">0</span>
+        </button>
+        <button type="button" class="sideTab" data-sidetab="reports">
+          定时报告 (15m / 1h) <span class="sideCount">2</span>
+        </button>
+      </div>
+      <div class="paneBody" id="sideBody"></div>
+    </aside>
+  </div>
+
+  <!-- Section 2: Old Todo vs New Timeline -->
+  <h2 class="sec">
+    2. 旧 Todo vs 新 Timeline 卡片同屏对比
+    <small>消除 Planner / Executor 双清单分裂与状态失真</small>
+  </h2>
+  <div class="grid2">
+    <div class="pane">
+      <div class="paneHead">
+        <span>旧方案：扁平 <code>todo_write</code> 卡片</span>
+        <span class="right"><span class="archTag tag-err">即将替换</span></span>
+      </div>
+      <div class="paneBody">
+        <div class="tlHead">
+          <b style="color:var(--muted)">Planner 规划清单（单独覆盖写）</b>
+          <span class="tlCounts">4/4 已完成</span>
+        </div>
+        <ul class="oldTodoList">
+          <li class="oldTodoItem done">✓ 读取 policy.ts 与 projection.ts</li>
+          <li class="oldTodoItem done">✓ 设计 Guard 2 兼容逻辑</li>
+          <li class="oldTodoItem done">✓ 输出改造方案</li>
+          <li class="oldTodoItem done">✓ 调用 orchestrator_handoff</li>
+        </ul>
+        <div class="tlHead" style="margin-top:6px">
+          <b>Executor 执行清单（另一份扁平列表）</b>
+          <span class="tlCounts">2/4 已完成</span>
+        </div>
+        <ul class="oldTodoList">
+          <li class="oldTodoItem done">✓ 1. 更新 policy.ts 放行工具</li>
+          <li class="oldTodoItem done">✓ 2. 更新 projection.ts 折叠事件</li>
+          <li class="oldTodoItem">● 3. 实现 Guard 2 兼容（无法表达 paused）</li>
+          <li class="oldTodoItem">○ 4. 补齐单测与 UI 回归</li>
+        </ul>
+        <ul class="issueList">
+          <li>无层级分组与工作量权重，大任务与小任务进度占比相同</li>
+          <li>Planner 与 Executor 各自维护清单，复核时易污染 <code>sessionTodos</code></li>
+          <li>仅 3 态（pending / in_progress / completed），无法表达用户主动暂停与阻塞</li>
+          <li>无优先级、无讨论批注、无跨刷新持久化任务树 ID</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="pane">
+      <div class="paneHead">
+        <span>新方案：Timeline 共享交付树卡片</span>
+        <span class="right"><span class="archTag tag-green">推荐目标态</span></span>
+      </div>
+      <div class="paneBody" id="compareNewCard"></div>
+    </div>
+  </div>
+
+  <!-- Section 3: timeline-report vs proof-it-works -->
+  <h2 class="sec">
+    3. <code>timeline-report</code> 语言优化对比 vs <code>proof-it-works</code>
+    <small>两者定位互补不重叠；报告走 Planner 路线并兼容 <code>parseSummary</code> 单行 JSON 校验</small>
+  </h2>
+  <div class="grid2">
+    <div class="pane">
+      <div class="paneHead">
+        <span><code>timeline-report</code>（后台 15m/1h/4h 进度简报）</span>
+        <span class="right">
+          <div class="segToggle" id="reportToggle">
+            <button type="button" data-rmode="raw">未优化（AI 报告腔）</button>
+            <button type="button" class="on" data-rmode="opt">优化后（Planner + 说人话 / unslop）</button>
+          </div>
+        </span>
+      </div>
+      <div class="paneBody" id="reportCompareBody"></div>
+    </div>
+
+    <div class="pane">
+      <div class="paneHead">
+        <span><code>proof-it-works</code>（现有交付验收证据）</span>
+        <span class="right"><span class="archTag tag-purple">互补保留</span></span>
+      </div>
+      <div class="paneBody">
+        <div class="callout info">
+          <b>为什么不重叠：</b><code>timeline-report</code> 是给看进度的人看的<b>过程简报</b>（单行 JSON、中文 ≤160 字、禁换行与反引号）；<code>proof-it-works</code> 是交付前的<b>硬验收证据</b>（真跑、截图、日志、fail-closed）。
+        </div>
+        <div class="proofTree">~/.dsh/proof/dsh-orchestrator/timeline-support/
+├── 01-unit-tests.log          # node --test 全绿原始输出
+├── 02-guard2-paused.log       # paused 叶子不触发自动续跑断言
+├── 03-exec-reply-denied.log   # Executor 调用 timeline_reply 被拒
+├── 04-web-desktop-light.png   # 1440×900 亮色主对话 + 侧栏截图
+├── 05-web-desktop-dark.png    # 1440×900 暗色截图
+└── REPORT.md                  # 验收结论与复现命令</div>
+        <div class="valRow">
+          <span class="vChip">完整 Markdown ✓</span>
+          <span class="vChip">原始日志 / 截图 ✓</span>
+          <span class="vChip">缺失即 fail-closed ✓</span>
+          <span class="vChip">不受 reportsEnabled 影响 ✓</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Section 4: Terminal Multi-surface Preview -->
+  <h2 class="sec">
+    4. 终端 TUI 预览：dsh-opentui 与 dsh-tui-pi（Timeline 内嵌在 Planner / Executor 卡片中）
+    <small>同步步骤与侧栏暂停/P0 操作；覆盖 <code>dsh-opentui</code> (<code>orchestrator-cards.tsx</code> / <code>opentui/index.mjs</code>) 与 <code>dsh-tui-pi</code> (<code>orchestrator-state.ts</code> / <code>orchestrator-cards.ts</code> / <code>orchestrator-dock.ts</code>)</small>
+  </h2>
+  <section class="termWrap">
+    <div class="termHead">
+      <span class="dots"><i></i><i></i><i></i></span>
+      <span id="termTitle">dsh-opentui · Planner / Executor 卡片 — 步骤 1/6</span>
+      <div class="termTabs" role="tablist">
+        <button type="button" class="termTab on" data-tuitab="cards">dsh-opentui（卡片内嵌 Timeline）</button>
+        <button type="button" class="termTab" data-tuitab="tui-pi">dsh-tui-pi（ANSI 竖栏卡片 + Dock）</button>
+        <button type="button" class="termTab" data-tuitab="inspector">Inspector [Alt+O]</button>
+      </div>
+    </div>
+    <div class="termBody">
+      <div id="termMain" style="display:flex;flex-direction:column;gap:8px"></div>
+      <div class="termDock" id="termDock"></div>
+    </div>
+  </section>
+
+</div>
+
+<script>
+(() => {
+  const STATUS_META = {
+    done:    { icon: '✓', label: '已完成', cls: 'done' },
+    active:  { icon: '●', label: '进行中', cls: 'active' },
+    paused:  { icon: '⏸', label: '已暂停', cls: 'paused' },
+    blocked: { icon: '⊘', label: '已阻塞', cls: 'blocked' },
+    pending: { icon: '○', label: '待处理', cls: 'pending' },
+    retired: { icon: '−', label: '已移除', cls: 'retired' },
+  };
+
+  const TREE_ID = 'tree-8f2a9c41';
+  const TREE_TITLE = '支持 Timeline 替代 Todo';
+
+  // Hierarchical tree snapshots keyed by step index (0..5)
+  const BASE_TASKS = [
+    { id: 'grp-design', parent: null, title: '设计文档与策略', weight: 1, priority: null, note: '' },
+    { id: 'plan-audit', parent: 'grp-design', title: '梳理 todo 与 timeline 耦合点', weight: 1, priority: null, note: '' },
+    { id: 'grp-core', parent: null, title: '核心逻辑改造', weight: 3, priority: null, note: '' },
+    { id: 'policy-allow', parent: 'grp-core', title: '更新 policy.ts 放行与角色边界', weight: 1, priority: null, note: '' },
+    { id: 'proj-fold', parent: 'grp-core', title: 'projection.ts 折叠 timeline 记录', weight: 1.5, priority: 'P1', note: '' },
+    { id: 'guard-fix', parent: 'grp-core', title: 'guards.ts 修正 Guard 2 忽略 paused', weight: 1, priority: null, note: '' },
+    { id: 'grp-ui', parent: null, title: '界面与验证', weight: 1.5, priority: null, note: '' },
+    { id: 'ui-card', parent: 'grp-ui', title: 'Web/TUI 卡片与 Dock 适配', weight: 1, priority: null, note: '' },
+    { id: 'doc-migration', parent: 'grp-ui', title: '旧 todo 日志回放迁移说明', weight: 0.5, priority: null, note: '' },
+  ];
+
+  const STEP_META = [
+    {
+      pill: '1. Planner 门禁与建树',
+      roleLabel: 'Planner',
+      roleKey: 'planner',
+      model: 'claude-opus',
+      dockReason: 'First pass · 建树并规划',
+      statuses: {
+        'plan-audit':   ['active',  '正在查 policy.ts / projection.ts / guards.ts'],
+        'policy-allow': ['pending', ''],
+        'proj-fold':    ['pending', ''],
+        'guard-fix':    ['pending', ''],
+        'ui-card':      ['pending', ''],
+        'doc-migration':['pending', ''],
+      },
+      priorities: { 'proj-fold': 'P1' },
+      annotation: null,
+    },
+    {
+      pill: '2. Handoff 交接',
+      roleLabel: 'Handoff',
+      roleKey: 'handoff',
+      model: 'claude-opus → glm-5',
+      dockReason: 'Handoff · 移交共享交付树',
+      statuses: {
+        'plan-audit':   ['done',    '已定位全部 6 处耦合与 Guard 2 缺陷'],
+        'policy-allow': ['pending', '待 Executor 按 [policy-allow] 执行'],
+        'proj-fold':    ['pending', '待 Executor 按 [proj-fold] 执行'],
+        'guard-fix':    ['pending', '待 Executor 按 [guard-fix] 执行'],
+        'ui-card':      ['pending', '待 Executor 按 [ui-card] 执行'],
+        'doc-migration':['pending', '待 Executor 按 [doc-migration] 执行'],
+      },
+      priorities: { 'proj-fold': 'P1' },
+      annotation: null,
+    },
+    {
+      pill: '3. Executor 按树执行',
+      roleLabel: 'Executor',
+      roleKey: 'executor',
+      model: 'glm-5',
+      dockReason: '执行中 · 同步叶子进度',
+      statuses: {
+        'plan-audit':   ['done',    '规划已完成'],
+        'policy-allow': ['done',    '已放行 timeline_*，将 timeline_reply 加入 EXECUTOR_DENIED'],
+        'proj-fold':    ['active',  '正在新增 plugin:timeline/* 折叠逻辑'],
+        'guard-fix':    ['pending', '等待 proj-fold 完成后接入'],
+        'ui-card':      ['pending', ''],
+        'doc-migration':['pending', ''],
+      },
+      priorities: { 'proj-fold': 'P1' },
+      annotation: null,
+    },
+    {
+      pill: '4. 用户暂停 + P0 + 回复边界',
+      roleLabel: 'Executor',
+      roleKey: 'executor',
+      model: 'glm-5',
+      dockReason: '收到 P0 与暂停请求',
+      statuses: {
+        'plan-audit':   ['done',    '规划已完成'],
+        'policy-allow': ['done',    'policy.ts 单测已通过'],
+        'proj-fold':    ['done',    'PROJECTION_VERSION 15→16 完成'],
+        'guard-fix':    ['active',  '用户升至 P0，优先补完 Guard 2'],
+        'ui-card':      ['pending', ''],
+        'doc-migration':['paused',  '用户点击暂停：先不做旧日志迁移说明'],
+      },
+      priorities: { 'guard-fix': 'P0', 'proj-fold': 'P1' },
+      annotation: {
+        target: 'doc-migration',
+        text: '先暂停「旧 todo 日志回放迁移说明」，优先完成核心逻辑与 Guard 2。',
+        reply: null,
+      },
+    },
+    {
+      pill: '5. Planner 复核 + Guard 2',
+      roleLabel: 'Planner',
+      roleKey: 'planner',
+      model: 'claude-opus',
+      dockReason: 'Review · 复核验收与回复讨论',
+      statuses: {
+        'plan-audit':   ['done',    '规划已完成'],
+        'policy-allow': ['done',    'policy.ts 已验收'],
+        'proj-fold':    ['done',    'projection.ts 已验收'],
+        'guard-fix':    ['done',    'hasRunnableTimelineWork 已忽略 paused'],
+        'ui-card':      ['done',    'Web/TUI 卡片与双 Dock 校验通过'],
+        'doc-migration':['paused',  '保持暂停状态，未擅自恢复'],
+      },
+      priorities: { 'guard-fix': 'P0', 'proj-fold': 'P1' },
+      annotation: {
+        target: 'doc-migration',
+        text: '先暂停「旧 todo 日志回放迁移说明」，优先完成核心逻辑与 Guard 2。',
+        reply: '已按要求保持 doc-migration 为 paused。其余 5 个叶子已全部完成并通过测试，本轮按计划收尾。',
+      },
+    },
+    {
+      pill: '6. 完成封存',
+      roleLabel: 'Done',
+      roleKey: 'done',
+      model: 'claude-opus',
+      dockReason: '本轮已完成 · 保留 paused 状态',
+      statuses: {
+        'plan-audit':   ['done',    '已封存'],
+        'policy-allow': ['done',    '已封存'],
+        'proj-fold':    ['done',    '已封存'],
+        'guard-fix':    ['done',    '已封存'],
+        'ui-card':      ['done',    '已封存'],
+        'doc-migration':['paused',  '等待用户后续恢复'],
+      },
+      priorities: { 'guard-fix': 'P0', 'proj-fold': 'P1' },
+      annotation: {
+        target: 'doc-migration',
+        text: '先暂停「旧 todo 日志回放迁移说明」，优先完成核心逻辑与 Guard 2。',
+        reply: '已按要求保持 doc-migration 为 paused。其余 5 个叶子已全部完成并通过测试，本轮按计划收尾。',
+      },
+    },
+  ];
+
+  // App state
+  const state = {
+    step: 0,
+    handoffMode: 'normal', // 'normal' | 'fallback'
+    sideTab: 'tasks',      // 'tasks' | 'reports'
+    reportMode: 'opt',     // 'raw' | 'opt'
+    tuiTab: 'cards',       // 'cards' | 'inspector'
+    collapsedGroups: new Set(),
+    userOverrides: {},     // id -> { status?, priority? }
+    autoTimer: null,
+  };
+
+  const esc = (s) => String(s ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+
+  function getTasksForStep(stepIdx) {
+    const meta = STEP_META[stepIdx];
+    const items = BASE_TASKS.map(t => {
+      const stInfo = meta.statuses[t.id];
+      const ov = state.userOverrides[t.id] || {};
+      const status = stInfo ? (ov.status || stInfo[0]) : 'pending';
+      const note = stInfo ? (ov.status ? `用户手动切换为 ${status}` : stInfo[1]) : t.note;
+      const priority = ov.priority !== undefined ? ov.priority : (meta.priorities[t.id] ?? t.priority);
+      return { ...t, status, note, priority, isGroup: BASE_TASKS.some(c => c.parent === t.id) };
+    });
+    return items;
+  }
+
+  // Weighted progress mirroring dsh-timeline/src/tasks.ts
+  function measureTree(items) {
+    const children = new Map();
+    for (const it of items) {
+      if (it.status === 'retired') continue;
+      const p = it.parent;
+      if (!children.has(p)) children.set(p, []);
+      children.get(p).push(it);
+    }
+    const map = new Map();
+    const counts = { done: 0, active: 0, paused: 0, blocked: 0, pending: 0, total: 0 };
+    const visit = (id) => {
+      const rows = children.get(id);
+      if (!rows || rows.length === 0) return null;
+      const vals = rows.map(r => {
+        const sub = visit(r.id);
+        const val = sub || (() => {
+          const p = r.status === 'done' ? 1 : r.status === 'active' ? 0.5 : 0;
+          counts[r.status] = (counts[r.status] || 0) + 1;
+          counts.total += 1;
+          const parts = { done: 0, active: 0, paused: 0, blocked: 0, pending: 0 };
+          parts.done = p;
+          if (p < 1) parts[r.status] += (1 - p);
+          return { progress: p, status: r.status, parts };
+        })();
+        map.set(r.id, val);
+        return { task: r, val };
+      });
+      const totalW = vals.reduce((s, x) => s + x.task.weight, 0);
+      const statuses = vals.map(x => x.val.status);
+      const status = statuses.every(s => s === 'done')
+        ? 'done'
+        : statuses.includes('active')
+          ? 'active'
+          : statuses.includes('blocked')
+            ? 'blocked'
+            : statuses.includes('paused')
+              ? 'paused'
+              : 'pending';
+      const rawProg = vals.reduce((s, x) => s + (x.task.weight / totalW) * x.val.progress, 0);
+      const progress = status === 'done' ? 1 : Math.min(0.9999, rawProg);
+      const parts = { done: 0, active: 0, paused: 0, blocked: 0, pending: 0 };
+      for (const { task, val } of vals) {
+        const w = task.weight / totalW;
+        for (const k of Object.keys(parts)) parts[k] += w * val.parts[k];
+      }
+      const res = { progress, status, parts };
+      map.set(id, res);
+      return res;
+    };
+    const root = visit(null) || { progress: 0, status: 'pending', parts: { done: 0, active: 0, paused: 0, blocked: 0, pending: 1 } };
+    return { root, map, counts };
+  }
+
+  function fmtPct(v, decimals = 2) {
+    const pct = Math.max(0, Math.min(1, v)) * 100;
+    const cap = v < 1 ? 100 - Math.pow(10, -decimals) : 100;
+    return Math.min(pct, cap).toFixed(decimals);
+  }
+
+  function segBarHtml(parts, sm = false) {
+    const keys = ['done', 'active', 'blocked', 'paused', 'pending'];
+    return `<div class="tlBar${sm ? ' sm' : ''}" role="progressbar">${
+      keys.map(k => `<span class="tlSeg ${k}" style="width:${(parts[k] * 100).toFixed(2)}%"></span>`).join('')
+    }</div>`;
+  }
+
+  function renderTreeRows(items, mMap, parent, opts = {}) {
+    const children = items.filter(it => it.parent === parent);
+    if (children.length === 0) return '';
+    const isRoot = parent === null;
+    const tag = isRoot ? 'ul' : 'ul';
+    const cls = isRoot ? ' class="tlList"' : '';
+    return `<${tag}${cls}>${children.map(it => {
+      const m = mMap.get(it.id) || { progress: 0, status: it.status, parts: {} };
+      const st = STATUS_META[m.status] || STATUS_META.pending;
+      const collapsed = opts.allowCollapse && state.collapsedGroups.has(it.id);
+      const prioHtml = it.priority ? `<span class="prio prio-${it.priority}">${it.priority}</span>` : '';
+      const idHtml = !it.isGroup && opts.showIds ? `<span class="tlId">[${esc(it.id)}]</span>` : '';
+      const pctHtml = opts.showPct ? `<span class="tlPctSm">${Math.round(m.progress * 100)}%</span>` : '';
+      const badgeHtml = `<span class="stBadge ${st.cls}">${st.label}</span>`;
+      const ctrlHtml = opts.interactive && !it.isGroup
+        ? `<button type="button" class="sideCtrlBtn${it.status === 'paused' ? ' on' : ''}" data-act="toggle-pause" data-id="${esc(it.id)}">${it.status === 'paused' ? '继续' : '暂停'}</button>`
+          + `<button type="button" class="sideCtrlBtn${it.priority === 'P0' ? ' p0on' : ''}" data-act="toggle-p0" data-id="${esc(it.id)}">P0</button>`
+        : '';
+      const caret = it.isGroup && opts.allowCollapse
+        ? `<button type="button" class="sideCtrlBtn" data-act="toggle-group" data-id="${esc(it.id)}" style="padding:0 4px;border:0;background:transparent">${collapsed ? '▸' : '▾'}</button>`
+        : '';
+      const iconHtml = it.isGroup
+        ? (caret || `<span class="tlIcon st-${st.cls}">${st.icon}</span>`)
+        : `<span class="tlIcon st-${st.cls}">${st.icon}</span>`;
+      const noteHtml = !it.isGroup && opts.showNotes && it.note
+        ? `<div class="tlNote" title="${esc(it.note)}">${esc(it.note)}</div>`
+        : '';
+      const subHtml = it.isGroup && !collapsed ? renderTreeRows(items, mMap, it.id, opts) : '';
+      return `<li>
+        <div class="tlRow${it.isGroup ? ' group' : ''}" data-status="${m.status}">
+          ${iconHtml}
+          ${idHtml}
+          <span class="tlTitle" title="${esc(it.title)}">${esc(it.title)}</span>
+          ${prioHtml}
+          ${pctHtml}
+          ${badgeHtml}
+          ${ctrlHtml}
+        </div>
+        ${noteHtml}
+        ${subHtml}
+      </li>`;
+    }).join('')}</${tag}>`;
+  }
+
+  function renderEmbeddedTimeline(items, measured, variant = 'planner') {
+    const { root, map, counts } = measured;
+    const extra = [];
+    if (counts.paused > 0) extra.push(`${counts.paused} 暂停`);
+    if (counts.blocked > 0) extra.push(`${counts.blocked} 阻塞`);
+    return `<div class="tlBox ${variant}">
+      <div class="tlHead">
+        <b title="${esc(TREE_TITLE)}">🌳 ${esc(TREE_TITLE)}</b>
+        <span class="tlPct">${fmtPct(root.progress, 0)}%</span>
+        <span class="tlCounts">${counts.done}/${counts.total} 叶子${extra.length ? ' · ' + extra.join(' · ') : ''}</span>
+        <button type="button" class="tlJump" data-act="open-sidebar">在右侧 Timeline 打开 ↗</button>
+      </div>
+      ${segBarHtml(root.parts)}
+      ${renderTreeRows(items, map, null, { showIds: true, showNotes: true, showPct: true })}
+    </div>`;
+  }
+
+  function renderTranscript(items, measured) {
+    const s = state.step;
+    const cards = [];
+
+    if (s === 0) {
+      cards.push(`
+        <div class="card" data-role="planner">
+          <div class="cardHead">
+            <span class="badge"><span class="pulse"></span>Planner</span>
+            <span class="status">First pass · 探索前门禁通过</span>
+            <span class="meta"><span class="model">claude-opus</span><span>步骤 1</span></span>
+          </div>
+          <div class="cardBody">
+            <div class="activity">
+              <span class="actCell">工具 <b>2</b></span>
+              <span class="actCell">思考 <b>1</b></span>
+            </div>
+            <div class="callout info">
+              <b>Pre-exploration 门禁：</b><code>requireChecklist = 'timeline'</code>。本条 assistant 消息已批量包含 <code>timeline_tree</code>，直接放行探索工具，避免因 host 分配 <code>treeId</code> 死循环。
+            </div>
+            <div class="toolRow">
+              <span class="toolName">timeline_tree</span>
+              <span class="toolArg">start · "${esc(TREE_TITLE)}" → ${TREE_ID}</span>
+              <span class="toolState done">完成</span>
+            </div>
+            <div class="toolRow">
+              <span class="toolName">timeline_tasks</span>
+              <span class="toolArg">tree=${TREE_ID} · 3 groups + 6 leaves (atomic)</span>
+              <span class="toolState done">完成</span>
+            </div>
+            ${renderEmbeddedTimeline(items, measured, 'planner')}
+          </div>
+        </div>
+      `);
+    } else if (s === 1) {
+      const toggle = `<div class="segToggle" id="handoffToggle" style="margin-bottom:2px">
+        <button type="button" data-hmode="normal" class="${state.handoffMode === 'normal' ? 'on' : ''}">正常路径（Planner 已建树，Host 零干预）</button>
+        <button type="button" data-hmode="fallback" class="${state.handoffMode === 'fallback' ? 'on' : ''}">兜底路径（Host 自动补齐叶子）</button>
+      </div>`;
+      const pathCallout = state.handoffMode === 'normal'
+        ? `<div class="callout ok"><b>正常路径（~95%）：</b>检测到 <code>timelinePlanTreeId = ${TREE_ID}</code> 已存在 5 个未完成交付叶子 → <b>Host 零干预</b>，完整保留强模型设计的层级与权重。</div>`
+        : `<div class="callout warn"><b>兜底路径（~5%）：</b>Planner 直出 handoff 且未建交付叶子 → Host 在 <code>orchestrator_handoff</code> 内经公开工具（<code>timeline_tree</code> + <code>timeline_tasks</code>）从 <code>## Steps</code> 自动补齐叶子，失败则 fail-open 退回 <code>planTodosOf</code>。</div>`;
+      cards.push(`
+        <div class="card" data-role="handoff">
+          <div class="cardHead">
+            <span class="badge handoff">Handoff</span>
+            <span class="status">移交共享交付树 → Executor</span>
+            <span class="meta"><span class="model">claude-opus → glm-5</span><span>proofMode: full</span></span>
+          </div>
+          <div class="cardBody">
+            ${toggle}
+            ${pathCallout}
+            <pre class="planPre">## Steps
+1. [policy-allow] 更新 src/policy.ts：放行 timeline_*，将 timeline_reply 加入 EXECUTOR_DENIED
+2. [proj-fold] 更新 src/projection.ts：PROJECTION_VERSION 15→16，折叠 plugin:timeline/*
+3. [guard-fix] 更新 src/guards.ts：hasRunnableTimelineWork 仅统计 active/pending
+4. [ui-card] 更新 Web/TUI 卡片与 Dock 渲染权重进度
+5. [doc-migration] 补充旧 todo/write 日志回放说明</pre>
+            ${renderEmbeddedTimeline(items, measured, 'planner')}
+          </div>
+        </div>
+      `);
+    } else if (s === 2) {
+      cards.push(`
+        <div class="card" data-role="executor">
+          <div class="cardHead">
+            <span class="badge executor"><span class="pulse"></span>Executor</span>
+            <span class="status">按 [${TREE_ID}] 机械推进叶子</span>
+            <span class="meta"><span class="model">glm-5</span><span>step 4</span></span>
+          </div>
+          <div class="cardBody">
+            <div class="activity">
+              <span class="actCell ok">工具 <b>9</b></span>
+              <span class="actCell ok">并行子任务 <b>1</b></span>
+            </div>
+            <div class="toolRow">
+              <span class="toolName">timeline_tasks</span>
+              <span class="toolArg">[policy-allow] status=done · note="已放行并测试通过"</span>
+              <span class="toolState done">完成</span>
+            </div>
+            <div class="toolRow">
+              <span class="toolName">timeline_tasks</span>
+              <span class="toolArg">[proj-fold] status=active · done=[1,2]</span>
+              <span class="toolState run">执行中</span>
+            </div>
+            <div class="callout info">
+              <b>并行 Worker 透传：</b>子 agent prompt 自动注入 <code>Timeline: tree=${TREE_ID}; tasks=proj-fold</code>，与 <code>dsh-timeline</code> <code>workerInstructions</code> 对齐，由主 Executor 汇总回写。
+            </div>
+            ${renderEmbeddedTimeline(items, measured, 'executor')}
+          </div>
+        </div>
+      `);
+    } else if (s === 3) {
+      cards.push(`
+        <div class="card" data-role="executor">
+          <div class="cardHead">
+            <span class="badge executor"><span class="pulse"></span>Executor</span>
+            <span class="status">收到 P0 注入与用户暂停 · 角色边界生效</span>
+            <span class="meta"><span class="model">glm-5</span><span>step 7</span></span>
+          </div>
+          <div class="cardBody">
+            <div class="callout warn">
+              <b><code>source.kind === 'timeline-priority'</code>：</b>用户把 <code>guard-fix</code> 升至 <b>P0</b>，<code>atStepStart</code> 不误切回 Planner；Executor 原地收到优先级更新通知。
+            </div>
+            <div class="toolRow">
+              <span class="toolName">timeline_tasks</span>
+              <span class="toolArg">[doc-migration] status=paused · note="按用户请求暂停"</span>
+              <span class="toolState done">完成</span>
+            </div>
+            <div class="toolRow denied">
+              <span class="toolName">timeline_reply</span>
+              <span class="toolArg">BLOCKED · EXECUTOR_DENIED — 仅 Planner 可向用户回复讨论</span>
+              <span class="toolState err">已拒绝</span>
+            </div>
+            <div class="callout err">
+              <b>角色边界：</b><code>timeline_reply</code> 是不可覆盖的用户可见回复，已加入 <code>EXECUTOR_DENIED</code>。Executor 改完叶子状态后停轮，交给 Planner 统一回复。
+            </div>
+            ${renderEmbeddedTimeline(items, measured, 'executor')}
+          </div>
+        </div>
+      `);
+    } else if (s === 4) {
+      const { counts } = measured;
+      const runnable = counts.active + counts.pending;
+      const guardPass = runnable === 0;
+      cards.push(`
+        <div class="card" data-role="planner">
+          <div class="cardHead">
+            <span class="badge"><span class="pulse"></span>Planner</span>
+            <span class="status">Review · 验收叶子并回复讨论</span>
+            <span class="meta"><span class="model">claude-opus</span><span>review R1</span></span>
+          </div>
+          <div class="cardBody">
+            <div class="toolRow">
+              <span class="toolName">timeline_read</span>
+              <span class="toolArg">tree=${TREE_ID} · 读取 6 叶子与 1 条未回复讨论</span>
+              <span class="toolState done">完成</span>
+            </div>
+            <div class="toolRow">
+              <span class="toolName">timeline_pull</span>
+              <span class="toolArg">next="${guardPass ? 'paused' : 'work'}" · active=${counts.active} pending=${counts.pending} paused=${counts.paused}</span>
+              <span class="toolState done">完成</span>
+            </div>
+            <div class="toolRow">
+              <span class="toolName">timeline_reply</span>
+              <span class="toolArg">id=note-7c31 · 已确认 doc-migration 保持暂停并总结</span>
+              <span class="toolState done">完成</span>
+            </div>
+            <div class="callout ${guardPass ? 'ok' : 'warn'}">
+              <b>Guard 2 判定条：</b><code>active=${counts.active}, pending=${counts.pending}, paused=${counts.paused}, blocked=${counts.blocked}</code> →
+              <code>hasRunnableTimelineWork = ${!guardPass}</code> →
+              <b>${guardPass ? '放行结束（尊重用户暂停，不误重启 Executor）' : '仍有可运行叶子，拦截结束并续跑'}</b>
+            </div>
+            ${renderEmbeddedTimeline(items, measured, 'planner')}
+          </div>
+        </div>
+      `);
+    } else {
+      cards.push(`
+        <div class="card" data-role="planner" data-closed="1">
+          <div class="cardHead">
+            <span class="badge">Planner</span>
+            <span class="status">已封存 · closedCard.timeline 快照已落盘</span>
+            <span class="meta"><span class="model">claude-opus</span><span>1 轮复核</span></span>
+          </div>
+          <div class="cardBody">
+            ${renderEmbeddedTimeline(items, measured, 'planner')}
+          </div>
+        </div>
+        <div class="card" data-role="done">
+          <div class="cardHead">
+            <span class="badge done">Done</span>
+            <span class="status">本轮编排已完成 · 5/6 叶子完成，1 个按用户要求暂停</span>
+            <span class="meta"><span>timeline + proof 均就绪</span></span>
+          </div>
+          <div class="cardBody">
+            <div class="callout ok">
+              <b>交付摘要：</b>已完成 <code>policy.ts</code>、<code>projection.ts</code>、<code>guards.ts</code> 与 Web/TUI 卡片适配；<code>doc-migration</code> 保持 <code>paused</code> 等待后续恢复。历史 <code>todo/write</code> 会话回放兼容未受影响。
+            </div>
+          </div>
+        </div>
+      `);
+    }
+    return `<div class="stack">${cards.join('')}</div>`;
+  }
+
+  function renderDocks(measured) {
+    const { root, counts } = measured;
+    const meta = STEP_META[state.step];
+    const extra = [];
+    if (counts.paused > 0) extra.push(`${counts.paused} paused`);
+    if (counts.blocked > 0) extra.push(`${counts.blocked} blocked`);
+    const roleTagClass = meta.roleKey === 'executor' || meta.roleKey === 'done'
+      ? 'tag-green'
+      : meta.roleKey === 'handoff'
+        ? 'tag-purple'
+        : 'tag-blue';
+    return `
+      <div class="dockBar" title="dsh-timeline 原生 input dock (order 20)">
+        <span class="dockLabel">dsh-timeline</span>
+        <span class="dockTitle">${esc(TREE_TITLE)}</span>
+        ${segBarHtml(root.parts)}
+        <span class="dockPct">${fmtPct(root.progress, 2)}%</span>
+        <button type="button" class="btn sm" data-act="open-sidebar">打开 ↗</button>
+      </div>
+      <div class="dockBar" title="dsh-orchestrator 状态 Dock">
+        <span class="dockLabel">orchestrator</span>
+        <span class="archTag ${roleTagClass}">${esc(meta.roleLabel)}</span>
+        <span class="model">${esc(meta.model)}</span>
+        <span class="dockPct">Timeline ${Math.round(root.progress * 100)}% · ${counts.done}/${counts.total}${extra.length ? ' · ' + extra.join(' · ') : ''}</span>
+        <span style="margin-left:auto;font-size:10.5px;color:var(--muted)">[Alt+O Inspector]</span>
+      </div>
+    `;
+  }
+
+  function renderSidebar(items, measured) {
+    const { root, map, counts } = measured;
+    document.getElementById('sideTaskCount').textContent = `${counts.done}/${counts.total}`;
+    const tabs = document.querySelectorAll('.sideTab');
+    tabs.forEach(btn => btn.classList.toggle('on', btn.dataset.sidetab === state.sideTab));
+
+    if (state.sideTab === 'reports') {
+      return `
+        <div class="repCard">
+          <div class="repHead">
+            <span class="archTag tag-blue">15m 简报</span>
+            <span>16:00 – 16:15</span>
+            <span style="margin-left:auto;font-size:10.5px;color:var(--muted)">Planner 路由 · 已优化</span>
+          </div>
+          <ul class="repList">
+            <li>已放行 timeline 工具并把 timeline_reply 设为仅 Planner 可用，policy 单测通过。</li>
+            <li>PROJECTION_VERSION 升到 16，已折叠 plugin:timeline 事件；Web 与 TUI 卡片显示权重进度。</li>
+            <li>按用户请求把 doc-migration 保持为暂停状态，等待后续恢复。</li>
+          </ul>
+          <div class="valRow">
+            <span class="vChip">单行 JSON ✓</span>
+            <span class="vChip">无反引号 ✓</span>
+            <span class="vChip">中文 ≤160 字 ✓</span>
+          </div>
+        </div>
+        <div class="repCard">
+          <div class="repHead">
+            <span class="archTag tag-green">1h 汇总</span>
+            <span>15:15 – 16:15</span>
+            <span style="margin-left:auto;font-size:10.5px;color:var(--muted)">Level 1 Rollup</span>
+          </div>
+          <ul class="repList">
+            <li>已完成 Timeline 替代 Todo 的设计评审与原型预览，3 项策略决策已确认。</li>
+            <li>风险提示：本地 dsh-orchestrator 落后 origin/master 5 个提交，实施前需先对齐分支。</li>
+          </ul>
+        </div>
+      `;
+    }
+
+    const ann = STEP_META[state.step].annotation;
+    const annHtml = ann
+      ? `<div class="annBox">
+          <div class="annHead">
+            <span class="archTag tag-warn">讨论 / 控制请求</span>
+            <code>${esc(ann.target)}</code>
+          </div>
+          <div>${esc(ann.text)}</div>
+          ${ann.reply
+            ? `<div class="annReply"><b>Planner 回复（timeline_reply）：</b>${esc(ann.reply)}</div>`
+            : `<div style="font-size:11px;color:var(--muted)">等待 Planner 在 Review 阶段统一调用 <code>timeline_reply</code> 回复…</div>`}
+        </div>`
+      : `<div style="font-size:11.5px;color:var(--muted);padding:4px 2px">提示：可点击下方任意叶子的「暂停 / 继续」或「P0」按钮，实时联动左侧进度条、徽标与 Guard 2 判定。</div>`;
+
+    return `
+      <div class="sideOverview">
+        <div style="font-size:12.5px;font-weight:650">${esc(TREE_TITLE)}</div>
+        <div class="bigPctRow">
+          <div class="bigPct">${fmtPct(root.progress, 2)}<span>%</span></div>
+          ${segBarHtml(root.parts)}
+        </div>
+        <div class="legend">
+          <span><i style="background:var(--ok)"></i>完成 ${counts.done}</span>
+          <span><i style="background:var(--accent)"></i>进行 ${counts.active}</span>
+          <span><i style="background:var(--warn)"></i>暂停 ${counts.paused}</span>
+          <span><i style="background:repeating-linear-gradient(135deg,var(--stripe-a) 0 2px,var(--stripe-b) 2px 4px)"></i>阻塞 ${counts.blocked}</span>
+          <span><i style="background:var(--bar-bg);border:1px solid var(--border)"></i>待办 ${counts.pending}</span>
+        </div>
+      </div>
+      ${renderTreeRows(items, map, null, { showIds: false, showNotes: true, showPct: true, allowCollapse: true, interactive: true })}
+      ${annHtml}
+    `;
+  }
+
+  function renderAsciiSegBar(parts, width = 20) {
+    const segDefs = [
+      ['done',    '█', 't-green'],
+      ['active',  '▓', 't-blue'],
+      ['blocked', '▒', 't-warn'],
+      ['paused',  '▒', 't-warn'],
+      ['pending', '░', 't-muted'],
+    ];
+    let counts = segDefs.map(([k]) => Math.round(Math.max(0, parts[k] || 0) * width));
+    let sum = counts.reduce((a, b) => a + b, 0);
+    // Ensure non-zero active/paused/blocked remain visible and total equals width
+    segDefs.forEach(([k], i) => {
+      if (k !== 'pending' && (parts[k] || 0) > 0 && counts[i] === 0) counts[i] = 1;
+    });
+    sum = counts.reduce((a, b) => a + b, 0);
+    while (sum > width) {
+      const idx = counts.reduce((best, c, i) => (c > counts[best] ? i : best), 0);
+      counts[idx] -= 1;
+      sum -= 1;
+    }
+    while (sum < width) {
+      counts[counts.length - 1] += 1;
+      sum += 1;
+    }
+    return segDefs.map(([, ch, cls], i) => counts[i] > 0 ? `<span class="${cls}">${ch.repeat(counts[i])}</span>` : '').join('');
+  }
+
+  function renderTuiTreeInset(items, measured) {
+    const { root, map, counts } = measured;
+    const extra = [];
+    if (counts.paused > 0) extra.push(`<span class="t-warn">${counts.paused} paused</span>`);
+    if (counts.blocked > 0) extra.push(`<span class="t-warn">${counts.blocked} blocked</span>`);
+    const lines = [
+      `<span class="t-white"><b>🌳 ${esc(TREE_TITLE)}</b></span>  ${renderAsciiSegBar(root.parts, 20)}  <span class="t-white"><b>${Math.round(root.progress * 100)}%</b></span> <span class="t-muted">(${counts.done}/${counts.total})</span>${extra.length ? ' · ' + extra.join(' · ') : ''}`,
+    ];
+    const groups = items.filter(x => x.parent === null);
+    const glyphMap = { done: ['✓', 't-green'], active: ['●', 't-blue'], paused: ['⏸', 't-warn'], blocked: ['⊘', 't-warn'], pending: ['○', 't-muted'], retired: ['−', 't-muted'] };
+    groups.forEach((g, gi) => {
+      const gm = map.get(g.id) || { progress: 0, status: g.status };
+      const gBranch = gi === groups.length - 1 ? '└─ ' : '├─ ';
+      const gPipe = gi === groups.length - 1 ? '   ' : '│  ';
+      const [gGlyph, gCls] = glyphMap[gm.status] || glyphMap.pending;
+      lines.push(`<span class="t-muted">${gBranch}</span><span class="${gCls}">${gGlyph}</span> <span class="t-white"><b>${esc(g.title)}</b></span> <span class="t-muted">${Math.round(gm.progress * 100)}%</span>`);
+      const kids = items.filter(x => x.parent === g.id);
+      kids.forEach((k, ki) => {
+        const km = map.get(k.id) || { progress: 0, status: k.status };
+        const kb = ki === kids.length - 1 ? '└─ ' : '├─ ';
+        const kPipe = ki === kids.length - 1 ? '   ' : '│  ';
+        const [kGlyph, kCls] = glyphMap[k.status] || glyphMap.pending;
+        const prio = k.priority ? ` <span class="${k.priority === 'P0' ? 't-err' : 't-warn'}"><b>[${k.priority}]</b></span>` : '';
+        const titleHtml = k.status === 'active'
+          ? `<span class="t-white"><b>${esc(k.title)}</b></span>`
+          : k.status === 'done'
+            ? `<span class="t-muted">${esc(k.title)}</span>`
+            : `<span class="t-purple" style="color:#cfd6e6">${esc(k.title)}</span>`;
+        lines.push(`<span class="t-muted">${gPipe}${kb}</span><span class="${kCls}">${kGlyph}</span> <span class="t-muted">[${esc(k.id)}]</span> ${titleHtml}${prio} <span class="t-muted">${Math.round(km.progress * 100)}%</span>`);
+        if ((k.status === 'active' || k.status === 'paused' || k.status === 'blocked') && k.note) {
+          lines.push(`<span class="t-muted">${gPipe}${kPipe}   └ ${esc(k.note)}</span>`);
+        }
+      });
+    });
+    return `<div class="termInset">${lines.join('\n')}</div>`;
+  }
+
+  function renderTuiCard({ role, pillText, status, meta, collapsed = false, body = '' }) {
+    return `<div class="termCard ${role}${collapsed ? ' collapsed' : ''}">
+      <div class="termCardHead">
+        <span class="termPill ${role}">${esc(pillText)}</span>
+        <span class="${role === 'executor' ? 't-green' : role === 'done' ? 't-white' : 't-blue'}">${esc(status)}</span>
+        <span class="termCardMeta">${esc(meta)} ${collapsed ? '▸' : '▾'}</span>
+      </div>
+      ${collapsed || !body ? '' : `<div class="termCardBody">${body}</div>`}
+    </div>`;
+  }
+
+  function renderDshTuiPi(items, measured) {
+    const { root, map, counts } = measured;
+    const s = state.step;
+    const glyphPi = {
+      done:    ['✓', 't-green', '已完成'],
+      active:  ['◐', 't-blue',  '进行中'],
+      paused:  ['⏸', 't-warn',  '已暂停'],
+      blocked: ['⊘', 't-warn',  '已阻塞'],
+      pending: ['○', 't-muted', '待处理'],
+      retired: ['−', 't-muted', '已移除'],
+    };
+
+    const wrapBar = (barCls, text) => `<span class="${barCls}">│</span> ${text}`;
+    const hdrLine = (barCls, badge, status, rightText) => {
+      const leftLen = badge.length + 1 + status.length + 2;
+      const rightLen = rightText.length + 1;
+      const ruleCount = Math.max(4, 78 - leftLen - rightLen);
+      const badgeCls = barCls;
+      return `<span class="${barCls}">│</span> <span class="${badgeCls}"><b>${esc(badge)}</b></span> <span class="t-muted">${esc(status)}</span> <span class="t-muted">${'─'.repeat(ruleCount)} ${esc(rightText)}</span>`;
+    };
+
+    const treeBlock = (barCls) => {
+      const extra = [];
+      if (counts.paused > 0) extra.push(`<span class="t-warn">${counts.paused} 暂停</span>`);
+      if (counts.blocked > 0) extra.push(`<span class="t-warn">${counts.blocked} 阻塞</span>`);
+      const out = [
+        wrapBar(
+          barCls,
+          `<span class="t-white"><b>🌳 ${esc(TREE_TITLE)}</b></span>   ${renderAsciiSegBar(root.parts, 12)} <span class="t-white"><b>${Math.round(root.progress * 100)}%</b></span> <span class="t-muted">(${counts.done}/${counts.total})</span>${extra.length ? ' · ' + extra.join(' · ') : ''}`,
+        ),
+      ];
+      const groups = items.filter(x => x.parent === null);
+      groups.forEach((g, gi) => {
+        const gm = map.get(g.id) || { progress: 0, status: g.status };
+        const gb = gi === groups.length - 1 ? '└─ ' : '├─ ';
+        const gp = gi === groups.length - 1 ? '   ' : '│  ';
+        const [gg, gc] = glyphPi[gm.status] || glyphPi.pending;
+        out.push(wrapBar(barCls, `  <span class="t-muted">${gb}</span><span class="${gc}">${gg}</span> <span class="t-white"><b>${esc(g.title)}</b></span> <span class="t-muted">${Math.round(gm.progress * 100)}%</span>`));
+        const kids = items.filter(x => x.parent === g.id);
+        kids.forEach((k, ki) => {
+          const km = map.get(k.id) || { progress: 0, status: k.status };
+          const kb = ki === kids.length - 1 ? '└─ ' : '├─ ';
+          const [kg, kc, kTag] = glyphPi[k.status] || glyphPi.pending;
+          const prio = k.priority ? ` <span class="${k.priority === 'P0' ? 't-err' : 't-warn'}"><b>[${k.priority}]</b></span>` : '';
+          const titleColor = k.status === 'active' ? 't-white' : k.status === 'done' ? 't-muted' : '';
+          const titleHtml = titleColor ? `<span class="${titleColor}">${k.status === 'active' ? `<b>${esc(k.title)}</b>` : esc(k.title)}</span>` : esc(k.title);
+          out.push(wrapBar(barCls, `  <span class="t-muted">${gp}${kb}</span><span class="${kc}">${kg}</span> <span class="t-muted">[${esc(k.id)}]</span> ${titleHtml}${prio}  <span class="${kc}">[${kTag}]</span> <span class="t-muted">${Math.round(km.progress * 100)}%</span>`));
+        });
+      });
+      return out;
+    };
+
+    const lines = [];
+    if (s === 0) {
+      lines.push(hdrLine('t-blue', '● Planner', '规划中', 'claude-opus · R0 · 16:20'));
+      lines.push(...treeBlock('t-blue'));
+      lines.push(wrapBar('t-blue', `<span class="t-blue">›</span> <b>timeline_tasks</b> <span class="t-muted">tree=${TREE_ID} · 3 groups + 6 leaves</span> <span class="t-green">[完成]</span>`));
+    } else if (s === 1) {
+      lines.push(hdrLine('t-blue', 'Planner', `已封存 · ${counts.done}/${counts.total} 完成`, 'claude-opus · R0 · 16:21'));
+      const hNote = state.handoffMode === 'normal'
+        ? '移交共享交付树（Host 零干预）'
+        : '兜底路径（Host 从 ## Steps 自动补齐叶子）';
+      lines.push(wrapBar('t-purple', `<span class="t-purple"><b>Handoff</b></span> <span class="t-muted">${esc(hNote)} · claude-opus → glm-5</span>`));
+      lines.push('');
+      lines.push(hdrLine('t-green', 'Executor', '接收共享交付树', 'glm-5 · R0 · 16:21'));
+      lines.push(...treeBlock('t-green'));
+    } else if (s === 2) {
+      lines.push(hdrLine('t-blue', 'Planner', `已封存 · ${TREE_ID}`, 'claude-opus · R0 · 16:21'));
+      lines.push('');
+      lines.push(hdrLine('t-green', '● Executor', '执行中', 'glm-5 · R0 · 16:22'));
+      lines.push(...treeBlock('t-green'));
+      lines.push(wrapBar('t-green', `<span class="t-green">›</span> <b>timeline_tasks</b> <span class="t-muted">[proj-fold] status=active · done=[1,2]</span> <span class="t-blue">[进行中]</span>`));
+    } else if (s === 3) {
+      lines.push(hdrLine('t-blue', 'Planner', `已封存 · ${TREE_ID}`, 'claude-opus · R0 · 16:21'));
+      lines.push('');
+      lines.push(hdrLine('t-green', '● Executor', '收到 P0 与暂停请求', 'glm-5 · R0 · 16:24'));
+      lines.push(...treeBlock('t-green'));
+      lines.push(wrapBar('t-green', `<span class="t-err">›</span> <span class="t-err"><b>timeline_reply</b> BLOCKED (EXECUTOR_DENIED) — 仅 Planner 可回复讨论 [已拒绝]</span>`));
+      lines.push(wrapBar('t-green', `<span class="t-warn">! Executor 更新叶子状态后停轮，转交 Planner 统一回复</span>`));
+    } else if (s === 4) {
+      const runnable = counts.active + counts.pending;
+      const guardPass = runnable === 0;
+      lines.push(hdrLine('t-green', 'Executor', `已停轮 · ${counts.done}/${counts.total} 完成`, 'glm-5 · R0 · 16:25'));
+      lines.push('');
+      lines.push(hdrLine('t-blue', '● Planner', 'Review R1 · 验收与回复', 'claude-opus · R1 · 16:26'));
+      lines.push(...treeBlock('t-blue'));
+      lines.push(wrapBar('t-blue', `<span class="t-blue">›</span> <b>timeline_reply</b> <span class="t-muted">id=note-7c31 · 已确认 doc-migration 保持暂停</span> <span class="t-green">[完成]</span>`));
+      lines.push(wrapBar('t-blue', `<span class="${guardPass ? 't-green' : 't-warn'}">${guardPass ? '✓' : '!'} Guard 2: active=${counts.active} pending=${counts.pending} paused=${counts.paused} blocked=${counts.blocked} → ${guardPass ? '放行结束（不误重启）' : '仍有可运行叶子，续跑'}</span>`));
+    } else {
+      lines.push(hdrLine('t-blue', 'Planner', '已封存 · 最终 Timeline 快照', 'claude-opus · R1 · 16:27'));
+      lines.push(...treeBlock('t-blue'));
+      lines.push('');
+      lines.push(hdrLine('t-green', '✓ Done', `本轮已完成 · ${counts.done}/${counts.total} 叶子完成${counts.paused > 0 ? `，${counts.paused} 暂停` : ''}`, '16:27'));
+    }
+    return `<div class="piPre">${lines.join('\n')}</div>`;
+  }
+
+  function renderTerminal(items, measured) {
+    const { root, map, counts } = measured;
+    const meta = STEP_META[state.step];
+    document.querySelectorAll('.termTab').forEach(btn => btn.classList.toggle('on', btn.dataset.tuitab === state.tuiTab));
+    document.getElementById('termTitle').textContent = state.tuiTab === 'cards'
+      ? `dsh-opentui · Planner / Executor 卡片 — 步骤 ${state.step + 1}/6`
+      : state.tuiTab === 'tui-pi'
+        ? `dsh-tui-pi · ANSI 竖栏卡片 + OrchestratorDock — 步骤 ${state.step + 1}/6`
+        : `dsh-opentui · Tier-A Inspector [Alt+O] — 步骤 ${state.step + 1}/6`;
+
+    const extraParts = [];
+    if (counts.paused > 0) extraParts.push(`<span class="t-warn">${counts.paused} paused</span>`);
+    if (counts.blocked > 0) extraParts.push(`<span class="t-warn">${counts.blocked} blocked</span>`);
+    const dockEl = document.getElementById('termDock');
+    if (state.tuiTab === 'tui-pi') {
+      const roleCls = meta.roleKey === 'executor' || meta.roleKey === 'done' ? 't-green' : meta.roleKey === 'handoff' ? 't-purple' : 't-blue';
+      const runText = state.step === 5 ? '<span class="t-green">✓ Done</span>' : '<span class="t-blue">⠋ Running</span>';
+      const toolCount = [2, 2, 9, 11, 14, 14][state.step] || 2;
+      const stepCount = [1, 2, 4, 7, 8, 8][state.step] || 1;
+      dockEl.className = 'piDock';
+      dockEl.innerHTML =
+        `<span class="t-purple"><b>⇄ Orchestrator</b></span>`
+        + `<span class="${roleCls}"><b>${esc(meta.roleLabel)}</b></span>`
+        + `${runText}`
+        + `<span class="t-white">🌳 Timeline <b>${Math.round(root.progress * 100)}%</b> (${counts.done}/${counts.total})${extraParts.length ? ' · ' + extraParts.join(' · ') : ''}</span>`
+        + `<span class="t-muted">Tools ${toolCount}</span>`
+        + `<span class="t-muted">${stepCount} steps</span>`
+        + `<span class="right">${esc(meta.model)} · <span class="t-warn">⚡ high</span></span>`;
+    } else {
+      dockEl.className = 'termDock';
+      dockEl.innerHTML =
+        `<span class="${meta.roleKey === 'executor' || meta.roleKey === 'done' ? 't-green' : meta.roleKey === 'handoff' ? 't-purple' : 't-blue'}">● ${esc(meta.roleLabel)}</span>`
+        + ` <span class="t-muted">(${esc(meta.model)})</span>`
+        + ` · Timeline <b>${Math.round(root.progress * 100)}%</b> (${counts.done}/${counts.total})`
+        + (extraParts.length ? ` · ${extraParts.join(' · ')}` : '')
+        + `   <span class="t-muted">[Alt+O]</span>`;
+    }
+
+    const mainEl = document.getElementById('termMain');
+    if (state.tuiTab === 'tui-pi') {
+      mainEl.innerHTML = renderDshTuiPi(items, measured);
+      return;
+    }
+    if (state.tuiTab === 'inspector') {
+      const lines = [`Tree: ${TREE_ID}  "${TREE_TITLE}"   ${fmtPct(root.progress, 1)}%`];
+      const groups = items.filter(x => x.parent === null);
+      groups.forEach((g, gi) => {
+        const gm = map.get(g.id) || { progress: 0, status: g.status };
+        const gBranch = gi === groups.length - 1 ? '└─ ' : '├─ ';
+        const gPipe = gi === groups.length - 1 ? '   ' : '│  ';
+        lines.push(`${gBranch}${g.title}  (${Math.round(gm.progress * 100)}%, w=${g.weight})`);
+        const kids = items.filter(x => x.parent === g.id);
+        kids.forEach((k, ki) => {
+          const km = map.get(k.id) || { progress: 0, status: k.status };
+          const kb = ki === kids.length - 1 ? '└─ ' : '├─ ';
+          const stCls = k.status === 'done' ? 't-green' : k.status === 'active' ? 't-blue' : (k.status === 'paused' || k.status === 'blocked') ? 't-warn' : 't-muted';
+          const prio = k.priority ? ` <span class="${k.priority === 'P0' ? 't-err' : 't-warn'}">[${k.priority}]</span>` : '';
+          lines.push(`${gPipe}${kb}<span class="${stCls}">${k.status.padEnd(7)}</span> ${String(Math.round(km.progress * 100)).padStart(3)}%  ${esc(k.id.padEnd(14))} ${esc(k.title)}${prio}`);
+        });
+      });
+      mainEl.innerHTML = `<div class="termInsp">${lines.join('\n')}</div>`;
+      return;
+    }
+
+    // Cards view: Timeline embedded directly inside Planner & Executor cards
+    const inset = renderTuiTreeInset(items, measured);
+    const s = state.step;
+    const blocks = [];
+    if (s === 0) {
+      blocks.push(renderTuiCard({
+        role: 'planner',
+        pillText: '● PLANNER',
+        status: 'First pass · 建树并规划',
+        meta: 'claude-opus · 2 tools · 1 step',
+        body: inset
+          + `<div class="termToolLine"><span class="t-blue">›</span> <b>timeline_tasks</b> <span class="t-muted">tree=${TREE_ID} · 3 groups + 6 leaves (atomic)</span>  <span class="t-green">[done]</span></div>`,
+      }));
+    } else if (s === 1) {
+      blocks.push(renderTuiCard({
+        role: 'planner',
+        pillText: '◆ PLANNER',
+        status: `已封存 · Timeline ${Math.round(root.progress * 100)}% (${counts.done}/${counts.total})`,
+        meta: 'claude-opus · 2 tools',
+        collapsed: true,
+      }));
+      const handoffNote = state.handoffMode === 'normal'
+        ? `claude-opus → glm-5 · 移交共享交付树（Host 零干预）`
+        : `claude-opus → glm-5 · 兜底路径（Host 从 ## Steps 自动补齐叶子）`;
+      blocks.push(`<div class="termHandoffDiv">────────── HANDOFF · ${esc(handoffNote)} ──────────</div>`);
+      blocks.push(renderTuiCard({
+        role: 'executor',
+        pillText: '▸ EXECUTOR',
+        status: '接收共享交付树 · 准备按 [<leaf-id>] 推进',
+        meta: 'glm-5 · proofMode: full',
+        body: inset,
+      }));
+    } else if (s === 2) {
+      blocks.push(renderTuiCard({
+        role: 'planner',
+        pillText: '◆ PLANNER',
+        status: '已封存 · 移交树 tree-8f2a9c41',
+        meta: 'claude-opus · 2 tools',
+        collapsed: true,
+      }));
+      blocks.push(renderTuiCard({
+        role: 'executor',
+        pillText: '● EXECUTOR',
+        status: '执行中 · 同步叶子进度',
+        meta: 'glm-5 · 9 tools · 4 steps',
+        body: inset
+          + `<div class="termToolLine"><span class="t-green">›</span> <b>timeline_tasks</b> <span class="t-muted">[proj-fold] status=active · done=[1,2]</span>  <span class="t-blue">[running]</span></div>`,
+      }));
+    } else if (s === 3) {
+      blocks.push(renderTuiCard({
+        role: 'planner',
+        pillText: '◆ PLANNER',
+        status: '已封存 · 移交树 tree-8f2a9c41',
+        meta: 'claude-opus · 2 tools',
+        collapsed: true,
+      }));
+      blocks.push(renderTuiCard({
+        role: 'executor',
+        pillText: '● EXECUTOR',
+        status: '收到 P0 与暂停请求',
+        meta: 'glm-5 · 11 tools · 7 steps',
+        body: inset
+          + `<div class="termToolLine denied">› <b>timeline_reply</b>  BLOCKED (EXECUTOR_DENIED) — 仅 Planner 可回复讨论</div>`
+          + `<div class="termGuardLine err">角色边界：Executor 更新叶子状态后停轮，由 Planner 统一调用 timeline_reply</div>`,
+      }));
+    } else if (s === 4) {
+      const runnable = counts.active + counts.pending;
+      const guardPass = runnable === 0;
+      blocks.push(renderTuiCard({
+        role: 'executor',
+        pillText: '✓ EXECUTOR',
+        status: `已停轮 · ${counts.done}/${counts.total} 完成${counts.paused > 0 ? ` · ${counts.paused} paused` : ''}`,
+        meta: 'glm-5 · 12 tools · 8 steps',
+        collapsed: true,
+      }));
+      blocks.push(renderTuiCard({
+        role: 'planner',
+        pillText: '● PLANNER',
+        status: 'Review R1 · 验收并回复讨论',
+        meta: 'claude-opus · 3 tools · review',
+        body: inset
+          + `<div class="termToolLine"><span class="t-blue">›</span> <b>timeline_reply</b> <span class="t-muted">id=note-7c31 · 已确认 doc-migration 保持暂停</span>  <span class="t-green">[done]</span></div>`
+          + `<div class="termGuardLine${guardPass ? '' : ' warn'}">Guard 2：active=${counts.active} pending=${counts.pending} paused=${counts.paused} blocked=${counts.blocked} → ${guardPass ? '放行结束（尊重用户暂停，不误重启）' : '仍有可运行叶子，续跑 Executor'}</div>`,
+      }));
+    } else {
+      blocks.push(renderTuiCard({
+        role: 'planner',
+        pillText: '◆ PLANNER',
+        status: '已封存 · 最终 Timeline 快照',
+        meta: 'claude-opus · review R1',
+        body: inset,
+      }));
+      blocks.push(renderTuiCard({
+        role: 'done',
+        pillText: '✓ DONE',
+        status: `本轮编排已完成 · ${counts.done}/${counts.total} 叶子完成${counts.paused > 0 ? `，${counts.paused} 个保持暂停` : ''}`,
+        meta: 'timeline + proof 就绪',
+      }));
+    }
+    mainEl.innerHTML = blocks.join('');
+  }
+
+  function renderCompareSection() {
+    const sampleItems = getTasksForStep(3);
+    const sampleMeasured = measureTree(sampleItems);
+    document.getElementById('compareNewCard').innerHTML = `
+      ${renderEmbeddedTimeline(sampleItems, sampleMeasured, 'executor')}
+      <ul class="goodList">
+        <li>单一共享交付树，<code>## Steps</code> 标注 <code>[&lt;leaf-id&gt;]</code>，Executor 1:1 对齐执行</li>
+        <li>权重加权 + 分段进度条，精确区分 6 态（含用户 <code>paused</code> 与 <code>blocked</code>）</li>
+        <li><code>P0–P3</code> 优先级与讨论批注直连右侧 <code>dsh-timeline</code> 侧栏</li>
+        <li>历史 <code>todo/write</code> 日志无需迁移，无持久化时自动回退 Todo</li>
+      </ul>
+    `;
+  }
+
+  const REPORT_SAMPLES = {
+    raw: {
+      progress: [
+        '本次改造通过引入全新的 Timeline 深度适配机制，全面赋能编排流程，显著提升了任务规划与执行的可观测性和精细化管控能力。',
+        '值得注意的是，我们在 `policy.ts` 和 `projection.ts` 之间打造了稳健的双轨闭环——在保证兼容性的同时实现了对历史会话的无缝衔接。',
+      ],
+      uncertainties: ['目前该方案仍需在后续版本中进一步评估其对整体生态的潜在影响。'],
+      userActions: ['建议用户进一步体验并反馈使用感受。'],
+    },
+    opt: {
+      progress: [
+        '已放行 timeline 全部 5 个工具，并将 timeline_reply 限制为仅 Planner 可调用。',
+        '投影版本升到 16，已解析 6 类 timeline 记录，Guard 2 改为忽略 paused 和 blocked 叶子。',
+        '未启用 dsh-timeline 或缺少持久化时自动回退 todo，现有历史会话可正常回放。',
+      ],
+      uncertainties: ['本地分支落后 origin/master 5 个提交，合并前需确认是否保留未提交的 opentui 改动。'],
+      userActions: ['如需立即验证暂停场景，请在右侧边栏点击任意叶子的暂停按钮。'],
+    },
+  };
+
+  function validateReport(data) {
+    const allLines = [...data.progress, ...data.uncertainties, ...data.userActions];
+    const noNewline = allLines.every(l => !l.includes('\n'));
+    const noBacktick = allLines.every(l => !l.includes('`'));
+    const maxLen = Math.max(0, ...allLines.map(l => l.length));
+    const lenOk = maxLen <= 160;
+    const noDash = allLines.every(l => !l.includes('——') && !l.includes('—'));
+    return { noNewline, noBacktick, maxLen, lenOk, noDash };
+  }
+
+  function renderReportCompare() {
+    const mode = state.reportMode;
+    const data = REPORT_SAMPLES[mode];
+    const v = validateReport(data);
+    document.querySelectorAll('#reportToggle button').forEach(btn => {
+      btn.classList.toggle('on', btn.dataset.rmode === mode);
+    });
+    const badge = (ok, label) => `<span class="vChip${ok ? '' : ' bad'}">${label} ${ok ? '✓' : '✗'}</span>`;
+    document.getElementById('reportCompareBody').innerHTML = `
+      <div class="valRow">
+        ${badge(v.noNewline, '单行')}
+        ${badge(v.noBacktick, '无反引号')}
+        ${badge(v.lenOk, `最长 ${v.maxLen}/160 字`)}
+        ${badge(v.noDash, '无破折号')}
+        <span class="vChip${mode === 'opt' ? '' : ' bad'}">${mode === 'opt' ? 'Planner + unslop / 说人话 ✓' : 'AI 空话套话多 ✗'}</span>
+      </div>
+      <pre class="jsonPre">${esc(JSON.stringify(data, null, 2))}</pre>
+    `;
+  }
+
+  function renderStepPills() {
+    const box = document.getElementById('stepPills');
+    box.innerHTML = STEP_META.map((m, i) =>
+      `<button type="button" class="stepPill${i === state.step ? ' on' : ''}" data-step="${i}">${esc(m.pill)}</button>`
+    ).join('');
+    document.getElementById('btnPrev').disabled = state.step === 0;
+    document.getElementById('btnNext').disabled = state.step === STEP_META.length - 1;
+  }
+
+  function renderAll() {
+    renderStepPills();
+    const items = getTasksForStep(state.step);
+    const measured = measureTree(items);
+    document.getElementById('transcriptArea').innerHTML = renderTranscript(items, measured);
+    document.getElementById('dockArea').innerHTML = renderDocks(measured);
+    document.getElementById('sideBody').innerHTML = renderSidebar(items, measured);
+    renderTerminal(items, measured);
+    renderCompareSection();
+    renderReportCompare();
+  }
+
+  function flashRightPane() {
+    state.sideTab = 'tasks';
+    renderAll();
+    const el = document.getElementById('rightPane');
+    el.classList.remove('paneFlash');
+    void el.offsetWidth;
+    el.classList.add('paneFlash');
+  }
+
+  function setStep(idx) {
+    state.step = Math.max(0, Math.min(STEP_META.length - 1, idx));
+    renderAll();
+  }
+
+  function toggleAuto() {
+    const btn = document.getElementById('btnAuto');
+    if (state.autoTimer !== null) {
+      clearInterval(state.autoTimer);
+      state.autoTimer = null;
+      btn.textContent = '▶ 自动演示';
+      return;
+    }
+    btn.textContent = '⏸ 暂停演示';
+    state.autoTimer = setInterval(() => {
+      setStep((state.step + 1) % STEP_META.length);
+    }, 2600);
+  }
+
+  // Event delegation
+  document.addEventListener('click', (e) => {
+    const target = e.target.closest('button');
+    if (!target) return;
+
+    if (target.dataset.step !== undefined) {
+      setStep(Number(target.dataset.step));
+    } else if (target.id === 'btnPrev') {
+      setStep(state.step - 1);
+    } else if (target.id === 'btnNext') {
+      setStep(state.step + 1);
+    } else if (target.id === 'btnAuto') {
+      toggleAuto();
+    } else if (target.id === 'btnReset') {
+      if (state.autoTimer !== null) toggleAuto();
+      state.step = 0;
+      state.handoffMode = 'normal';
+      state.sideTab = 'tasks';
+      state.reportMode = 'opt';
+      state.tuiTab = 'cards';
+      state.collapsedGroups.clear();
+      state.userOverrides = {};
+      renderAll();
+    } else if (target.id === 'btnTheme') {
+      const root = document.documentElement;
+      const dark = root.dataset.theme === 'dark';
+      root.dataset.theme = dark ? 'light' : 'dark';
+      target.textContent = dark ? '🌙 暗色' : '☀ 亮色';
+    } else if (target.dataset.hmode) {
+      state.handoffMode = target.dataset.hmode;
+      renderAll();
+    } else if (target.dataset.sidetab) {
+      state.sideTab = target.dataset.sidetab;
+      renderAll();
+    } else if (target.dataset.rmode) {
+      state.reportMode = target.dataset.rmode;
+      renderReportCompare();
+    } else if (target.dataset.tuitab) {
+      state.tuiTab = target.dataset.tuitab;
+      const items = getTasksForStep(state.step);
+      renderTerminal(items, measureTree(items));
+    } else if (target.dataset.act === 'open-sidebar') {
+      flashRightPane();
+    } else if (target.dataset.act === 'toggle-group') {
+      const id = target.dataset.id;
+      if (state.collapsedGroups.has(id)) state.collapsedGroups.delete(id);
+      else state.collapsedGroups.add(id);
+      renderAll();
+    } else if (target.dataset.act === 'toggle-pause') {
+      const id = target.dataset.id;
+      const cur = getTasksForStep(state.step).find(t => t.id === id);
+      if (!cur) return;
+      state.userOverrides[id] = {
+        ...(state.userOverrides[id] || {}),
+        status: cur.status === 'paused' ? 'active' : 'paused',
+      };
+      renderAll();
+    } else if (target.dataset.act === 'toggle-p0') {
+      const id = target.dataset.id;
+      const cur = getTasksForStep(state.step).find(t => t.id === id);
+      if (!cur) return;
+      state.userOverrides[id] = {
+        ...(state.userOverrides[id] || {}),
+        priority: cur.priority === 'P0' ? null : 'P0',
+      };
+      renderAll();
+    }
+  });
+
+  renderAll();
+})();
+</script>
+</body>
+</html>

@@ -536,6 +536,7 @@ describe('draft normalization', () => {
       enabled: false,
       workspaceScoped: true,
       showInSidebar: true,
+      timelineReportStyle: true,
       planner: route('', ''),
       executor: route('', ''),
       combos: {},
