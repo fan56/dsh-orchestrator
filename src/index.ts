@@ -21,6 +21,7 @@ import type {
   LlmModelInfo,
   LlmProviderInfo,
   LlmResolvedModelInfo,
+  RequestMessage,
   StreamChunk,
   UserMessage,
 } from '@deepseek-ai/dsh-llm'
@@ -392,6 +393,62 @@ function tighterCapacity(
 }
 
 /**
+ * Restore the real provider/model on virtual-route assistant messages carrying
+ * a replay envelope, without mutating frozen input arrays or objects.
+ *
+ * Persisted history records `source.provider = 'dsh-orchestrator'` and
+ * `source.model = 'orchestrator'`. Forwarding those unchanged causes
+ * `LlmRuntime.forAdapter()` to treat them as foreign and strip `replayState`,
+ * and downstream validators (`replayedAssistant()` / `validateReplay()`) to
+ * degrade every assistant message to provider-neutral history.
+ */
+export function restoreReplayMessageSources(
+  messages: RequestMessage[] | undefined,
+  route: Pick<RoleSelection, 'provider' | 'model'>,
+): RequestMessage[] | undefined {
+  if (messages === undefined || messages.length === 0) return messages
+  let changed = false
+  const restored = messages.map((message): RequestMessage => {
+    if (message.role !== 'assistant' || message.source.kind !== 'model' || message.source.provider !== ROUTE) {
+      return message
+    }
+    const replayState = message.source.replayState
+    if (typeof replayState !== 'object' || replayState === null || Array.isArray(replayState)) return message
+    const response = (replayState as Record<string, unknown>)['response']
+    if (typeof response !== 'object' || response === null || Array.isArray(response)) return message
+    const respRecord = response as Record<string, unknown>
+    const rawProvider = respRecord['provider']
+    const rawModel = respRecord['model']
+    const respProvider = typeof rawProvider === 'string' && rawProvider.length > 0 ? rawProvider : undefined
+    const respModel = typeof rawModel === 'string' && rawModel.length > 0 ? rawModel : undefined
+    let restoredProvider: string
+    let restoredModel: string
+    if (respProvider !== undefined && respModel !== undefined) {
+      if (respProvider === ROUTE) return message
+      restoredProvider = respProvider
+      restoredModel = respModel
+    } else if (respProvider === undefined && respModel !== undefined && respModel === route.model && route.provider !== ROUTE) {
+      // Adapters such as llm-deepseek store only `model` on replayState.response
+      // and only replay signatures when `response.model === targetModel`.
+      restoredProvider = route.provider
+      restoredModel = respModel
+    } else {
+      return message
+    }
+    changed = true
+    return {
+      ...message,
+      source: {
+        ...message.source,
+        provider: restoredProvider,
+        model: restoredModel,
+      },
+    }
+  })
+  return changed ? restored : messages
+}
+
+/**
  * Routes the virtual route's requests to the current role's real model. One
  * selection serves the whole loop, so role switching is a lookup here rather
  * than an `agent.model.select()` that would flip the badge on every step.
@@ -539,7 +596,14 @@ export class OrchestratorAdapter extends LlmAdapter {
     // that cap on the target (e.g. 384000 on glm-5.4, limit 131072 → zhipu 1210).
     // The target's own defaultMaxTokens (pi-ai) must decide instead.
     const { maxTokens: _drop, ...forwarded } = options
-    return this.ctx.llm.stream({ ...forwarded, provider: route.provider, model: route.model, reasoningEffort: route.reasoningEffort })
+    const messages = restoreReplayMessageSources(forwarded.messages, route)
+    return this.ctx.llm.stream({
+      ...forwarded,
+      ...(messages === forwarded.messages ? {} : { messages }),
+      provider: route.provider,
+      model: route.model,
+      reasoningEffort: route.reasoningEffort,
+    })
   }
 }
 
