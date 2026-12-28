@@ -319,7 +319,7 @@ function loadClient(opts: {
 }
 
 /** A context whose every effect runs immediately and whose registrations are recorded. */
-function fakeContext(services: { configForms?: { get: (entryId: string) => unknown }, uiConversation?: boolean, catalogGroups?: unknown[], catalogGroupsRef?: { current: unknown[] }, catalogDefault?: unknown, catalogSource?: 'models' | 'session' | 'none', quotaResult?: unknown, toolCatalogResult?: unknown, decisionStatsResult?: unknown, upgradeResult?: { ok: boolean, value?: unknown }, upgradeRunResult?: { ok: boolean, value?: unknown } } = {}) {
+function fakeContext(services: { configForms?: { get: (entryId: string) => unknown }, uiConversation?: boolean, catalogGroups?: unknown[], catalogGroupsRef?: { current: unknown[] }, catalogDefault?: unknown, catalogSource?: 'models' | 'session' | 'none', localeRef?: { current: string }, quotaResult?: unknown, toolCatalogResult?: unknown, decisionStatsResult?: unknown, upgradeResult?: { ok: boolean, value?: unknown }, upgradeRunResult?: { ok: boolean, value?: unknown, error?: { code?: string, message?: string, details?: unknown } } } = {}) {
   const registrations: { options: Record<string, unknown>, Component: unknown }[] = []
   const injects: string[] = []
   const locales: string[] = []
@@ -329,7 +329,7 @@ function fakeContext(services: { configForms?: { get: (entryId: string) => unkno
   const quotaCalls: Array<{ route: string; force?: boolean }> = []
   const statsCalls: Array<{ method: string }> = []
   const catalogCalls: Array<{ method: string; payload: unknown }> = []
-  const upgradeCalls: Array<{ action: string; target?: string }> = []
+  const upgradeCalls: Array<{ action: string; target?: string; locale?: string }> = []
   const ctx = {
     connection: {
       rpc: {
@@ -351,8 +351,13 @@ function fakeContext(services: { configForms?: { get: (entryId: string) => unkno
             return result ?? { ok: true, value: { source: 'live', tools: [], sessions: 0 } }
           }
           if (path === 'dsh-orchestrator/upgrade') {
-            upgradeCalls.push({ action: String(payload?.action), target: typeof payload?.target === 'string' ? payload.target : undefined })
-            if (payload?.action === 'run') return services.upgradeRunResult ?? { ok: true, value: { version: '0.7.3' } }
+            const call: { action: string; target?: string; locale?: string } = {
+              action: String(payload?.action),
+              target: typeof payload?.target === 'string' ? payload.target : undefined,
+            }
+            if (typeof payload?.locale === 'string') call.locale = payload.locale
+            upgradeCalls.push(call)
+            if (payload?.action === 'run') return services.upgradeRunResult ?? { ok: true, value: { version: '0.7.3', application: 'restart-required' } }
             return services.upgradeResult ?? { ok: true, value: { current: '0.7.2', latest: '0.7.2', updateAvailable: false } }
           }
           assert.equal(path, 'dsh-orchestrator/quota', 'quota rpc method must be channel-relative')
@@ -370,6 +375,8 @@ function fakeContext(services: { configForms?: { get: (entryId: string) => unkno
         locales.push(ns)
         return () => {}
       },
+      getLocale: () => ({ active: services.localeRef?.current ?? 'zh', locales: [], revision: 0 }),
+      getSnapshot: () => ({ active: services.localeRef?.current ?? 'zh', locales: [], revision: 0 }),
     },
     remote: (() => {
       const catalogSource = services.catalogSource ?? 'models'
@@ -1710,13 +1717,13 @@ describe('named combination editing in the config page and model-menu select', (
       assert.ok(byProp(asked, 'data-action').find(p => p['data-action'] === 'upgrade-run'), 'the ask never replaces the chip entry button')
       ;(confirmButton['onClick'] as () => void)()
       await flush()
-      assert.deepEqual(upgradeCalls[1], { action: 'run', target: '0.7.3' }, 'confirming upgrade runs toward the latest version')
+      assert.deepEqual(upgradeCalls[1], { action: 'run', target: '0.7.3', locale: 'zh' }, 'confirming upgrade runs toward the latest version')
     })
 
     it('shows the upgraded message after a successful run toward the latest version', async () => {
       const { ctx, upgradeCalls } = fakeContext({
         upgradeResult: { ok: true, value: { current: '0.7.2', latest: '0.7.3', updateAvailable: true } },
-        upgradeRunResult: { ok: true, value: { version: '0.7.3' } },
+        upgradeRunResult: { ok: true, value: { version: '0.7.3', application: 'restart-required' } },
       })
       mod.apply(ctx)
       const { render, byProp, byType } = renderPage({}, tVersion)
@@ -1734,7 +1741,7 @@ describe('named combination editing in the config page and model-menu select', (
       assert.ok(confirmButton)
       ;(confirmButton['onClick'] as () => void)()
       await flush()
-      assert.deepEqual(upgradeCalls[1], { action: 'run', target: '0.7.3' })
+      assert.deepEqual(upgradeCalls[1], { action: 'run', target: '0.7.3', locale: 'zh' })
       const done = render()
       const upgraded = (byType(done, 'span') as FakeElement[]).find(el => el.props['data-role'] === 'version-chip')
       assert.ok(upgraded, 'the chip swaps to the result span')
@@ -1773,6 +1780,236 @@ describe('named combination editing in the config page and model-menu select', (
       assert.equal(chip!['data-chip-state'], 'failed', 'the failed chip names its state')
       assert.ok(byProp(failed, 'data-action').find(p => p['data-action'] === 'upgrade-retry'), 'the retry button renders')
       assert.equal(byProp(failed, 'data-action').find(p => p['data-action'] === 'upgrade-confirm'), undefined, 'the ask collapses on settle — the ask never carries the failure')
+    })
+
+    it('C1: confirming issues one { action: run, target } and a second click while running is blocked', async () => {
+      const { ctx, upgradeCalls } = fakeContext({
+        upgradeResult: { ok: true, value: { current: '0.7.2', latest: '0.7.3', updateAvailable: true } },
+      })
+      mod.apply(ctx)
+      const { render, byProp } = renderPage({}, tVersion)
+      render()
+      await flush()
+      render()
+      ;((byProp(render(), 'data-action').find(p => p['data-action'] === 'upgrade-run'))!['onClick'] as () => void)()
+      const asked = render()
+      const confirmButton = byProp(asked, 'data-action').find(p => p['data-action'] === 'upgrade-confirm')
+      assert.ok(confirmButton)
+      ;(confirmButton['onClick'] as () => void)()
+      const running = render()
+      assert.equal(byProp(running, 'data-chip-state').find(p => p['data-chip-state'] === 'running') !== undefined, true, 'the running chip renders')
+      assert.equal(
+        byProp(running, 'data-action').find(p => p['data-action'] === 'upgrade-confirm')?.['aria-disabled'],
+        'true',
+        'the confirm button is aria-disabled while running',
+      )
+      const again = byProp(render(), 'data-action').find(p => p['data-action'] === 'upgrade-confirm')
+      assert.ok(again, 'the ask stays open while running')
+      ;(again['onClick'] as () => void)()
+      await flush()
+      assert.deepEqual(
+        upgradeCalls.filter(call => call.action === 'run'),
+        [{ action: 'run', target: '0.7.3', locale: 'zh' }],
+        'exactly one run request with the exact payload',
+      )
+    })
+
+    it('C2: application restart-required renders the restart copy', async () => {
+      const { ctx, upgradeCalls } = fakeContext({
+        upgradeResult: { ok: true, value: { current: '0.7.2', latest: '0.7.3', updateAvailable: true } },
+        upgradeRunResult: { ok: true, value: { version: '0.7.3', application: 'restart-required' } },
+      })
+      mod.apply(ctx)
+      const { render, byProp, byType } = renderPage({}, tVersion)
+      render()
+      await flush()
+      render()
+      ;((byProp(render(), 'data-action').find(p => p['data-action'] === 'upgrade-run'))!['onClick'] as () => void)()
+      const asked = render()
+      ;((byProp(asked, 'data-action').find(p => p['data-action'] === 'upgrade-confirm'))!['onClick'] as () => void)()
+      await flush()
+      assert.deepEqual(upgradeCalls[1], { action: 'run', target: '0.7.3', locale: 'zh' })
+      const chip = (byType(render(), 'span') as FakeElement[]).find(el => el.props['data-role'] === 'version-chip')
+      assert.ok(chip, 'the done chip renders')
+      assert.equal(chip!.props['data-chip-state'], 'done')
+      const text = textsOf(chip).join(' ')
+      assert.ok(text.includes('versionUpgraded'), 'the restart copy renders')
+      assert.ok(!text.includes('versionApplied'), 'the applied copy does not render')
+      assert.ok(text.includes('0.7.3'))
+    })
+
+    it('C3: application applied renders the applied copy', async () => {
+      const { ctx } = fakeContext({
+        upgradeResult: { ok: true, value: { current: '0.7.2', latest: '0.7.3', updateAvailable: true } },
+        upgradeRunResult: { ok: true, value: { version: '0.7.3', application: 'applied' } },
+      })
+      mod.apply(ctx)
+      const { render, byProp, byType } = renderPage({}, tVersion)
+      render()
+      await flush()
+      render()
+      ;((byProp(render(), 'data-action').find(p => p['data-action'] === 'upgrade-run'))!['onClick'] as () => void)()
+      const asked = render()
+      ;((byProp(asked, 'data-action').find(p => p['data-action'] === 'upgrade-confirm'))!['onClick'] as () => void)()
+      await flush()
+      const chip = (byType(render(), 'span') as FakeElement[]).find(el => el.props['data-role'] === 'version-chip')
+      assert.ok(chip, 'the done chip renders')
+      assert.equal(chip!.props['data-chip-state'], 'done')
+      const text = textsOf(chip).join(' ')
+      assert.ok(text.includes('versionApplied'), 'the applied copy renders')
+      assert.ok(!text.includes('versionUpgraded'), 'the restart copy does not render')
+      assert.ok(text.includes('0.7.3'))
+    })
+
+    it('C4: a missing plugin manager error message is shown verbatim', async () => {
+      const message = '当前宿主没有提供插件管理器，请到插件页升级'
+      const { ctx } = fakeContext({
+        upgradeResult: { ok: true, value: { current: '0.7.2', latest: '0.7.3', updateAvailable: true } },
+        upgradeRunResult: { ok: false, error: { code: 'host_manager_unavailable', message, details: {} } },
+      })
+      mod.apply(ctx)
+      const { render, byProp } = renderPage({}, tVersion)
+      render()
+      await flush()
+      render()
+      ;((byProp(render(), 'data-action').find(p => p['data-action'] === 'upgrade-run'))!['onClick'] as () => void)()
+      const asked = render()
+      ;((byProp(asked, 'data-action').find(p => p['data-action'] === 'upgrade-confirm'))!['onClick'] as () => void)()
+      await flush()
+      render()
+      const page = render()
+      assert.equal(byProp(page, 'data-chip-state').find(p => p['data-chip-state'] === 'failed')?.['data-chip-state'], 'failed')
+      const text = textsOf(page).join(' ')
+      assert.ok(text.includes(message), `page text carries the error message verbatim: ${text}`)
+    })
+
+    it('C5: a disabled-plugin error message is shown verbatim', async () => {
+      const message = '升级在停用旧版本时失败，插件已被停用。请到插件页重新启用或重新安装。原因：stub failure'
+      const { ctx } = fakeContext({
+        upgradeResult: { ok: true, value: { current: '0.7.2', latest: '0.7.3', updateAvailable: true } },
+        upgradeRunResult: { ok: false, error: { code: 'upgrade_failed', message, details: {} } },
+      })
+      mod.apply(ctx)
+      const { render, byProp } = renderPage({}, tVersion)
+      render()
+      await flush()
+      render()
+      ;((byProp(render(), 'data-action').find(p => p['data-action'] === 'upgrade-run'))!['onClick'] as () => void)()
+      const asked = render()
+      ;((byProp(asked, 'data-action').find(p => p['data-action'] === 'upgrade-confirm'))!['onClick'] as () => void)()
+      await flush()
+      render()
+      const page = render()
+      assert.equal(byProp(page, 'data-chip-state').find(p => p['data-chip-state'] === 'failed')?.['data-chip-state'], 'failed')
+      const text = textsOf(page).join(' ')
+      assert.ok(text.includes('插件已被停用。请到插件页重新启用'), `page text carries the disabled-plugin message verbatim: ${text}`)
+      assert.ok(text.includes(message), 'the whole message is kept, not truncated')
+    })
+
+    it('C6: the upgrade confirmation asks the neutral question without restart wording', async () => {
+      const tZh: Translate = (key, params) => {
+        let text = String(__test.dictionaries.zh?.[key] ?? key)
+        for (const [k, v] of Object.entries(params ?? {})) text = text.replaceAll(`{${k}}`, String(v))
+        return text
+      }
+      const { ctx } = fakeContext({ upgradeResult: { ok: true, value: { current: '0.7.2', latest: '0.7.3', updateAvailable: true } } })
+      mod.apply(ctx)
+      const { render, byProp } = renderPage({}, tZh)
+      render()
+      await flush()
+      render()
+      ;((byProp(render(), 'data-action').find(p => p['data-action'] === 'upgrade-run'))!['onClick'] as () => void)()
+      const asked = render()
+      const text = textsOf(asked).join(' ')
+      assert.ok(text.includes('升级到 0.7.3？'), `the neutral confirmation copy renders: ${text}`)
+      assert.ok(!text.includes('需重启'), 'the confirmation does not mention a restart')
+    })
+
+    it('C7: the new upgrade dictionary keys exist and are non-empty in both locales', () => {
+      for (const key of ['versionApplied', 'upgradeConfirm']) {
+        assert.ok(__test.dictionaries.zh?.[key]?.trim(), `missing zh key ${key}`)
+        assert.ok(__test.dictionaries.en?.[key]?.trim(), `missing en key ${key}`)
+      }
+      assert.equal(__test.dictionaries.zh?.versionApplied, '已升级到 {version}，已生效')
+      assert.equal(__test.dictionaries.en?.versionApplied, 'Upgraded to {version}; applied')
+      assert.equal(__test.dictionaries.en?.upgradeConfirm, 'Upgrade to {version}?')
+    })
+
+    it('C8: run carries the current UI locale, and en after switching to en', async () => {
+      const confirmRun = async (localeRef: { current: string }, switchTo?: string) => {
+        const { ctx, upgradeCalls } = fakeContext({
+          localeRef,
+          upgradeResult: { ok: true, value: { current: '0.7.2', latest: '0.7.3', updateAvailable: true } },
+        })
+        mod.apply(ctx)
+        const { render, byProp } = renderPage({}, tVersion)
+        render()
+        await flush()
+        render()
+        ;((byProp(render(), 'data-action').find(p => p['data-action'] === 'upgrade-run'))!['onClick'] as () => void)()
+        const asked = render()
+        const confirmButton = byProp(asked, 'data-action').find(p => p['data-action'] === 'upgrade-confirm')
+        assert.ok(confirmButton)
+        if (switchTo !== undefined) localeRef.current = switchTo
+        ;(confirmButton['onClick'] as () => void)()
+        await flush()
+        return upgradeCalls.find(call => call.action === 'run')
+      }
+      assert.deepEqual(await confirmRun({ current: 'zh' }), { action: 'run', target: '0.7.3', locale: 'zh' })
+      assert.deepEqual(await confirmRun({ current: 'zh' }, 'en'), { action: 'run', target: '0.7.3', locale: 'en' })
+      assert.deepEqual(await confirmRun({ current: 'fr' }), { action: 'run', target: '0.7.3', locale: 'en' })
+    })
+
+    it('C9: a failed upgrade shows the server message verbatim without a duplicated prefix', async () => {
+      const message = '升级被取消，插件可能已被停用。请到插件页检查后重试。'
+      const tZh: Translate = (key, params) => {
+        let text = String(__test.dictionaries.zh?.[key] ?? key)
+        for (const [k, v] of Object.entries(params ?? {})) text = text.replaceAll(`{${k}}`, String(v))
+        return text
+      }
+      const { ctx } = fakeContext({
+        upgradeResult: { ok: true, value: { current: '0.7.2', latest: '0.7.3', updateAvailable: true } },
+        upgradeRunResult: { ok: false, error: { code: 'upgrade_cancelled', message, details: {} } },
+      })
+      mod.apply(ctx)
+      const { render, byProp } = renderPage({}, tZh)
+      render()
+      await flush()
+      render()
+      ;((byProp(render(), 'data-action').find(p => p['data-action'] === 'upgrade-run'))!['onClick'] as () => void)()
+      const asked = render()
+      ;((byProp(asked, 'data-action').find(p => p['data-action'] === 'upgrade-confirm'))!['onClick'] as () => void)()
+      await flush()
+      render()
+      const page = render()
+      const text = textsOf(page).join(' ')
+      assert.ok(text.includes(message), `page text carries the server message verbatim: ${text}`)
+      assert.ok(!text.includes('升级失败'), `the failed chip adds no prefix before the server message: ${text}`)
+    })
+
+    it('C10: a failed upgrade without a server message falls back to the upgradeFailed copy', async () => {
+      const tZh: Translate = (key, params) => {
+        let text = String(__test.dictionaries.zh?.[key] ?? key)
+        for (const [k, v] of Object.entries(params ?? {})) text = text.replaceAll(`{${k}}`, String(v))
+        return text
+      }
+      const { ctx } = fakeContext({
+        upgradeResult: { ok: true, value: { current: '0.7.2', latest: '0.7.3', updateAvailable: true } },
+        upgradeRunResult: { ok: false },
+      })
+      mod.apply(ctx)
+      const { render, byProp } = renderPage({}, tZh)
+      render()
+      await flush()
+      render()
+      ;((byProp(render(), 'data-action').find(p => p['data-action'] === 'upgrade-run'))!['onClick'] as () => void)()
+      const asked = render()
+      ;((byProp(asked, 'data-action').find(p => p['data-action'] === 'upgrade-confirm'))!['onClick'] as () => void)()
+      await flush()
+      render()
+      const page = render()
+      const text = textsOf(page).join(' ')
+      assert.ok(text.includes('升级失败'), `the fallback copy renders: ${text}`)
     })
 
     it('hides the chip entirely when the check fails (old host without the route)', async () => {

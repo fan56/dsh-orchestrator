@@ -6,6 +6,18 @@
 
 - Switch license from Apache-2.0 to Apache 2.0-NC (source-available, No Claude exclusion; see LICENSE).
 
+## 1.19.0 (2026-12-28)
+
+### Changed
+
+- **Settings-page upgrade goes through the host plugin manager**: `run` now calls `pluginManager.updateBundle`, which uses the pnpm configured for the profile, instead of spawning pnpm itself. Removed `PNPM_PATH` and the pnpm path fallback. Hosts without `updateBundle` are refused with a pointer to the Plugins page. Copies installed from a local path or by any git method can no longer be upgraded from the button. Upgrades are saved as an exact version, and the target must pass the host's dsh compatibility check. The success notice distinguishes applied from restart-required.
+- On hosts with hot reload enabled, the plugin is temporarily disabled during an upgrade and reloaded automatically once it finishes; if disabling the old version fails, re-enable it from the Plugins page.
+- Upgrade error messages follow the interface language (Chinese or English).
+
+### Fixed
+
+- Upgrading on a profile with a different pnpm layout is no longer refused and no longer writes broken dependencies.
+
 ## 1.16.0 (2026-12-25)
 
 ### Added
