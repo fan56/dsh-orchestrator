@@ -223,8 +223,9 @@ window.__ModuleLoader__.load({
         versionUpdate: '有新版本 {latest}',
         upgrade: '升级',
         upgrading: '升级中…',
-        upgradeConfirm: '升级到 {version}？升级后需重启应用才能生效。',
+        upgradeConfirm: '升级到 {version}？',
         versionUpgraded: '已升级到 {version}，重启应用后生效',
+        versionApplied: '已升级到 {version}，已生效',
         upgradeFailed: '升级失败',
         dockTitle: 'Orchestrator',
         rolePlanner: '规划',
@@ -570,8 +571,9 @@ window.__ModuleLoader__.load({
         versionUpdate: 'new version {latest}',
         upgrade: 'Upgrade',
         upgrading: 'Upgrading…',
-        upgradeConfirm: 'Upgrade to {version}? The app must be restarted after the upgrade to load it.',
+        upgradeConfirm: 'Upgrade to {version}?',
         versionUpgraded: 'Upgraded to {version}; restart the app to load it',
+        versionApplied: 'Upgraded to {version}; applied',
         upgradeFailed: 'Upgrade failed',
         dockTitle: 'Orchestrator',
         rolePlanner: 'Plan',
@@ -1960,7 +1962,8 @@ window.__ModuleLoader__.load({
         padding: '4px 10px',
         borderRadius: '999px',
         border: '1px solid color-mix(in srgb, var(--orc-cfg-danger, var(--dsw-alias-state-error-primary)) 30%, transparent)',
-        whiteSpace: 'nowrap',
+        whiteSpace: 'normal',
+        maxWidth: '48ch',
       },
     }
 
@@ -2455,12 +2458,32 @@ window.__ModuleLoader__.load({
           setUpgrade({ phase: 'failed', reply })
           return
         }
-        connection.rpc.call('/api', UPGRADE_RPC_METHOD, { action: 'run', target: chip.latest })
+        const localeService = host !== null ? host.locale : undefined
+        const localeSnapshot = localeService !== undefined
+          ? (typeof localeService.getLocale === 'function'
+            ? localeService.getLocale()
+            : typeof localeService.getSnapshot === 'function' ? localeService.getSnapshot() : null)
+          : null
+        const locale = localeSnapshot !== null && localeSnapshot.active === 'zh' ? 'zh' : 'en'
+        connection.rpc.call('/api', UPGRADE_RPC_METHOD, { action: 'run', target: chip.latest, locale })
           .then(result => {
-            const version = result && result.ok === true && result.value && typeof result.value.version === 'string' ? result.value.version : null
-            setUpgrade(version !== null ? { phase: 'done', upgradedTo: version } : { phase: 'failed', reply })
+            const value = result && result.ok === true && result.value && typeof result.value === 'object' ? result.value : null
+            const version = value !== null && typeof value.version === 'string' ? value.version : null
+            if (version === null) {
+              const message = result && result.error && typeof result.error.message === 'string' && result.error.message !== '' ? result.error.message : undefined
+              setUpgrade({ phase: 'failed', reply, error: message })
+              return
+            }
+            setUpgrade({
+              phase: 'done',
+              upgradedTo: version,
+              application: value.application === 'applied' ? 'applied' : 'restart-required',
+            })
           })
-          .catch(() => { setUpgrade({ phase: 'failed', reply }) })
+          .catch(error => {
+            const message = error && typeof error.message === 'string' && error.message !== '' ? error.message : undefined
+            setUpgrade({ phase: 'failed', reply, error: message })
+          })
       }
 
       /** Re-arm the version check after a failed run (or a later look). */
@@ -3876,10 +3899,10 @@ window.__ModuleLoader__.load({
           // grey when current; amber with an Upgrade button when a newer
           // npmjs release exists; green/red result chips after a run.
           upgrade.phase === 'done' && upgrade.upgradedTo !== undefined
-            ? h('span', { style: S.chipUpgraded, 'data-role': 'version-chip', 'data-chip-state': 'done' }, t('versionUpgraded', { version: upgrade.upgradedTo }))
+            ? h('span', { style: S.chipUpgraded, 'data-role': 'version-chip', 'data-chip-state': 'done' }, t(upgrade.application === 'applied' ? 'versionApplied' : 'versionUpgraded', { version: upgrade.upgradedTo }))
             : upgrade.phase === 'failed'
               ? h('span', { style: S.chipFailed, 'data-role': 'version-chip', 'data-chip-state': 'failed' },
-                t('upgradeFailed'),
+                upgrade.error !== undefined ? upgrade.error : t('upgradeFailed'),
                 h('button', {
                   type: 'button',
                   style: S.button,
