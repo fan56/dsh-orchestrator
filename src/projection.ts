@@ -6,12 +6,20 @@ import { z } from 'zod'
 import type { ZodType } from 'zod'
 import type { SessionEvent, SessionHeader, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
+import { pluginRecordOf } from '@deepseek-ai/dsh-session-store'
 import { ASK_RECORD, PHASE_LOG_CAP, PHASE_RECORD, PHASE_REPLIES_CAP, REPLY_MAX_CHARS, ROLE_RECORD, TASK_RECORD, THOUGHT_MAX_CHARS, TOOL_CONTENT_MAX_CHARS } from './types.js'
 import type {
   AskRecordPayload, OrchestratorView, PhaseAskBatch, PhaseAskItem, PhaseCardSnapshot, PhaseLogEntry, PhaseReply, PhaseSealEvent,
   PhaseTaskItem, PhaseTodoItem, PhaseToolCall, PlanTaskSpec, Role, RoleActivity, RoleEvent, RoleSelection, RoleUnitState,
   TaskRecordPayload, TaskResultSummary,
 } from './types.js'
+import {
+  foldTimelinePluginRecord,
+  measureTimelineTree,
+  sameTimelineSnapshot,
+  TIMELINE_RECORD_PREFIX,
+  timelineToTodos,
+} from './timeline-fold.js'
 
 const ROLE_REASONS = ['activate', 'off', 'handoff', 'review', 'progress', 'tool-failures', 'user', 'model-changed', 'done'] as const
 
@@ -52,6 +60,56 @@ const phaseTodoItemSchema = z.object({
   no: z.number().int().positive(),
   text: z.string(),
   status: z.enum(['pending', 'in_progress', 'completed']),
+})
+
+const timelineTaskStatusSchema = z.enum(['pending', 'active', 'paused', 'blocked', 'done', 'retired'])
+const timelinePrioritySchema = z.enum(['P0', 'P1', 'P2', 'P3']).nullable()
+
+const phaseTimelineTaskSchema = z.object({
+  id: z.string(),
+  parent: z.string().nullable(),
+  title: z.string(),
+  kind: z.enum(['group', 'leaf']),
+  status: timelineTaskStatusSchema,
+  progress: z.number().min(0).max(1),
+  done: z.tuple([z.number().nonnegative(), z.number().positive()]).optional(),
+  weight: z.number().positive(),
+  priority: timelinePrioritySchema.optional(),
+  note: z.string().optional(),
+})
+
+const phaseTimelineSnapshotSchema = z.object({
+  treeId: z.string(),
+  title: z.string(),
+  progress: z.number().min(0).max(1),
+  status: timelineTaskStatusSchema,
+  counts: z.object({
+    done: z.number().int().nonnegative(),
+    active: z.number().int().nonnegative(),
+    pending: z.number().int().nonnegative(),
+    blocked: z.number().int().nonnegative(),
+    paused: z.number().int().nonnegative(),
+    total: z.number().int().nonnegative(),
+  }),
+  tasks: z.array(phaseTimelineTaskSchema),
+})
+
+const timelineTreeTaskSummarySchema = z.object({
+  id: z.string(),
+  parent: z.string().nullable(),
+  title: z.string(),
+  status: timelineTaskStatusSchema,
+  done: z.tuple([z.number().nonnegative(), z.number().positive()]),
+  timeShare: z.number().positive(),
+  priority: timelinePrioritySchema,
+  note: z.string(),
+})
+
+const timelineTreeSummarySchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  description: z.string(),
+  tasks: z.array(timelineTreeTaskSummarySchema),
 })
 
 const phaseReplySchema = z.object({
@@ -134,6 +192,7 @@ export const phaseCardSchema = z.object({
   replies: z.array(phaseReplySchema),
   thoughts: z.array(phaseReplySchema).optional(),
   tasks: z.array(phaseTaskItemSchema).optional(),
+  timeline: phaseTimelineSnapshotSchema.optional(),
 })
 
 const phaseLogEntrySchema = z.object({
@@ -194,6 +253,14 @@ const roleUnitStateObject = z.object({
   sessionActivity: activitySchema,
   sessionSteps: z.number().int().nonnegative(),
   sessionTodos: z.array(phaseTodoItemSchema),
+  timelineTrees: z.record(z.string(), timelineTreeSummarySchema).default({}),
+  timelineActiveTreeId: z.string().nullable().default(null),
+  timelinePlanTreeId: z.string().nullable().default(null),
+  timelinePreparedImport: z.object({
+    callId: z.string(),
+    tree: timelineTreeSummarySchema,
+  }).nullable().optional(),
+  timeline: phaseTimelineSnapshotSchema.nullable().default(null),
   running: z.boolean(),
   tasks: z.array(planTaskSpecSchema),
   parallelizable: z.boolean(),
@@ -401,6 +468,32 @@ export function summarizeToolCall(name: string, argsRaw: string): string {
       typeof t === 'object' && t !== null && (t as { status?: unknown }).status === 'in_progress')
     const label = typeof active?.content === 'string' ? active.content : ''
     return capSingleLine(`${obj.todos.length} todos${label === '' ? '' : ` · ${label}`}`)
+  }
+  if (name === 'timeline_tree') {
+    const action = str('action') ?? 'tree'
+    const label = str('title') ?? str('id') ?? ''
+    return capSingleLine(`${action}${label === '' ? '' : ` · ${label}`}`)
+  }
+  if (name === 'timeline_tasks' && Array.isArray(obj.tasks)) {
+    const first = obj.tasks[0] as { id?: unknown, status?: unknown, title?: unknown } | undefined
+    const label = typeof first?.title === 'string' && first.title.trim() !== ''
+      ? first.title.trim()
+      : (typeof first?.id === 'string' ? first.id : '')
+    const st = typeof first?.status === 'string' ? `=${first.status}` : ''
+    return capSingleLine(`${obj.tasks.length} task${obj.tasks.length === 1 ? '' : 's'}${label === '' ? '' : ` · ${label}${st}`}`)
+  }
+  if (name === 'timeline_pull') {
+    const tree = str('tree')
+    return capSingleLine(tree === undefined ? 'check remaining work' : `pull · ${tree}`)
+  }
+  if (name === 'timeline_read') {
+    const target = str('task') ?? str('annotation') ?? str('report') ?? str('status') ?? str('tree')
+    return capSingleLine(target === undefined ? 'read plan' : `read · ${target}`)
+  }
+  if (name === 'timeline_reply') {
+    const id = str('id') ?? ''
+    const text = str('text') ?? ''
+    return capSingleLine(id === '' ? text : `${id}: ${text}`)
   }
   if (name === 'orchestrator_handoff') {
     const plan = str('plan') ?? ''
@@ -638,6 +731,7 @@ function sameCard(left: PhaseCardSnapshot | null, right: PhaseCardSnapshot | nul
   }
   if (!sameTodos(left.todos, right.todos)
     || !sameTaskItems(left.tasks, right.tasks)
+    || !sameTimelineSnapshot(left.timeline, right.timeline)
     || left.asks.length !== right.asks.length
     || left.replies.length !== right.replies.length) return false
   for (let i = 0; i < left.asks.length; i++) {
@@ -687,6 +781,7 @@ export const orchestratorViewSchema = roleUnitStateObject.omit({
   bashCallIds: true,
   lastStepText: true,
   lastStepAsked: true,
+  timelinePreparedImport: true,
 }) as unknown as ZodType<OrchestratorView>
 
 /**
@@ -739,6 +834,9 @@ function sameView(left: OrchestratorView, right: OrchestratorView): boolean {
     // delta is now safe by construction rather than by coincidence.
     && sameActivity(left.phase, right.phase)
     && sameTodos(left.sessionTodos, right.sessionTodos)
+    && left.timelineActiveTreeId === right.timelineActiveTreeId
+    && left.timelinePlanTreeId === right.timelinePlanTreeId
+    && sameTimelineSnapshot(left.timeline, right.timeline)
     && left.parallelizable === right.parallelizable
     && samePlanTasks(left.tasks, right.tasks)
     && sameTaskItems(left.taskItems, right.taskItems)
@@ -757,7 +855,7 @@ function sameView(left: OrchestratorView, right: OrchestratorView): boolean {
 export function orchestratorView(state: RoleUnitState): OrchestratorView {
   const cached = viewCache.get(state)
   if (cached !== undefined) return cached
-  const { bashCallIds: _hostOnly, lastStepText: _stepText, lastStepAsked: _asked, ...view } = state
+  const { bashCallIds: _hostOnly, lastStepText: _stepText, lastStepAsked: _asked, timelinePreparedImport: _prep, ...view } = state
   const reused = lastView !== undefined && sameView(lastView, view) ? lastView : view
   viewCache.set(state, reused)
   lastView = reused
@@ -788,7 +886,8 @@ export const roleProjectionDefinition = {
   // 13 → 14: optional per-round `thoughts` on `PhaseCardSnapshot` and `PhaseLogEntry` for reasoning-only rounds.
   // 14 → 15: planner `todo/write` now folds into `activeCard.todos` while `sessionTodos` stays strictly isolated to executor.
   // 15 → 16: optional `time` and `round` metadata on `PhaseReply` entries (`replies` & `thoughts`) for per-round timeline rendering.
-  stateVersion: 16,
+  // 16 → 17: Timeline task trees (`timelineTrees`, `timelineActiveTreeId`, `timelinePlanTreeId`, `timeline`) and `plugin:timeline/*` folding.
+  stateVersion: 17,
   stateSchema: roleUnitStateSchema,
   /**
    * Publish the fold to the client. Without `wire` the unit is host-only: the
@@ -823,6 +922,11 @@ export const roleProjectionDefinition = {
     sessionActivity: emptyActivity(),
     sessionSteps: 0,
     sessionTodos: [],
+    timelineTrees: {},
+    timelineActiveTreeId: null,
+    timelinePlanTreeId: null,
+    timelinePreparedImport: null,
+    timeline: null,
     running: false,
     tasks: [],
     parallelizable: false,
@@ -865,13 +969,18 @@ export const roleProjectionDefinition = {
             ? planTaskItemsOf(record.tasks)
             : (record.plan !== state.plan ? [] : settleRunningTasks(state.taskItems)))
           : settleRunningTasks(state.taskItems)
+      const timelinePlanTreeId = resetActivity ? null : state.timelinePlanTreeId
+      const timelineTree = timelinePlanTreeId === null ? undefined : state.timelineTrees[timelinePlanTreeId]
+      const timeline = timelineTree === undefined ? null : measureTimelineTree(timelineTree)
       const sessionTodos = record.plan === null
         ? []
         : taskItems.length > 0
           ? taskItemsToTodos(taskItems)
-          : (record.role === 'executor' && (state.sessionTodos.length === 0 || record.plan !== state.plan))
-            ? planTodosOf(record.plan)
-            : state.sessionTodos
+          : timeline !== null && timeline.counts.total > 0
+            ? timelineToTodos(timeline)
+            : (record.role === 'executor' && (state.sessionTodos.length === 0 || record.plan !== state.plan))
+              ? planTodosOf(record.plan)
+              : state.sessionTodos
       const running = record.reason === 'done' || record.reason === 'off' ? false : state.running
       const closingCard = record.closedCard ?? state.activeCard
       const shouldLogClosing = closingCard !== null && (
@@ -881,6 +990,7 @@ export const roleProjectionDefinition = {
         || closingCard.asks.length > 0
         || closingCard.todos.length > 0
         || (closingCard.tasks?.length ?? 0) > 0
+        || closingCard.timeline !== undefined
         || record.reason === 'handoff'
         || record.reason === 'done'
         || record.reason === 'review'
@@ -916,10 +1026,13 @@ export const roleProjectionDefinition = {
           latestTool: null,
           asks: [],
           todos: record.role === 'executor'
-            ? (taskItems.length > 0 ? taskItemsToTodos(taskItems) : planTodosOf(record.plan))
+            ? (taskItems.length > 0
+              ? taskItemsToTodos(taskItems)
+              : (timeline !== null && timeline.counts.total > 0 ? timelineToTodos(timeline) : planTodosOf(record.plan)))
             : [],
           replies: [],
           ...(record.role === 'executor' && taskItems.length > 0 ? { tasks: taskItems } : {}),
+          ...(timeline !== null ? { timeline } : {}),
         }
       return {
         role: record.role,
@@ -950,6 +1063,11 @@ export const roleProjectionDefinition = {
         sessionActivity: state.sessionActivity,
         sessionSteps: state.sessionSteps,
         sessionTodos,
+        timelineTrees: state.timelineTrees,
+        timelineActiveTreeId: state.timelineActiveTreeId,
+        timelinePlanTreeId,
+        timelinePreparedImport: state.timelinePreparedImport ?? null,
+        timeline,
         running,
         tasks,
         parallelizable,
@@ -1064,6 +1182,49 @@ export const roleProjectionDefinition = {
       const sessionTodos = state.role === 'executor' ? nextTodos : state.sessionTodos
       return { ...state, sessionTodos, activeCard }
     }
+    const timelineRec = pluginRecordOf(event)
+    if (timelineRec !== undefined && timelineRec.type.startsWith(TIMELINE_RECORD_PREFIX)) {
+      const folded = foldTimelinePluginRecord({
+        timelineTrees: state.timelineTrees,
+        timelineActiveTreeId: state.timelineActiveTreeId,
+        timelinePreparedImport: state.timelinePreparedImport ?? null,
+      }, timelineRec.type, timelineRec.data)
+      if (!folded.changed && folded.touchedTreeId === null && folded.next.timelinePreparedImport === (state.timelinePreparedImport ?? null)) {
+        return state
+      }
+      const nextPlanTreeId = state.role !== null && folded.touchedTreeId !== null
+        ? folded.touchedTreeId
+        : (state.timelinePlanTreeId !== null && folded.next.timelineTrees[state.timelinePlanTreeId] === undefined
+          ? null
+          : state.timelinePlanTreeId)
+      const activeTree = nextPlanTreeId === null ? undefined : folded.next.timelineTrees[nextPlanTreeId]
+      const nextTimeline = activeTree === undefined ? null : measureTimelineTree(activeTree)
+      const activeCard = state.activeCard !== null
+        ? (() => {
+          if (nextTimeline !== null) {
+            return { ...state.activeCard, timeline: nextTimeline }
+          }
+          if (state.activeCard.timeline !== undefined) {
+            const { timeline: _drop, ...rest } = state.activeCard
+            return rest
+          }
+          return state.activeCard
+        })()
+        : null
+      const sessionTodos = state.taskItems.length === 0 && nextTimeline !== null && nextTimeline.counts.total > 0
+        ? timelineToTodos(nextTimeline)
+        : state.sessionTodos
+      return {
+        ...state,
+        timelineTrees: folded.next.timelineTrees,
+        timelineActiveTreeId: folded.next.timelineActiveTreeId,
+        timelinePlanTreeId: nextPlanTreeId,
+        timelinePreparedImport: folded.next.timelinePreparedImport ?? null,
+        timeline: nextTimeline,
+        sessionTodos,
+        activeCard,
+      }
+    }
     switch (event.type) {
       case 'turn/start': {
         return state.running ? state : { ...state, running: true }
@@ -1090,22 +1251,24 @@ export const roleProjectionDefinition = {
       case 'step/start': {
         if (state.role === null) return state
         const sessionSteps = state.sessionSteps + 1
+        // Never synthetically mutate Timeline statuses on step/start.
+        const shouldAutoActivate = state.timelinePlanTreeId === null
         if (state.role !== 'executor') {
-          const activeCard = state.activeCard !== null
+          const activeCard = shouldAutoActivate && state.activeCard !== null
             ? (() => {
               const nextTodos = activateFirstPendingTodo(state.activeCard.todos)
               return nextTodos === state.activeCard.todos ? state.activeCard : { ...state.activeCard, todos: nextTodos }
             })()
-            : null
+            : state.activeCard
           return { ...state, sessionSteps, lastStepText: '', lastStepAsked: false, activeCard }
         }
-        const sessionTodos = activateFirstPendingTodo(state.sessionTodos)
-        const activeCard = state.activeCard !== null
+        const sessionTodos = shouldAutoActivate ? activateFirstPendingTodo(state.sessionTodos) : state.sessionTodos
+        const activeCard = shouldAutoActivate && state.activeCard !== null
           ? (() => {
             const nextTodos = activateFirstPendingTodo(state.activeCard.todos)
             return nextTodos === state.activeCard.todos ? state.activeCard : { ...state.activeCard, todos: nextTodos }
           })()
-          : null
+          : state.activeCard
         return {
           ...state,
           executorSteps: state.executorSteps + 1,

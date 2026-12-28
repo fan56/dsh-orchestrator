@@ -214,6 +214,9 @@ window.__ModuleLoader__.load({
         showInSidebarHintOn: '开：左侧导航栏显示 Orchestrator 快捷入口。',
         showInSidebarHintOff: '关：隐藏左侧导航栏入口；仍可在插件详情的「设置」中打开并重新开启。',
         showInSidebarScopeOnly: '（仅全局作用域可改）',
+        timelineReportStyleTitle: 'Timeline 报告去 AI 味语言优化',
+        timelineReportStyleHintOn: '开：timeline-report 路由到 Planner，并附加精炼的 unslop / 说人话单行 JSON 约束。',
+        timelineReportStyleHintOff: '关：仅使用 dsh-timeline 自带的报告提示词。',
         noWorkspaces: '还没有已注册的工作区：先在左侧添加工作区，或先在全局作用域配置。',
         workspaceOnlyHint: '这一层只写与全局不同的值；改回与全局一致会自动继承全局。',
         workspaceFallback: '（工作区）',
@@ -300,6 +303,13 @@ window.__ModuleLoader__.load({
         todoDone: '已完成',
         todoLive: '进行中',
         todoPending: '待处理',
+        timelineOpenSidebar: '打开 Timeline ↗',
+        timelinePaused: '已暂停',
+        timelineBlocked: '已阻塞',
+        timelineRetired: '已移除',
+        timelinePausedCount: '{count} 暂停',
+        timelineBlockedCount: '{count} 阻塞',
+        dockTimelineProgress: 'Timeline {pct}% · {done}/{total}',
         toolRunning: '运行中…',
         toolDone: '已完成',
         toolFailed: '失败',
@@ -562,6 +572,9 @@ window.__ModuleLoader__.load({
         showInSidebarHintOn: 'On: show the Orchestrator shortcut in the left sidebar.',
         showInSidebarHintOff: 'Off: hide the sidebar entry; you can still manage and re-enable it here in Plugin Settings.',
         showInSidebarScopeOnly: '(global scope only)',
+        timelineReportStyleTitle: 'Optimize Timeline report style',
+        timelineReportStyleHintOn: 'On: route timeline-report to Planner with concise unslop / plain-language single-line JSON rules.',
+        timelineReportStyleHintOff: 'Off: use only dsh-timeline\'s built-in report prompt.',
         noWorkspaces: 'No workspace is registered yet: add one in the sidebar first, or configure the global scope.',
         workspaceOnlyHint: 'This layer stores only values that differ from the global one; matching the global value inherits it again.',
         workspaceFallback: '(workspace)',
@@ -648,6 +661,13 @@ window.__ModuleLoader__.load({
         todoDone: 'Done',
         todoLive: 'In progress',
         todoPending: 'Pending',
+        timelineOpenSidebar: 'Open Timeline ↗',
+        timelinePaused: 'Paused',
+        timelineBlocked: 'Blocked',
+        timelineRetired: 'Retired',
+        timelinePausedCount: '{count} paused',
+        timelineBlockedCount: '{count} blocked',
+        dockTimelineProgress: 'Timeline {pct}% · {done}/{total}',
         toolRunning: 'Running…',
         toolDone: 'Done',
         toolFailed: 'Failed',
@@ -857,6 +877,11 @@ window.__ModuleLoader__.load({
       return !(values !== null && typeof values === 'object' && values.showInSidebar === false)
     }
 
+    /** Whether `timeline-report` appends concise unslop/plain-language rules (schema default: on). */
+    function timelineReportStyleOf(values) {
+      return !(values !== null && typeof values === 'object' && values.timelineReportStyle === false)
+    }
+
     /** The saved per-workspace overrides, tolerant of a missing or invalid map. */
     function overridesOf(values) {
       const map = values !== null && typeof values === 'object' ? values.workspaces : undefined
@@ -906,6 +931,7 @@ window.__ModuleLoader__.load({
         enabled: values !== null && typeof values === 'object' && values.enabled === true,
         workspaceScoped: scopedOf(values),
         showInSidebar: showInSidebarOf(values),
+        timelineReportStyle: timelineReportStyleOf(values),
         planner: routeOf(values, 'planner'),
         executor: routeOf(values, 'executor'),
         combos: combosOf(values),
@@ -1039,6 +1065,7 @@ window.__ModuleLoader__.load({
       put(['enabled'], next.enabled, accepted.enabled)
       put(['workspaceScoped'], next.workspaceScoped, accepted.workspaceScoped)
       put(['showInSidebar'], next.showInSidebar, accepted.showInSidebar)
+      put(['timelineReportStyle'], next.timelineReportStyle, accepted.timelineReportStyle)
       put(['quotaEnabled'], next.quotaEnabled, accepted.quotaEnabled)
       put(['parallelEnabled'], next.parallelEnabled, accepted.parallelEnabled)
       put(['parallelFailurePolicy'], next.parallelFailurePolicy, accepted.parallelFailurePolicy)
@@ -1333,6 +1360,7 @@ window.__ModuleLoader__.load({
         enabled: typeof source.enabled === 'boolean' ? source.enabled : base.enabled,
         workspaceScoped: base.workspaceScoped,
         showInSidebar: base.showInSidebar,
+        timelineReportStyle: base.timelineReportStyle,
         planner: route('planner'),
         executor: route('executor'),
         combos: base.combos,
@@ -3199,6 +3227,23 @@ window.__ModuleLoader__.load({
             fbSpan('showInSidebar'),
           ),
         ),
+        h('div', { style: S.switchRow },
+          h('input', {
+            id: 'dsh-orchestrator-timeline-report-style',
+            type: 'checkbox',
+            className: 'dsh-orc-cfg__switch',
+            style: S.switch,
+            checked: values.timelineReportStyle !== false,
+            disabled: disabled || scopedPath !== null,
+            'data-field': 'timelineReportStyle',
+            onChange: event => { change(current => ({ ...current, timelineReportStyle: event.target.checked }), { field: 'timelineReportStyle' }) },
+          }),
+          h('div', {},
+            h('label', { htmlFor: 'dsh-orchestrator-timeline-report-style', style: S.label }, t('timelineReportStyleTitle')),
+            h('p', { style: S.hint }, t(values.timelineReportStyle !== false ? 'timelineReportStyleHintOn' : 'timelineReportStyleHintOff')),
+            fbSpan('timelineReportStyle'),
+          ),
+        ),
         scoped
           ? h('div', { style: S.scopeGroup },
             h('span', { style: S.scopeLabel }, t('scopeTitle')),
@@ -4168,6 +4213,48 @@ window.__ModuleLoader__.load({
       return planSteps(raw && raw.plan).map(step => ({ no: step.no, text: step.text, status: 'pending' }))
     }
 
+    /** Normalize a `PhaseTimelineSnapshot` payload from projection or card snapshot. */
+    function timelineOf(raw) {
+      if (raw === null || typeof raw !== 'object' || !Array.isArray(raw.tasks) || raw.tasks.length === 0) return null
+      const VALID_ST = new Set(['pending', 'active', 'paused', 'blocked', 'done', 'retired'])
+      const VALID_PRIO = new Set(['P0', 'P1', 'P2', 'P3'])
+      const countsRaw = raw.counts && typeof raw.counts === 'object' ? raw.counts : {}
+      const counts = {
+        done: Number.isInteger(countsRaw.done) && countsRaw.done >= 0 ? countsRaw.done : 0,
+        active: Number.isInteger(countsRaw.active) && countsRaw.active >= 0 ? countsRaw.active : 0,
+        pending: Number.isInteger(countsRaw.pending) && countsRaw.pending >= 0 ? countsRaw.pending : 0,
+        blocked: Number.isInteger(countsRaw.blocked) && countsRaw.blocked >= 0 ? countsRaw.blocked : 0,
+        paused: Number.isInteger(countsRaw.paused) && countsRaw.paused >= 0 ? countsRaw.paused : 0,
+        total: Number.isInteger(countsRaw.total) && countsRaw.total >= 0 ? countsRaw.total : 0,
+      }
+      const tasks = raw.tasks
+        .filter(item => item !== null && typeof item === 'object' && typeof item.id === 'string' && typeof item.title === 'string')
+        .map(item => ({
+          id: item.id,
+          parent: typeof item.parent === 'string' && item.parent !== '' ? item.parent : null,
+          title: item.title,
+          kind: item.kind === 'group' ? 'group' : 'leaf',
+          status: VALID_ST.has(item.status) ? item.status : 'pending',
+          progress: typeof item.progress === 'number' && Number.isFinite(item.progress)
+            ? Math.max(0, Math.min(1, item.progress))
+            : 0,
+          weight: typeof item.weight === 'number' && item.weight > 0 ? item.weight : 1,
+          priority: typeof item.priority === 'string' && VALID_PRIO.has(item.priority) ? item.priority : null,
+          note: typeof item.note === 'string' && item.note !== '' ? item.note : '',
+        }))
+      if (tasks.length === 0) return null
+      return {
+        treeId: typeof raw.treeId === 'string' ? raw.treeId : '',
+        title: typeof raw.title === 'string' ? raw.title : '',
+        progress: typeof raw.progress === 'number' && Number.isFinite(raw.progress)
+          ? Math.max(0, Math.min(1, raw.progress))
+          : 0,
+        status: VALID_ST.has(raw.status) ? raw.status : 'pending',
+        counts,
+        tasks,
+      }
+    }
+
     /** Task progress (`x/x`) when plan steps exist, otherwise current plan status. */
     function dockTaskBadgeOf(raw, todos, isRunning, t) {
       const rawTasks = raw !== null && typeof raw === 'object' && Array.isArray(raw.taskItems) && raw.taskItems.length > 0
@@ -4193,6 +4280,21 @@ window.__ModuleLoader__.load({
             state: 'live',
             text: t('dockTaskParallel', { done: String(done), total: String(total), running: String(running) }),
           }
+        }
+      }
+      const tl = raw !== null && typeof raw === 'object'
+        ? (timelineOf(raw.timeline) || timelineOf(raw.activeCard && raw.activeCard.timeline))
+        : null
+      if (tl !== null && tl.counts.total > 0) {
+        const pct = String(Math.round(tl.progress * 100))
+        const extras = []
+        if (tl.counts.paused > 0) extras.push(t('timelinePausedCount', { count: String(tl.counts.paused) }))
+        if (tl.counts.blocked > 0) extras.push(t('timelineBlockedCount', { count: String(tl.counts.blocked) }))
+        const base = t('dockTimelineProgress', { pct, done: String(tl.counts.done), total: String(tl.counts.total) })
+        return {
+          kind: 'tasks',
+          state: tl.counts.done === tl.counts.total ? 'done' : tl.counts.active > 0 && isRunning ? 'live' : 'plan',
+          text: extras.length > 0 ? `${base} · ${extras.join(' · ')}` : base,
         }
       }
       if (Array.isArray(todos) && todos.length > 0) {
@@ -4413,6 +4515,7 @@ window.__ModuleLoader__.load({
             error: typeof item.error === 'string' && item.error !== '' ? item.error : null,
           }))
         : []
+      const timeline = timelineOf(raw.timeline)
       return {
         openSeq,
         role: raw.role,
@@ -4423,6 +4526,7 @@ window.__ModuleLoader__.load({
         replies,
         thoughts,
         tasks,
+        timeline,
       }
     }
 
@@ -5146,6 +5250,7 @@ window.__ModuleLoader__.load({
       if (clock !== '') metaParts.push(clock)
 
       const todos = card ? card.todos : []
+      const timeline = card && card.timeline ? card.timeline : null
       const tasks = role === 'executor' && card ? card.tasks : []
       const doneTodoCount = todos.filter(item => item.status === 'completed').length
       const doneTaskCount = tasks.filter(item => item.status === 'completed').length
@@ -5230,7 +5335,7 @@ window.__ModuleLoader__.load({
       // A live card's mirrored think or streaming response row counts as body:
       // while the model is still streaming there may be no tool, ask, todo or
       // settled reply yet, and without this the card would render no body.
-      const hasBody = todos.length > 0 || tasks.length > 0 || latestTool !== null || asks.length > 0 || replies.length > 0 || thoughts.length > 0 || hasHandoff || phase !== null
+      const hasBody = todos.length > 0 || tasks.length > 0 || timeline !== null || latestTool !== null || asks.length > 0 || replies.length > 0 || thoughts.length > 0 || hasHandoff || phase !== null
         || (wantThink && thinkText !== '')
         || showStreamReply
       // Hide idle pre-prompt activation cards until a turn actually starts or produces work.
@@ -5375,6 +5480,61 @@ window.__ModuleLoader__.load({
         h('span', { className: 'dsh-orc-thinkTag' }, t('thinkLabel')),
         h('span', { className: 'dsh-orc-thinkText' }, thinkText))
         : null
+      const renderTimelineBox = (tl) => {
+        const byParent = new Map()
+        for (const item of tl.tasks) {
+          const list = byParent.get(item.parent)
+          if (list === undefined) byParent.set(item.parent, [item])
+          else list.push(item)
+        }
+        const totalLeaves = Math.max(1, tl.counts.total)
+        const segPct = (n) => `${((n / totalLeaves) * 100).toFixed(2)}%`
+        const glyphOf = st => st === 'done' ? '✓' : st === 'active' ? '●' : st === 'paused' ? '⏸' : st === 'blocked' ? '⊘' : st === 'retired' ? '−' : '○'
+        const tagKeyOf = st => st === 'done' ? 'todoDone' : st === 'active' ? 'todoLive' : st === 'paused' ? 'timelinePaused' : st === 'blocked' ? 'timelineBlocked' : st === 'retired' ? 'timelineRetired' : 'todoPending'
+        const renderBranch = (parent) => {
+          const items = byParent.get(parent)
+          if (!items || items.length === 0) return null
+          return h('ul', { className: parent === null ? 'dsh-orc-tlList' : 'dsh-orc-tlSub' },
+            ...items.map(item => h('li', { key: `tl-${item.id}`, className: 'dsh-orc-tlLi' },
+              h('div', { className: 'dsh-orc-tlRow', 'data-state': item.status, 'data-kind': item.kind },
+                h('span', { className: 'dsh-orc-tlMark' }, glyphOf(item.status)),
+                item.kind === 'leaf' ? h('span', { className: 'dsh-orc-tlId' }, `[${item.id}]`) : null,
+                h('span', { className: 'dsh-orc-tlTitle', title: item.title }, item.title),
+                item.priority ? h('span', { className: 'dsh-orc-tlPrio', 'data-priority': item.priority }, item.priority) : null,
+                h('span', { className: 'dsh-orc-tlPct' }, `${Math.round(item.progress * 100)}%`),
+                h('span', { className: 'dsh-orc-tlTag', 'data-state': item.status }, t(tagKeyOf(item.status)))),
+              item.kind === 'leaf' && item.note !== ''
+                ? h('div', { className: 'dsh-orc-tlNote', title: item.note }, item.note)
+                : null,
+              item.kind === 'group' ? renderBranch(item.id) : null)))
+        }
+        const extras = []
+        if (tl.counts.paused > 0) extras.push(t('timelinePausedCount', { count: String(tl.counts.paused) }))
+        if (tl.counts.blocked > 0) extras.push(t('timelineBlockedCount', { count: String(tl.counts.blocked) }))
+        const openSidebar = () => {
+          try {
+            const sr = ctx && ctx.sidebarRight
+            const sid = props && props.sessionId ? props.sessionId : undefined
+            if (sr && typeof sr.openTabIn === 'function' && sid) sr.openTabIn(sid, 'timeline')
+          } catch { /* optional sidebar */ }
+        }
+        return h('div', { className: 'dsh-orc-tlBox', 'data-role': role },
+          h('div', { className: 'dsh-orc-tlHead' },
+            h('span', { className: 'dsh-orc-tlHeadTitle', title: tl.title }, `🌳 ${tl.title}`),
+            h('span', { className: 'dsh-orc-tlHeadPct' }, `${Math.round(tl.progress * 100)}%`),
+            h('span', { className: 'dsh-orc-todoProgress' },
+              `${tl.counts.done}/${tl.counts.total}${extras.length > 0 ? ` · ${extras.join(' · ')}` : ''}`),
+            ctx && ctx.sidebarRight
+              ? h('button', { type: 'button', className: 'dsh-orc-tlJump', onClick: openSidebar }, t('timelineOpenSidebar'))
+              : null),
+          h('div', { className: 'dsh-orc-tlBar', role: 'progressbar', 'aria-valuenow': Math.round(tl.progress * 100), 'aria-valuemin': 0, 'aria-valuemax': 100 },
+            h('span', { className: 'dsh-orc-tlSeg', 'data-seg': 'done', style: { width: segPct(tl.counts.done) } }),
+            h('span', { className: 'dsh-orc-tlSeg', 'data-seg': 'active', style: { width: segPct(tl.counts.active) } }),
+            h('span', { className: 'dsh-orc-tlSeg', 'data-seg': 'blocked', style: { width: segPct(tl.counts.blocked) } }),
+            h('span', { className: 'dsh-orc-tlSeg', 'data-seg': 'paused', style: { width: segPct(tl.counts.paused) } }),
+            h('span', { className: 'dsh-orc-tlSeg', 'data-seg': 'pending', style: { width: segPct(tl.counts.pending) } })),
+          renderBranch(null))
+      }
       const tasksOrTodosNode = tasks.length > 0
         ? h('div', { className: 'dsh-orc-taskBox' },
           h('div', { className: 'dsh-orc-todoHead' },
@@ -5430,7 +5590,9 @@ window.__ModuleLoader__.load({
                     ? h('div', { className: 'dsh-orc-taskSub', 'data-kind': 'blocked' }, t('taskBlockedBy', { id: item.blockedBy }))
                     : null)
             })))
-        : todos.length > 0
+        : timeline !== null
+          ? renderTimelineBox(timeline)
+          : todos.length > 0
           ? (() => {
             const isReviewPhase = !isExecutor && (data.reason === 'review' || data.reason === 'progress' || data.reason === 'tool-failures')
             const todoListEl = h('ul', { className: 'dsh-orc-todoList' },
@@ -5782,6 +5944,41 @@ body[data-ds-dark-theme]{--orc-surface:var(--dsw-alias-bg-layer-1);--orc-surface
 .dsh-orc-todoBox[data-role="planner"] .dsh-orc-todoHeadTitle{color:var(--orc-accent)}
 .dsh-orc-todoBox[data-role="planner"] .dsh-orc-todoItem[data-state="live"]{background:var(--orc-accent-soft)}
 .dsh-orc-todoBox[data-role="planner"] .dsh-orc-todoItem[data-state="live"] .dsh-orc-todoMark{color:var(--orc-accent)}
+.dsh-orc-tlBox{display:flex;flex-direction:column;gap:6px;padding:7px 9px;border-radius:8px;border:1px solid var(--orc-border);background:var(--orc-surface);min-width:0}
+.dsh-orc-tlBox[data-role="planner"]{border-color:var(--orc-accent-line);background:color-mix(in srgb,var(--orc-accent-soft) 18%,var(--orc-surface))}
+.dsh-orc-tlBox[data-role="executor"]{border-color:var(--orc-ok-line);background:color-mix(in srgb,var(--orc-ok-soft) 16%,var(--orc-surface))}
+.dsh-orc-tlHead{display:flex;align-items:center;gap:7px;flex-wrap:wrap;font-size:12px}
+.dsh-orc-tlHeadTitle{font-weight:650;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dsh-orc-tlHeadPct{font-weight:700;font-variant-numeric:tabular-nums}
+.dsh-orc-tlJump{margin-left:auto;border:1px solid var(--orc-accent-line);background:var(--orc-accent-soft);color:var(--orc-accent);border-radius:6px;padding:1px 7px;font-size:11px;font-weight:600;cursor:pointer}
+.dsh-orc-tlBar{display:flex;height:6px;border-radius:999px;overflow:hidden;background:var(--orc-chip);width:100%}
+.dsh-orc-tlSeg{display:block;height:100%}
+.dsh-orc-tlSeg[data-seg="done"]{background:var(--orc-ok)}
+.dsh-orc-tlSeg[data-seg="active"]{background:var(--orc-accent)}
+.dsh-orc-tlSeg[data-seg="blocked"]{background:repeating-linear-gradient(135deg,color-mix(in srgb,var(--orc-warn) 45%,transparent) 0 3px,transparent 3px 6px)}
+.dsh-orc-tlSeg[data-seg="paused"]{background:var(--orc-warn)}
+.dsh-orc-tlSeg[data-seg="pending"]{background:transparent}
+.dsh-orc-tlList,.dsh-orc-tlSub{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px}
+.dsh-orc-tlSub{margin-left:9px;padding-left:10px;border-left:1px solid var(--orc-border)}
+.dsh-orc-tlRow{display:flex;align-items:center;gap:5px;padding:2px 5px;border-radius:5px;font-size:12px;min-width:0}
+.dsh-orc-tlRow[data-kind="group"]{font-weight:650}
+.dsh-orc-tlRow[data-state="active"]{background:var(--orc-accent-soft)}
+.dsh-orc-tlMark{flex:none;width:13px;text-align:center;font-weight:700}
+.dsh-orc-tlRow[data-state="done"] .dsh-orc-tlMark{color:var(--orc-ok)}
+.dsh-orc-tlRow[data-state="active"] .dsh-orc-tlMark{color:var(--orc-accent)}
+.dsh-orc-tlRow[data-state="paused"] .dsh-orc-tlMark,.dsh-orc-tlRow[data-state="blocked"] .dsh-orc-tlMark{color:var(--orc-warn)}
+.dsh-orc-tlId{flex:none;font-family:ui-monospace,Menlo,monospace;font-size:10.5px;color:var(--orc-muted);background:var(--orc-chip);padding:0 4px;border-radius:4px}
+.dsh-orc-tlTitle{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dsh-orc-tlRow[data-state="done"] .dsh-orc-tlTitle{color:var(--orc-muted);text-decoration:line-through}
+.dsh-orc-tlPrio{flex:none;font-size:10px;font-weight:700;padding:0 4px;border-radius:4px;background:var(--orc-chip)}
+.dsh-orc-tlPrio[data-priority="P0"]{color:var(--orc-err);background:var(--orc-err-soft)}
+.dsh-orc-tlPrio[data-priority="P1"]{color:var(--orc-warn);background:var(--orc-warn-soft)}
+.dsh-orc-tlPct{flex:none;font-size:10.5px;color:var(--orc-muted);font-variant-numeric:tabular-nums}
+.dsh-orc-tlTag{flex:none;font-size:10px;padding:0 5px;border-radius:999px;background:var(--orc-chip);color:var(--orc-muted)}
+.dsh-orc-tlTag[data-state="done"]{color:var(--orc-ok);background:var(--orc-ok-soft)}
+.dsh-orc-tlTag[data-state="active"]{color:var(--orc-accent);background:var(--orc-accent-soft)}
+.dsh-orc-tlTag[data-state="paused"],.dsh-orc-tlTag[data-state="blocked"]{color:var(--orc-warn);background:var(--orc-warn-soft)}
+.dsh-orc-tlNote{margin-left:18px;font-size:10.5px;color:var(--orc-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dsh-orc-todoCollapse{border:1px solid var(--orc-border-soft);border-radius:8px;background:var(--orc-surface);min-width:0;overflow:hidden}
 body[data-ds-dark-theme] .dsh-orc-todoCollapse{background:var(--orc-surface-sub)}
 .dsh-orc-todoCollapseBtn{width:100%;display:flex;align-items:center;gap:7px;padding:5px 9px;border:0;background:transparent;cursor:pointer;text-align:left;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;line-height:18px;min-width:0}

@@ -1,6 +1,7 @@
 ### Planner — First pass (no active plan)
-## Planner checklist (todo_write) — REQUIRED before exploration
-- Before calling any exploration/inspection tool (`read` / `grep` / `glob` / `read_image` / `git_inspect` / `web_search` / `web_fetch` / `topic_*` / `session_*`), your **first tool call MUST be `todo_write`** with 3–6 short concrete steps (item 1 `in_progress`). You may batch it first with initial read/search calls. Update as items finish; mark all `completed` before/with `orchestrator_handoff`. Skip only for zero-tool direct answers.
+## Task tracking (Timeline preferred, Todo fallback) — REQUIRED before exploration
+- If Timeline tools (`timeline_tree`, `timeline_tasks`) are available (see `Task tracker` in `<orchestrator-state>`), use ONE shared deliverable tree per goal: before calling any exploration/inspection tool (`read` / `grep` / `glob` / `read_image` / `git_inspect` / `web_search` / `web_fetch` / `topic_*` / `session_*`), call `timeline_tree` (`start` or `select`) and/or `timeline_tasks` with concrete planning/delivery steps (you may batch them first with initial read/search calls). Label each `## Steps` item with `[<leaf-id>]` matching the tree leaves and mark any planning-only leaf `done` before calling `orchestrator_handoff`.
+- Otherwise, if `todo_write` is available, your **first tool call MUST be `todo_write`** with 3–6 short concrete steps (item 1 `in_progress`). Update as items finish; mark all `completed` before/with `orchestrator_handoff`. Skip only for zero-tool direct answers.
 
 Decide:
 - **Direct answer** — nothing to change or run: answer and stop.

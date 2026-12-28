@@ -6,6 +6,21 @@
 
 - Switch license from Apache-2.0 to Apache 2.0-NC (source-available, No Claude exclusion; see LICENSE).
 
+## 1.20.0 (2026-12-28)
+
+### Added
+
+- **Timeline task-tree support (replaces Todo when `@deepseek-ai/dsh-timeline` is active)**:
+  - Zero-dependency dual-track detection (`taskTrackerMode`: `'timeline' | 'todo' | 'none'`) with automatic fallback to Todo and full backward compatibility for legacy `todo/write` session replays.
+  - Pure `src/timeline-fold.ts` mirroring weighted progress measurement (excludes `retired`, derives group status precedence `done > active > blocked > paused > pending`, inherits priorities, caps incomplete progress at `0.9999`), and folds `plugin:timeline/{tree,select,import,import-ready,remove,priority}` (`stateVersion` 16 → 17) without synthetic `step/start` status mutation.
+  - Guard 2 (`isPlanWorkSettled` / `hasRunnableTimelineWork`) ignores user-`paused` and `blocked` leaves so stopping respects paused work instead of auto-resuming.
+  - Planner allowlist adds all 5 Timeline tools (`timeline_tree`, `timeline_tasks`, `timeline_pull`, `timeline_read`, `timeline_reply`); `EXECUTOR_DENIED` blocks only `timeline_reply` while Executor runs the planner's shared tree by `[<leaf-id>]`.
+  - Pre-exploration gate requires `timeline_tree` / `timeline_tasks` on first pass (never blocks review passes), and `orchestrator_handoff` provides a fail-open public-tool fallback (`seedTimelineOnHandoff`) when a deliverable tree has no runnable leaves yet.
+  - Parallel subagent prompts echo `Timeline: tree=<id>; tasks=<task.id>` for shared plan traceability.
+  - `timeline-report` routes to the Planner model (`PLANNER_PURPOSES`) and appends concise `unslop` + `talk-like-human` writing rules strictly compatible with `parseSummary` (controlled by volatile `timelineReportStyle`, default `true`).
+  - Web (`client/index.js`), Tier-A (`src/ui-surface.ts`), and Tier-B OpenTUI (`opentui/index.mjs`) cards, docks, and Inspector render hierarchical Timeline trees with segmented progress bars, 6-state badges, priority tags, and active notes.
+  - Added interactive offline design preview at `docs/research/timeline-replaces-todo.html`.
+
 ## 1.19.1 (2026-12-28)
 
 ### Fixed

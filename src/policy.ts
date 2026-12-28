@@ -27,8 +27,10 @@ export interface PlannerToolContext {
   cdApproved?: string
   /** Extra tool names allowed for this session's planner (workspace → global). */
   extraTools?: ReadonlySet<string>
-  /** When true, planner exploration tools require a todo_write checklist first. */
+  /** When true, planner exploration tools require a todo_write checklist first (legacy alias). */
   requireTodoChecklist?: boolean
+  /** When set, planner exploration tools require either a Timeline tree or a todo_write checklist first. */
+  requireChecklist?: 'todo' | 'timeline'
   /** When true, the decision feature is enabled and properly configured for this session. */
   decisionEnabled?: boolean
 }
@@ -158,9 +160,14 @@ export const PLANNER_ALLOWED: ReadonlyMap<string, PlannerToolCheck | undefined> 
   ['cron_list', undefined],
   ['team_task_list', undefined],
   ['team_task_get', undefined],
-  // Session navigation (read-only) and the planner's own checklist.
+  // Session navigation (read-only) and task checklists (Timeline & Todo).
   ['working_directory', workingDirectory],
   ['todo_write', undefined],
+  ['timeline_tree', undefined],
+  ['timeline_tasks', undefined],
+  ['timeline_pull', undefined],
+  ['timeline_read', undefined],
+  ['timeline_reply', undefined],
   ['present', undefined],
   // Read-only git inspection, planner decision model calls, and the handoff itself.
   ['git_inspect', undefined],
@@ -244,7 +251,11 @@ export function plannerDenialReason(name: string, args?: unknown, context?: Plan
       + 'Read anything (files, git with git_inspect, web, session log, long-term memory), record memory with topic_save / topic_observe, '
       + 'then hand the work to the executor with orchestrator_handoff(plan).'
   }
-  if (context?.requireTodoChecklist === true && PLANNER_EXPLORATION_TOOLS.has(name)) {
+  const requiredChecklist = context?.requireChecklist ?? (context?.requireTodoChecklist === true ? 'todo' : undefined)
+  if (requiredChecklist === 'timeline' && PLANNER_EXPLORATION_TOOLS.has(name)) {
+    return `Timeline task tree required before exploration: call "timeline_tree" (action: "start" or "select") and/or "timeline_tasks" first with concrete planning/delivery steps so the user sees live progress, then retry "${name}" (you may batch "timeline_tree" with your initial read/search calls in one message).`
+  }
+  if (requiredChecklist === 'todo' && PLANNER_EXPLORATION_TOOLS.has(name)) {
     return `Planner checklist required before exploration: call "todo_write" first with 3–6 concrete planning steps (mark item 1 "in_progress") so the user sees live progress, then retry "${name}" (you may batch "todo_write" first with your initial read/search calls in one message).`
   }
   const check = PLANNER_ALLOWED.get(name)
@@ -264,7 +275,13 @@ export function plannerDenialReason(name: string, args?: unknown, context?: Plan
  * executor that could mark the goal complete would sign off its own work
  * without a review.
  */
-export const EXECUTOR_DENIED: readonly string[] = ['ask_user_question', 'create_goal', 'update_goal', 'orchestrator_decide']
+export const EXECUTOR_DENIED: readonly string[] = [
+  'ask_user_question',
+  'create_goal',
+  'update_goal',
+  'orchestrator_decide',
+  'timeline_reply',
+]
 
 /**
  * Why `name` is denied for the executor, or undefined. Pure like
@@ -273,6 +290,10 @@ export const EXECUTOR_DENIED: readonly string[] = ['ask_user_question', 'create_
  */
 export function executorDenialReason(name: string): string | undefined {
   if (!EXECUTOR_DENIED.includes(name)) return undefined
+  if (name === 'timeline_reply') {
+    return '"timeline_reply" is planner-only: saved Timeline replies are visible to the user and cannot be replaced. '
+      + 'Update the affected leaf status/note via "timeline_tasks" if needed, then stop with no tool call and report back to the planner to reply.'
+  }
   return `"${name}" is planner-only: the executor never addresses the user. `
     + 'Stop with no tool call and report the missing information to the planner.'
 }

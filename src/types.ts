@@ -70,6 +70,67 @@ export interface PhaseTodoItem {
   status: 'pending' | 'in_progress' | 'completed'
 }
 
+/** Active task-tracking backend detected at runtime. */
+export type TaskTrackerMode = 'timeline' | 'todo' | 'none'
+
+/** Status values used by `@deepseek-ai/dsh-timeline`. */
+export type TimelineTaskStatus = 'pending' | 'active' | 'paused' | 'blocked' | 'done' | 'retired'
+
+/** Priority levels supported by `@deepseek-ai/dsh-timeline`. */
+export type TimelinePriority = 'P0' | 'P1' | 'P2' | 'P3' | null
+
+/** One measured node in a pre-order flattened Timeline tree snapshot. */
+export interface PhaseTimelineTask {
+  id: string
+  parent: string | null
+  title: string
+  kind: 'group' | 'leaf'
+  status: TimelineTaskStatus
+  /** Weighted progress in `[0, 1]` (incomplete capped at `0.9999`). */
+  progress: number
+  done?: [number, number]
+  weight: number
+  priority?: Exclude<TimelinePriority, null> | null
+  note?: string
+}
+
+/** Compact weighted Timeline snapshot rendered inside cards, docks, and Inspector. */
+export interface PhaseTimelineSnapshot {
+  treeId: string
+  title: string
+  progress: number
+  status: TimelineTaskStatus
+  counts: {
+    done: number
+    active: number
+    pending: number
+    blocked: number
+    paused: number
+    total: number
+  }
+  tasks: PhaseTimelineTask[]
+}
+
+/** Lightweight task entry retained inside `RoleUnitState.timelineTrees`. */
+export interface TimelineTreeTaskSummary {
+  id: string
+  parent: string | null
+  title: string
+  status: TimelineTaskStatus
+  done: [number, number]
+  timeShare: number
+  priority: TimelinePriority
+  note: string
+}
+
+/** Lightweight tree entry retained inside `RoleUnitState.timelineTrees`. */
+export interface TimelineTreeSummary {
+  id: string
+  title: string
+  description: string
+  tasks: TimelineTreeTaskSummary[]
+}
+
 export interface PhaseReply {
   seq: number
   text: string
@@ -152,6 +213,8 @@ export interface PhaseCardSnapshot {
   /** Per-round reasoning summaries captured when an assistant step emits reasoning with no text block. */
   thoughts?: PhaseReply[]
   tasks?: PhaseTaskItem[]
+  /** Measured Timeline snapshot when a Timeline tree is bound to this phase. */
+  timeline?: PhaseTimelineSnapshot
 }
 
 export interface PhaseSealEvent {
@@ -287,6 +350,16 @@ export interface RoleUnitState extends RoleEvent {
   sessionSteps: number
   /** Current plan's todo items preserved across review/done until cleared by a new plan/user reset. */
   sessionTodos: PhaseTodoItem[]
+  /** Lightweight summaries of Timeline trees observed in this session (capped at 16). */
+  timelineTrees: Record<string, TimelineTreeSummary>
+  /** Session-wide active Timeline tree ID (persists across user turns). */
+  timelineActiveTreeId: string | null
+  /** Timeline tree ID bound to the current orchestrator plan/round (reset on user/activate/off). */
+  timelinePlanTreeId: string | null
+  /** Pending staged import awaiting `plugin:timeline/import-ready` (host-only). */
+  timelinePreparedImport?: { callId: string, tree: TimelineTreeSummary } | null
+  /** Measured snapshot of `timelinePlanTreeId`, or `null` when unbound. */
+  timeline: PhaseTimelineSnapshot | null
   /** Live turn running flag between `turn/start` and `turn/end`. */
   running: boolean
   /**
@@ -329,7 +402,7 @@ export interface PhaseLogEntry {
  * (`bashCallIds`, `lastStepText`). This is what crosses the wire and what the
  * conversation dock reads, so every dock field must be present here.
  */
-export type OrchestratorView = Omit<RoleUnitState, 'bashCallIds' | 'lastStepText' | 'lastStepAsked'>
+export type OrchestratorView = Omit<RoleUnitState, 'bashCallIds' | 'lastStepText' | 'lastStepAsked' | 'timelinePreparedImport'>
 
 /**
  * The client projection table entry. Without this declaration the registration

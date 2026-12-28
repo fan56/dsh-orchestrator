@@ -116,7 +116,7 @@ export function sanitizeSubagentName(taskId: string): string {
 }
 
 /** Build a self-contained prompt for an isolated `spawn` subagent worker. */
-export function buildWorkerPrompt(task: PlanTaskSpec, planGoal: string, cwd: string): string {
+export function buildWorkerPrompt(task: PlanTaskSpec, planGoal: string, cwd: string, timelineTreeId?: string | null): string {
   const writesLine = task.writes.length === 0
     ? 'READ-ONLY (writes: [] — do NOT create, edit, or delete any files)'
     : task.writes.join(', ')
@@ -125,6 +125,9 @@ export function buildWorkerPrompt(task: PlanTaskSpec, planGoal: string, cwd: str
     `Working directory: ${cwd}`,
     `Allowed write scope: ${writesLine}`,
   ]
+  if (timelineTreeId != null && timelineTreeId !== '') {
+    lines.push(`Timeline: tree=${timelineTreeId}; tasks=${task.id}`)
+  }
   if (planGoal.trim() !== '') {
     lines.push('', 'Plan goal context:', planGoal.trim())
   }
@@ -157,6 +160,8 @@ export interface RunParallelTasksOptions {
   failedInline?: readonly { id: string, error: string }[]
   planGoal: string
   cwd: string
+  /** Bound parent Timeline tree ID echoed into worker prompts for shared plan traceability. */
+  timelineTreeId?: string | null
   executorOptions?: AgentOptions
   maxParallelTasks: number
   taskTimeoutMs: number
@@ -481,6 +486,7 @@ export async function runParallelTasks(options: RunParallelTasksOptions): Promis
     tasks,
     planGoal,
     cwd,
+    timelineTreeId,
     executorOptions,
     maxParallelTasks,
     taskTimeoutMs,
@@ -735,7 +741,7 @@ export async function runParallelTasks(options: RunParallelTasksOptions): Promis
             delivery: 'caller',
             label: `${candidate.id}: ${candidate.title}`,
             name: sanitizeSubagentName(candidate.id),
-            prompt: [{ type: 'text', text: buildWorkerPrompt(candidate, planGoal, cwd) }],
+            prompt: [{ type: 'text', text: buildWorkerPrompt(candidate, planGoal, cwd, timelineTreeId) }],
             parent: parentAgent,
             signal: startController.signal,
             ...(executorOptions === undefined ? {} : { agentOptions: executorOptions }),

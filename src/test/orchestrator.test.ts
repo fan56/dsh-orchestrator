@@ -2996,7 +2996,7 @@ test('the tool-catalog source turns a scoped PTC view ([run_code]) into ptc-degr
     assert.equal(res.result.ok, true)
     assert.equal(res.result.value?.source, 'ptc-degraded')
     assert.equal(res.result.value?.reason, 'ptc')
-    assert.equal(res.result.value?.tools.length, 75)
+    assert.equal(res.result.value?.tools.length, 80)
   } finally {
     await env.fiber.dispose()
   }

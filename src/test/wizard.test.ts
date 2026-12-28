@@ -194,7 +194,7 @@ test('interrupted executor leaves a hint; executor notes render outside <plan> w
   // The executor never asks the user: missing information goes back to the
   // planner through the final report (dialogue-boundary rule 5).
   assert.match(sys, /ask_user_question/)
-  assert.match(sys, /report the missing information/)
+  assert.match(sys, /report to the planner/)
   const e = executorStateNotice(NOTICES.handoff, '# P', 'fix the test', false)
   assert.match(e, /<\/plan>\n\n## Review notes from the planner\n<review_notes>\nfix the test\n<\/review_notes>/)
   assert.doesNotMatch(executorStateNotice(NOTICES.handoff, '# P', null, false), /review_notes/)
@@ -222,11 +222,11 @@ test('the same model+effort pair on both roles is rejected (nothing to orchestra
 
 test('planner prompt requires todo_write before exploration and tail notices reinforce it', () => {
   const sys = staticOrchestratorPrompt()
-  const checklistIdx = sys.indexOf('## Planner checklist (todo_write) — REQUIRED before exploration')
+  const checklistIdx = sys.indexOf('## Task tracking (Timeline preferred, Todo fallback) — REQUIRED before exploration')
   const decideIdx = sys.indexOf('Decide:\n- **Direct answer**')
   assert.ok(checklistIdx > -1, 'mandatory checklist heading must exist')
   assert.ok(decideIdx > checklistIdx, 'checklist section must appear before Decide:')
-  assert.match(sys, /emit your planning checklist with `todo_write` first, then structure \(`ls-files`\)/)
+  assert.match(sys, /emit your planning tree \(`timeline_tree`\/`timeline_tasks`\) or checklist \(`todo_write`\) first, then structure \(`ls-files`\)/)
   const first = plannerStateNotice({ plan: null, reviewRound: 0, maxReviewRounds: 2, interrupted: false, planTruncated: false })
   assert.match(first, /call `todo_write` FIRST before any exploration tool/)
   const review = plannerStateNotice({ plan: '# P', reviewRound: 1, maxReviewRounds: 2, interrupted: false, planTruncated: false })
