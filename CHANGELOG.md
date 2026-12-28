@@ -6,6 +6,19 @@
 
 - Switch license from Apache-2.0 to Apache 2.0-NC (source-available, No Claude exclusion; see LICENSE).
 
+## 1.20.1 (2026-12-28)
+
+### Fixed
+
+- Fixed `ReferenceError: ctx is not defined` inside `OrchestratorPhaseCard`'s `renderTimelineBox` (`client/index.js`), which crashed and hid Planner/Executor phase cards in Web/Desktop as soon as a Timeline tree was created (`pluginCtx` is now used with a safe `get('sidebarRight')` lookup).
+- Included `card.timeline !== null` in `hasPhaseWork` so Timeline-only phases are never dropped.
+
+### Added
+
+- Prominent Timeline enable/status banner at the top of the shared Orchestrator settings UI (`RowConfigPage` in Plugins → Orchestrator → Settings and the left-sidebar `OrchestratorPanel`), detecting live host Timeline availability (`timeline_tree` in the tool catalog or `timeline` right-sidebar tab) and showing Web/Desktop, TUI, and `Auto-open sidebar` tips.
+- Prominent GitHub `> [!IMPORTANT]` Timeline activation guides and Highlight bullets in `README.md` and `README.zh-CN.md`.
+- Added offline preview HTML at `docs/research/timeline-enable-notice-preview.html`.
+
 ## 1.20.0 (2026-12-28)
 
 ### Added

@@ -217,6 +217,22 @@ window.__ModuleLoader__.load({
         timelineReportStyleTitle: 'Timeline 报告去 AI 味语言优化',
         timelineReportStyleHintOn: '开：timeline-report 路由到 Planner，并附加精炼的 unslop / 说人话单行 JSON 约束。',
         timelineReportStyleHintOff: '关：仅使用 dsh-timeline 自带的报告提示词。',
+        timelineNoticeOffTitle: '⚠ 想用 Timeline 任务树替代旧版 Todo？需先在宿主手动开启',
+        timelineNoticeOffPill: '当前：旧版 Todo 模式',
+        timelineNoticeOffDesc: '官方实验性插件 @deepseek-ai/dsh-timeline 默认关闭。dsh-orchestrator 不会替你强开，避免无提示改变已有 Todo 工作流。开启后自动切换为 Timeline 任务树（Web / dsh-opentui / dsh-tui-pi 卡片内嵌进度树、Dock 与 Inspector 同步支持）。',
+        timelineNoticeOffFoot: '无需修改 Orchestrator 配置，自动生效；关闭 Timeline 后自动回退为 Todo。若不想让右侧栏自动弹出，可在 Plugins → Timeline → Settings 关闭 Auto-open sidebar。',
+        timelineNoticeOnTitle: '✓ 已检测到宿主开启 Timeline · 正在使用 Timeline 任务树模式',
+        timelineNoticeOnPill: '当前：Timeline 已激活',
+        timelineNoticeOnDesc: 'Planner 与 Executor 已共享 Timeline 任务树（替代旧版 todo_write），Web、dsh-opentui、dsh-tui-pi 均会在阶段卡片内嵌渲染树状进度。',
+        timelineNoticeOnFoot: '默认 dsh-timeline 会屏蔽 todo_write（allowTodo: false），无需重复维护两套清单。',
+        timelineNoticePathWebLabel: 'Web / Desktop：',
+        timelineNoticePathWebSteps: 'Plugins → More → Timeline → 开启',
+        timelineNoticePathTuiLabel: 'TUI（opentui / tui-pi）：',
+        timelineNoticePathTuiSteps: '/plugins → 启用 Timeline',
+        timelineNoticePathSidebarLabel: '不想自动弹右侧栏：',
+        timelineNoticePathSidebarSteps: 'Plugins → Timeline → Settings → 关闭 Auto-open sidebar',
+        timelineNoticePathFallbackLabel: '想回退到 Todo：',
+        timelineNoticePathFallbackSteps: 'Plugins → Timeline → 关闭',
         noWorkspaces: '还没有已注册的工作区：先在左侧添加工作区，或先在全局作用域配置。',
         workspaceOnlyHint: '这一层只写与全局不同的值；改回与全局一致会自动继承全局。',
         workspaceFallback: '（工作区）',
@@ -575,6 +591,22 @@ window.__ModuleLoader__.load({
         timelineReportStyleTitle: 'Optimize Timeline report style',
         timelineReportStyleHintOn: 'On: route timeline-report to Planner with concise unslop / plain-language single-line JSON rules.',
         timelineReportStyleHintOff: 'Off: use only dsh-timeline\'s built-in report prompt.',
+        timelineNoticeOffTitle: '⚠ Want Timeline task trees instead of Todo? Enable Timeline in the host first',
+        timelineNoticeOffPill: 'Current: Legacy Todo',
+        timelineNoticeOffDesc: 'The official experimental plugin @deepseek-ai/dsh-timeline is OFF by default. dsh-orchestrator does not force-enable it so existing Todo workflows are never altered silently. Once enabled, Timeline mode activates automatically across Web, dsh-opentui, and dsh-tui-pi.',
+        timelineNoticeOffFoot: 'No Orchestrator config change required; turning Timeline off falls back to Todo. To stop the right sidebar from auto-opening, turn off Auto-open sidebar under Plugins → Timeline → Settings.',
+        timelineNoticeOnTitle: '✓ Host Timeline detected · Timeline task tree mode is active',
+        timelineNoticeOnPill: 'Current: Timeline Active',
+        timelineNoticeOnDesc: 'Planner and Executor now share Timeline task trees instead of todo_write, embedded directly inside Web, dsh-opentui, and dsh-tui-pi phase cards.',
+        timelineNoticeOnFoot: 'dsh-timeline hides todo_write by default (allowTodo: false), so you never maintain two checklists.',
+        timelineNoticePathWebLabel: 'Web / Desktop:',
+        timelineNoticePathWebSteps: 'Plugins → More → Timeline → Enable',
+        timelineNoticePathTuiLabel: 'TUI (opentui / tui-pi):',
+        timelineNoticePathTuiSteps: '/plugins → Enable Timeline',
+        timelineNoticePathSidebarLabel: 'Stop auto-open sidebar:',
+        timelineNoticePathSidebarSteps: 'Plugins → Timeline → Settings → Auto-open sidebar off',
+        timelineNoticePathFallbackLabel: 'Fall back to Todo:',
+        timelineNoticePathFallbackSteps: 'Plugins → Timeline → Disable',
         noWorkspaces: 'No workspace is registered yet: add one in the sidebar first, or configure the global scope.',
         workspaceOnlyHint: 'This layer stores only values that differ from the global one; matching the global value inherits it again.',
         workspaceFallback: '(workspace)',
@@ -880,6 +912,32 @@ window.__ModuleLoader__.load({
     /** Whether `timeline-report` appends concise unslop/plain-language rules (schema default: on). */
     function timelineReportStyleOf(values) {
       return !(values !== null && typeof values === 'object' && values.timelineReportStyle === false)
+    }
+
+    /**
+     * Detect whether the host currently has `@deepseek-ai/dsh-timeline` enabled
+     * from the fetched tool catalog (authoritative) or the right-sidebar tabs
+     * registry (fallback while the catalog RPC is in flight).
+     */
+    function hostTimelineStateOf(toolCatalogReply, host) {
+      if (toolCatalogReply && Array.isArray(toolCatalogReply.tools)) {
+        const hasTool = toolCatalogReply.tools.some(
+          item => item && typeof item === 'object' && item.name === 'timeline_tree',
+        )
+        if (hasTool) return 'on'
+        return 'off'
+      }
+      try {
+        const tabs = host && typeof host.get === 'function' ? host.get('sidebarRightTabs') : undefined
+        if (tabs) {
+          if (typeof tabs.get === 'function' && tabs.get('timeline')) return 'on'
+          if (typeof tabs.list === 'function') {
+            const list = tabs.list()
+            if (Array.isArray(list) && list.some(item => item && item.id === 'timeline')) return 'on'
+          }
+        }
+      } catch { /* best-effort */ }
+      return 'unknown'
     }
 
     /** The saved per-workspace overrides, tolerant of a missing or invalid map. */
@@ -3907,17 +3965,39 @@ window.__ModuleLoader__.load({
       // the row-path rules (no overflow, 960 cap) cannot reach it. Row path:
       // this element IS the root (token scope + 960 cap, scrolling stays with
       // the host's .pageBody).
+      const tlState = hostTimelineStateOf(toolCatalog.reply, pluginCtx)
+      const tlIsOn = tlState === 'on'
+      const tlBanner = h('div', {
+        className: `dsh-orc-cfg__tl-banner${tlIsOn ? ' dsh-orc-cfg__tl-banner--on' : ''}`,
+        'data-role': 'timeline-notice',
+        'data-timeline-state': tlState,
+        role: 'note',
+      },
+        h('div', { className: 'dsh-orc-cfg__tl-head' },
+          h('span', { className: 'dsh-orc-cfg__tl-title' }, t(tlIsOn ? 'timelineNoticeOnTitle' : 'timelineNoticeOffTitle')),
+          h('span', { className: 'dsh-orc-cfg__tl-pill' }, t(tlIsOn ? 'timelineNoticeOnPill' : 'timelineNoticeOffPill')),
+        ),
+        h('p', { className: 'dsh-orc-cfg__tl-desc' }, t(tlIsOn ? 'timelineNoticeOnDesc' : 'timelineNoticeOffDesc')),
+        h('div', { className: 'dsh-orc-cfg__tl-paths' },
+          h('div', { className: 'dsh-orc-cfg__tl-path' },
+            h('span', { className: 'dsh-orc-cfg__tl-path-label' }, t(tlIsOn ? 'timelineNoticePathSidebarLabel' : 'timelineNoticePathWebLabel')),
+            h('code', { className: 'dsh-orc-cfg__tl-kbd' }, t(tlIsOn ? 'timelineNoticePathSidebarSteps' : 'timelineNoticePathWebSteps')),
+          ),
+          h('div', { className: 'dsh-orc-cfg__tl-path' },
+            h('span', { className: 'dsh-orc-cfg__tl-path-label' }, t(tlIsOn ? 'timelineNoticePathFallbackLabel' : 'timelineNoticePathTuiLabel')),
+            h('code', { className: 'dsh-orc-cfg__tl-kbd' }, t(tlIsOn ? 'timelineNoticePathFallbackSteps' : 'timelineNoticePathTuiSteps')),
+          ),
+        ),
+        h('p', { className: 'dsh-orc-cfg__tl-foot' }, t(tlIsOn ? 'timelineNoticeOnFoot' : 'timelineNoticeOffFoot')),
+      )
+
       return h('div', {
         className: layout === 'panel' ? 'dsh-orc-cfg__body' : 'dsh-orc-cfg dsh-orc-cfg--row dsh-orc-cfg__body',
         'data-orchestrator-config': '',
       },
         // Persistent area of the page, top to bottom (03-ia-design-spec-v2
-        // §2.3): read-only hint (once, not per tab) → scope warning → scope
-        // bar → tab bar → the four tabpanels → footer. Global-only settings
-        // (quota switch, the whole Decision tab) grey out under a workspace
-        // scope; the sticky localStorage scope makes that look like a
-        // breakage, so the page opens with a visible warning and a one-click
-        // way back.
+        // §2.3): read-only hint (once, not per tab) → scope warning → Timeline
+        // enable notice → scope bar → tab bar → the four tabpanels → footer.
         !writable ? h('p', { style: S.hint }, t('readOnly')) : null,
         scopedPath !== null
           ? h('p', { style: S.warn, 'data-role': 'scope-warning' },
@@ -3931,6 +4011,7 @@ window.__ModuleLoader__.load({
             }, t('scopeBack')),
           )
           : null,
+        tlBanner,
         scopeBar,
         h('div', { className: 'dsh-orc-cfg__bar', style: S.tabRow, 'data-version-row': '', ref: barRef },
           h('div', { style: S.scopeGroup, 'data-tab-bar': '', role: 'tablist', 'aria-label': t('tabsLabel') },
@@ -4812,7 +4893,7 @@ window.__ModuleLoader__.load({
     /** Tool / ask / todo / reply activity of a closed card: what still deserves its own row. */
     function hasPhaseWork(data) {
       const card = cardOf(data && data.closedCard)
-      if (card && (card.latestTool !== null || card.asks.length > 0 || card.todos.length > 0 || card.tasks.length > 0 || card.replies.length > 0)) return true
+      if (card && (card.latestTool !== null || card.asks.length > 0 || card.todos.length > 0 || card.tasks.length > 0 || card.timeline !== null || card.replies.length > 0)) return true
       const phase = phaseOf(data)
       if (phase && (phase.toolCalls > 0 || phase.toolFailures > 0 || phase.reasoningBlocks > 0)) return true
       if (Number.isInteger(data && data.phaseSteps) && data.phaseSteps > 0) return true
@@ -5511,9 +5592,11 @@ window.__ModuleLoader__.load({
         const extras = []
         if (tl.counts.paused > 0) extras.push(t('timelinePausedCount', { count: String(tl.counts.paused) }))
         if (tl.counts.blocked > 0) extras.push(t('timelineBlockedCount', { count: String(tl.counts.blocked) }))
+        const sr = pluginCtx
+          ? (typeof pluginCtx.get === 'function' ? pluginCtx.get('sidebarRight') : pluginCtx.sidebarRight)
+          : null
         const openSidebar = () => {
           try {
-            const sr = ctx && ctx.sidebarRight
             const sid = props && props.sessionId ? props.sessionId : undefined
             if (sr && typeof sr.openTabIn === 'function' && sid) sr.openTabIn(sid, 'timeline')
           } catch { /* optional sidebar */ }
@@ -5524,7 +5607,7 @@ window.__ModuleLoader__.load({
             h('span', { className: 'dsh-orc-tlHeadPct' }, `${Math.round(tl.progress * 100)}%`),
             h('span', { className: 'dsh-orc-todoProgress' },
               `${tl.counts.done}/${tl.counts.total}${extras.length > 0 ? ` · ${extras.join(' · ')}` : ''}`),
-            ctx && ctx.sidebarRight
+            sr && typeof sr.openTabIn === 'function'
               ? h('button', { type: 'button', className: 'dsh-orc-tlJump', onClick: openSidebar }, t('timelineOpenSidebar'))
               : null),
           h('div', { className: 'dsh-orc-tlBar', role: 'progressbar', 'aria-valuenow': Math.round(tl.progress * 100), 'aria-valuemin': 0, 'aria-valuemax': 100 },
@@ -6243,6 +6326,49 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
      * the panel so it cannot touch host-owned DOM.
      */
     const PANEL_CSS = `
+      .dsh-orc-cfg__tl-banner {
+        border-radius: 10px;
+        padding: 14px 16px;
+        display: grid;
+        gap: 10px;
+        border: 1px solid color-mix(in srgb, var(--orc-cfg-warn, #d97706) 55%, var(--orc-cfg-line, var(--dsw-alias-border-l2)));
+        border-left: 4px solid var(--orc-cfg-warn, #d97706);
+        background: color-mix(in srgb, var(--orc-cfg-warn, #f59e0b) 10%, var(--orc-cfg-surface, var(--dsw-alias-bg-base)));
+      }
+      .dsh-orc-cfg__tl-banner--on {
+        border-color: color-mix(in srgb, var(--orc-cfg-ok, #10b981) 50%, var(--orc-cfg-line, var(--dsw-alias-border-l2)));
+        border-left-color: var(--orc-cfg-ok, #10b981);
+        background: color-mix(in srgb, var(--orc-cfg-ok, #10b981) 10%, var(--orc-cfg-surface, var(--dsw-alias-bg-base)));
+      }
+      .dsh-orc-cfg__tl-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+      .dsh-orc-cfg__tl-title { font-size: 13.5px; font-weight: 700; color: var(--orc-cfg-warn, #b45309); }
+      .dsh-orc-cfg__tl-banner--on .dsh-orc-cfg__tl-title { color: var(--orc-cfg-ok, #047857); }
+      .dsh-orc-cfg__tl-pill {
+        font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; white-space: nowrap;
+        background: color-mix(in srgb, var(--orc-cfg-warn, #f59e0b) 18%, transparent);
+        color: var(--orc-cfg-warn, #92400e);
+      }
+      .dsh-orc-cfg__tl-banner--on .dsh-orc-cfg__tl-pill {
+        background: color-mix(in srgb, var(--orc-cfg-ok, #10b981) 18%, transparent);
+        color: var(--orc-cfg-ok, #065f46);
+      }
+      .dsh-orc-cfg__tl-desc { margin: 0; font-size: 12.5px; line-height: 1.5; color: var(--orc-cfg-ink, var(--dsw-alias-label-primary)); }
+      .dsh-orc-cfg__tl-paths { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px; }
+      .dsh-orc-cfg__tl-path {
+        display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 7px 10px; border-radius: 8px;
+        background: color-mix(in srgb, var(--orc-cfg-surface, var(--dsw-alias-bg-base)) 80%, transparent);
+        border: 1px solid color-mix(in srgb, var(--orc-cfg-line, var(--dsw-alias-border-l2)) 80%, transparent);
+        font-size: 12px;
+      }
+      .dsh-orc-cfg__tl-path-label { font-size: 11px; font-weight: 600; color: var(--orc-cfg-ink-2, var(--dsw-alias-label-secondary)); white-space: nowrap; }
+      .dsh-orc-cfg__tl-kbd {
+        font-family: var(--orc-cfg-font-mono, var(--dsw-alias-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace));
+        font-size: 11.5px; padding: 1px 6px; border-radius: 5px;
+        background: var(--orc-cfg-surface, var(--dsw-alias-bg-base));
+        border: 1px solid var(--orc-cfg-line, var(--dsw-alias-border-l2));
+        color: var(--orc-cfg-ink, var(--dsw-alias-label-primary));
+      }
+      .dsh-orc-cfg__tl-foot { margin: 0; font-size: 12px; line-height: 1.45; color: var(--orc-cfg-ink-2, var(--dsw-alias-label-secondary)); }
 .dsh-orc-cfg{
   --orc-cfg-bg:#F4F6F8; --orc-cfg-surface:#FFFFFF; --orc-cfg-surface-2:#EAEFF3;
   --orc-cfg-ink:#14212B; --orc-cfg-ink-2:#3E4E5B; --orc-cfg-ink-3:#566673;
@@ -7710,7 +7836,7 @@ body[data-ds-dark-theme] .dsh-orc-cfg{
       inject: ['slots', 'locale', 'remote', 'remote:models', 'remote:session', 'uiConversation'],
       apply,
       __test: {
-        NS, ROW_KEY, BUNDLE_KEY, VIRTUAL, ROLE_RECORD, PHASE_RECORD, LIMITS, DOCK_CSS, TOGGLE_CSS, PANEL_CSS, dictionaries, normalize, showInSidebarOf, sidebarVisibleFromForm, combosOf, routeText, sameRoute, routeReady, routeTouched, validate, errorsToFields, diffOps, planSteps, stepChips, stripMarkdownLine, cardOf, mutePhaseReplies, isTranscriptMutation, modelLabel, REASON_KEYS, clockOf, plannerTimelineDefinition, executorTimelineDefinition, finalTimelineDefinition, offTimelineDefinition, OffBoundaryCard, statusKeyOf, OrchestratorPhaseCard, FinalReplyCard, CardMarkdown, cardCopyText, copyToClipboard, CardActions,
+        NS, ROW_KEY, BUNDLE_KEY, VIRTUAL, ROLE_RECORD, PHASE_RECORD, LIMITS, DOCK_CSS, TOGGLE_CSS, PANEL_CSS, dictionaries, normalize, showInSidebarOf, sidebarVisibleFromForm, hostTimelineStateOf, combosOf, routeText, sameRoute, routeReady, routeTouched, validate, errorsToFields, diffOps, planSteps, stepChips, stripMarkdownLine, cardOf, mutePhaseReplies, isTranscriptMutation, modelLabel, REASON_KEYS, clockOf, plannerTimelineDefinition, executorTimelineDefinition, finalTimelineDefinition, offTimelineDefinition, OffBoundaryCard, statusKeyOf, OrchestratorPhaseCard, FinalReplyCard, CardMarkdown, cardCopyText, copyToClipboard, CardActions,
         flowKindOf, reasoningTextOf, liveThinkTextOf, responseTextOf, liveResponseTextOf, sameReplyPreview, THINK_SPAN_BOUNDARY_KINDS,
         inspectorStore, OrchestratorInspector, phaseLogOf, inspectorReplyCountOf,
         CARD_FOLD_KEY, CARD_FOLD_KEYS, cardFoldStore,

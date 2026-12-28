@@ -1,0 +1,803 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>dsh-orchestrator · Timeline 启用提醒预览</title>
+  <style>
+    :root {
+      --bg: #f6f7f9;
+      --surface: #ffffff;
+      --surface-2: #f9fafb;
+      --ink: #111827;
+      --ink-2: #4b5563;
+      --ink-3: #6b7280;
+      --line: #e5e7eb;
+      --accent: #2563eb;
+      --accent-soft: #eff6ff;
+      --amber: #b45309;
+      --amber-border: #d97706;
+      --amber-bg: #fffbeb;
+      --amber-pill-bg: #fef3c7;
+      --amber-pill-ink: #92400e;
+      --ok: #047857;
+      --ok-border: #10b981;
+      --ok-bg: #ecfdf5;
+      --ok-pill-bg: #d1fae5;
+      --ok-pill-ink: #065f46;
+      --gh-imp: #8250df;
+      --gh-imp-bg: rgba(130, 80, 223, 0.06);
+      --gh-bg: #ffffff;
+      --gh-line: #d0d7de;
+      --gh-code: #f6f8fa;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    }
+
+    html[data-theme="dark"] {
+      --bg: #0f1117;
+      --surface: #161922;
+      --surface-2: #1c202b;
+      --ink: #f3f4f6;
+      --ink-2: #b4bccb;
+      --ink-3: #8a94a6;
+      --line: #2a3140;
+      --accent: #60a5fa;
+      --accent-soft: rgba(96, 165, 250, 0.14);
+      --amber: #fbbf24;
+      --amber-border: #f59e0b;
+      --amber-bg: rgba(245, 158, 11, 0.12);
+      --amber-pill-bg: rgba(245, 158, 11, 0.22);
+      --amber-pill-ink: #fcd34d;
+      --ok: #34d399;
+      --ok-border: #10b981;
+      --ok-bg: rgba(16, 185, 129, 0.12);
+      --ok-pill-bg: rgba(16, 185, 129, 0.22);
+      --ok-pill-ink: #6ee7b7;
+      --gh-imp: #a371f7;
+      --gh-imp-bg: rgba(163, 113, 247, 0.12);
+      --gh-bg: #0d1117;
+      --gh-line: #30363d;
+      --gh-code: #161b22;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 24px;
+      background: color-mix(in srgb, var(--surface) 92%, transparent);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--line);
+    }
+    .topbar-title {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 600;
+      font-size: 14px;
+    }
+    .topbar-tag {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+    .seg {
+      display: inline-flex;
+      padding: 2px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--surface-2);
+    }
+    .seg button {
+      appearance: none;
+      border: 0;
+      background: transparent;
+      color: var(--ink-2);
+      font: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      padding: 5px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.15s, color 0.15s;
+    }
+    .seg button.active {
+      background: var(--surface);
+      color: var(--ink);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    }
+
+    main {
+      max-width: 980px;
+      margin: 0 auto;
+      padding: 28px 20px 64px;
+      display: grid;
+      gap: 28px;
+    }
+    .section-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 10px;
+    }
+    .section-head h2 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+    }
+    .section-head code {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--ink-3);
+      background: var(--surface);
+      border: 1px solid var(--line);
+      padding: 2px 7px;
+      border-radius: 6px;
+    }
+
+    /* ---------- Section A: Plugin settings shell replica ---------- */
+    .orc-shell {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      overflow: hidden;
+      box-shadow: 0 6px 24px rgba(0, 0, 0, 0.04);
+    }
+    .orc-shell-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 20px;
+      border-bottom: 1px solid var(--line);
+      background: var(--surface-2);
+    }
+    .orc-brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 650;
+      font-size: 14px;
+    }
+    .orc-dot {
+      width: 24px;
+      height: 24px;
+      border-radius: 7px;
+      background: linear-gradient(135deg, #2563eb, #7c3aed);
+      color: #fff;
+      display: grid;
+      place-items: center;
+      font-size: 13px;
+      font-weight: 700;
+    }
+    .orc-ver {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--ink-3);
+      padding: 2px 7px;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+    }
+    .orc-tabs {
+      display: flex;
+      gap: 2px;
+      padding: 0 20px;
+      border-bottom: 1px solid var(--line);
+      background: var(--surface);
+      overflow-x: auto;
+    }
+    .orc-tab {
+      padding: 10px 14px;
+      font-size: 13px;
+      color: var(--ink-2);
+      border-bottom: 2px solid transparent;
+      white-space: nowrap;
+    }
+    .orc-tab.active {
+      color: var(--accent);
+      font-weight: 600;
+      border-bottom-color: var(--accent);
+    }
+    .orc-body {
+      padding: 18px 20px 22px;
+      display: grid;
+      gap: 14px;
+    }
+
+    /* Prominent Timeline Notice Banner */
+    .tl-banner {
+      border-radius: 10px;
+      padding: 14px 16px;
+      display: grid;
+      gap: 10px;
+      border: 1px solid var(--amber-border);
+      border-left: 4px solid var(--amber-border);
+      background: var(--amber-bg);
+    }
+    .tl-banner.on {
+      border-color: var(--ok-border);
+      border-left-color: var(--ok-border);
+      background: var(--ok-bg);
+    }
+    .tl-banner-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      justify-content: space-between;
+    }
+    .tl-banner-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--amber);
+    }
+    .tl-banner.on .tl-banner-title {
+      color: var(--ok);
+    }
+    .tl-pill {
+      font-size: 11px;
+      font-weight: 650;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--amber-pill-bg);
+      color: var(--amber-pill-ink);
+      white-space: nowrap;
+    }
+    .tl-banner.on .tl-pill {
+      background: var(--ok-pill-bg);
+      color: var(--ok-pill-ink);
+    }
+    .tl-banner-desc {
+      margin: 0;
+      font-size: 13px;
+      color: var(--ink);
+    }
+    .tl-paths {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 8px;
+    }
+    .tl-path {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: color-mix(in srgb, var(--surface) 82%, transparent);
+      border: 1px solid color-mix(in srgb, var(--amber-border) 35%, var(--line));
+      font-size: 12.5px;
+    }
+    .tl-banner.on .tl-path {
+      border-color: color-mix(in srgb, var(--ok-border) 35%, var(--line));
+    }
+    .tl-path-label {
+      font-size: 11px;
+      font-weight: 650;
+      color: var(--ink-2);
+      white-space: nowrap;
+    }
+    .tl-kbd {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      color: var(--ink);
+      white-space: nowrap;
+    }
+    .tl-banner-foot {
+      margin: 0;
+      font-size: 12px;
+      color: var(--ink-2);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px 14px;
+      align-items: center;
+    }
+    .tl-banner-foot code {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      background: color-mix(in srgb, var(--surface) 75%, transparent);
+      padding: 1px 5px;
+      border-radius: 4px;
+      border: 1px solid var(--line);
+    }
+
+    /* Settings section replica */
+    .orc-card {
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 14px 16px;
+      display: grid;
+      gap: 12px;
+      background: var(--surface-2);
+    }
+    .switch-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+    }
+    .switch-row input[type="checkbox"] {
+      margin-top: 3px;
+      width: 15px;
+      height: 15px;
+      accent-color: var(--accent);
+    }
+    .switch-label {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+    .switch-hint {
+      margin: 2px 0 0;
+      font-size: 12px;
+      color: var(--ink-3);
+    }
+
+    /* ---------- Section B: GitHub README preview ---------- */
+    .gh-card {
+      background: var(--gh-bg);
+      border: 1px solid var(--gh-line);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+    .gh-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 16px;
+      background: var(--gh-code);
+      border-bottom: 1px solid var(--gh-line);
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--ink-2);
+    }
+    .gh-body {
+      padding: 22px 28px 26px;
+      font-size: 14px;
+      line-height: 1.6;
+    }
+    .gh-body h3 {
+      margin: 18px 0 10px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--gh-line);
+      font-size: 18px;
+      font-weight: 650;
+    }
+    .gh-body h3:first-child { margin-top: 0; }
+    .gh-body ul {
+      margin: 0 0 12px;
+      padding-left: 20px;
+    }
+    .gh-body li { margin: 5px 0; }
+    .gh-pre {
+      margin: 8px 0 14px;
+      padding: 12px 14px;
+      border-radius: 8px;
+      background: var(--gh-code);
+      border: 1px solid var(--gh-line);
+      font-family: var(--mono);
+      font-size: 12.5px;
+      overflow-x: auto;
+    }
+    .gh-alert {
+      margin: 14px 0 16px;
+      padding: 12px 16px;
+      border-left: 4px solid var(--gh-imp);
+      background: var(--gh-imp-bg);
+      border-radius: 0 8px 8px 0;
+    }
+    .gh-alert-title {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 13.5px;
+      font-weight: 650;
+      color: var(--gh-imp);
+      margin-bottom: 6px;
+    }
+    .gh-alert p {
+      margin: 6px 0;
+      font-size: 13.5px;
+    }
+    .gh-table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 10px 0 6px;
+      font-size: 13px;
+    }
+    .gh-table th, .gh-table td {
+      border: 1px solid var(--gh-line);
+      padding: 7px 11px;
+      text-align: left;
+    }
+    .gh-table th {
+      background: var(--gh-code);
+      font-weight: 600;
+    }
+    .gh-body code {
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 1px 5px;
+      border-radius: 5px;
+      background: var(--gh-code);
+      border: 1px solid color-mix(in srgb, var(--gh-line) 70%, transparent);
+    }
+    details.raw-md {
+      margin-top: 16px;
+      border-top: 1px solid var(--gh-line);
+      padding-top: 12px;
+    }
+    details.raw-md summary {
+      cursor: pointer;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--accent);
+      user-select: none;
+    }
+    details.raw-md pre {
+      margin: 10px 0 0;
+      padding: 12px 14px;
+      border-radius: 8px;
+      background: var(--gh-code);
+      border: 1px solid var(--gh-line);
+      font-family: var(--mono);
+      font-size: 12px;
+      line-height: 1.5;
+      overflow-x: auto;
+      white-space: pre-wrap;
+    }
+
+    @media (max-width: 640px) {
+      .topbar { padding: 12px 14px; }
+      .gh-body { padding: 16px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-title">
+      <span>dsh-orchestrator</span>
+      <span class="topbar-tag" id="tagPreview">Timeline 启用提醒预览</span>
+    </div>
+    <div class="controls">
+      <div class="seg" role="group" aria-label="Host Timeline state">
+        <button id="btnStateOff" class="active" type="button">宿主未开 Timeline</button>
+        <button id="btnStateOn" type="button">宿主已开 Timeline</button>
+      </div>
+      <div class="seg" role="group" aria-label="Locale">
+        <button id="btnZh" class="active" type="button">简体中文</button>
+        <button id="btnEn" type="button">English</button>
+      </div>
+      <div class="seg" role="group" aria-label="Theme">
+        <button id="btnLight" class="active" type="button">浅色</button>
+        <button id="btnDark" type="button">深色</button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- Section A: Plugin Settings Page -->
+    <section>
+      <div class="section-head">
+        <h2 id="secATitle">A. 插件设置页 / Orchestrator 面板</h2>
+        <code>client/index.js</code>
+      </div>
+      <div class="orc-shell">
+        <div class="orc-shell-header">
+          <div class="orc-brand">
+            <span class="orc-dot">⇄</span>
+            <span>Orchestrator</span>
+            <span class="orc-ver">v1.20.0+</span>
+          </div>
+          <span style="font-size:12px;color:var(--ink-3)" id="shellSub">插件详情 → 设置</span>
+        </div>
+        <div class="orc-tabs">
+          <div class="orc-tab active" id="tabModels">模型</div>
+          <div class="orc-tab" id="tabLoop">循环</div>
+          <div class="orc-tab" id="tabDecision">决策层</div>
+          <div class="orc-tab" id="tabTools">工具与偏好</div>
+        </div>
+        <div class="orc-body">
+          <!-- Prominent Banner -->
+          <div class="tl-banner" id="tlBanner" role="status">
+            <div class="tl-banner-head">
+              <div class="tl-banner-title" id="bannerTitle"></div>
+              <span class="tl-pill" id="bannerPill"></span>
+            </div>
+            <p class="tl-banner-desc" id="bannerDesc"></p>
+            <div class="tl-paths" id="bannerPaths"></div>
+            <p class="tl-banner-foot" id="bannerFoot"></p>
+          </div>
+
+          <!-- Existing Scope / Toggles Replica -->
+          <div class="orc-card">
+            <div class="switch-row">
+              <input type="checkbox" id="chkEnabled" checked />
+              <div>
+                <div class="switch-label" id="lblEnabled">启用 Orchestrator</div>
+                <p class="switch-hint" id="hintEnabled">开：使用配置的 Planner / Executor 模型组合运行编排循环。</p>
+              </div>
+            </div>
+            <div class="switch-row">
+              <input type="checkbox" id="chkStyle" checked />
+              <div>
+                <div class="switch-label" id="lblStyle">Timeline 报告去 AI 味语言优化</div>
+                <p class="switch-hint" id="hintStyle">开：timeline-report 路由到 Planner，并附加精炼的 unslop / 说人话单行 JSON 约束。</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section B: GitHub README -->
+    <section>
+      <div class="section-head">
+        <h2 id="secBTitle">B. GitHub README 渲染预览</h2>
+        <code id="readmeFile">README.zh-CN.md</code>
+      </div>
+      <div class="gh-card">
+        <div class="gh-bar">
+          <span id="ghBarFile">fan56/dsh-orchestrator / README.zh-CN.md</span>
+          <span>GitHub Flavored Markdown</span>
+        </div>
+        <div class="gh-body" id="ghBody"></div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const state = {
+      timelineOn: false,
+      lang: 'zh',
+      theme: 'light',
+    }
+
+    const COPY = {
+      zh: {
+        tagPreview: 'Timeline 启用提醒预览',
+        stateOff: '宿主未开 Timeline',
+        stateOn: '宿主已开 Timeline',
+        light: '浅色',
+        dark: '深色',
+        secATitle: 'A. 插件设置页 / Orchestrator 面板',
+        secBTitle: 'B. GitHub README 渲染预览',
+        shellSub: '插件详情 → 设置',
+        tabs: ['模型', '循环', '决策层', '工具与偏好'],
+        lblEnabled: '启用 Orchestrator',
+        hintEnabled: '开：使用配置的 Planner / Executor 模型组合运行编排循环。',
+        lblStyle: 'Timeline 报告去 AI 味语言优化',
+        hintStyle: '开：timeline-report 路由到 Planner，并附加精炼的 unslop / 说人话单行 JSON 约束。',
+        readmeFile: 'README.zh-CN.md',
+        bannerOff: {
+          title: '⚠ 想用 Timeline 任务树替代旧版 Todo？需先在宿主手动开启',
+          pill: '当前：旧版 Todo 模式',
+          desc: '官方实验性插件 @deepseek-ai/dsh-timeline 默认关闭。dsh-orchestrator 不会替你强开，避免无提示改变已有 Todo 工作流。开启后将自动切换为 Timeline 任务树（Web / dsh-opentui / dsh-tui-pi 卡片内嵌树状进度、Dock 与 Inspector 同步支持）。',
+          paths: [
+            { label: 'Web / Desktop', steps: ['Plugins', 'More', 'Timeline', '开启'] },
+            { label: 'TUI（opentui / tui-pi）', steps: ['/plugins', '启用 Timeline'] },
+          ],
+          foot: '无需修改 Orchestrator 配置，自动生效；关闭 Timeline 后自动回退为 Todo。若不想让右侧栏自动弹出，可在 <code>Plugins → Timeline → Settings</code> 关闭 <code>Auto-open sidebar</code>。',
+        },
+        bannerOn: {
+          title: '✓ 已检测到宿主开启 Timeline · 正在使用 Timeline 任务树模式',
+          pill: '当前：Timeline 已激活',
+          desc: 'Planner 与 Executor 已共享 Timeline 任务树（替代旧版 todo_write），Web、dsh-opentui、dsh-tui-pi 均会在阶段卡片内嵌渲染树状进度。下方「Timeline 报告去 AI 味语言优化」已生效。',
+          paths: [
+            { label: '不想自动弹右侧栏', steps: ['Plugins', 'Timeline', 'Settings', '关闭 Auto-open sidebar'] },
+            { label: '想回退到 Todo', steps: ['Plugins', 'Timeline', '关闭'] },
+          ],
+          foot: '默认 <code>dsh-timeline</code> 会屏蔽 <code>todo_write</code>（<code>allowTodo: false</code>），无需重复维护两套清单。',
+        },
+        readmeHtml: `
+          <h3>功能亮点（新增一条）</h3>
+          <ul>
+            <li><strong>支持 Timeline 任务树替代 Todo。</strong>宿主开启官方 <code>@deepseek-ai/dsh-timeline</code> 后自动切换：Planner 与 Executor 共享带权重和优先级的任务树，Web / <code>dsh-opentui</code> / <code>dsh-tui-pi</code> 阶段卡片直接内嵌进度树，<code>timeline-report</code> 路由到 Planner 并做去 AI 味语言优化。</li>
+          </ul>
+          <h3>一键安装</h3>
+          <div class="gh-pre">dsh plugin --profile web add @aiwayds/dsh-orchestrator</div>
+          <div class="gh-alert">
+            <div class="gh-alert-title">◆ IMPORTANT · 启用 Timeline 任务树（推荐，需手动开一次）</div>
+            <p><strong>@deepseek-ai/dsh-timeline</strong> 是 dsh 官方实验性插件，<strong>默认关闭</strong>。本插件不会强开它，避免无提示改变你现有的 Todo 工作流。开启后自动生效，无需改 Orchestrator 配置：</p>
+            <ul>
+              <li><strong>Web / Desktop：</strong><code>Plugins</code> → <code>More</code> → <code>Timeline</code> → 打开开关</li>
+              <li><strong>TUI（dsh-opentui / dsh-tui-pi）：</strong>输入 <code>/plugins</code> → 找到 <code>Timeline</code> 并启用</li>
+            </ul>
+            <table class="gh-table">
+              <thead><tr><th>宿主 Timeline 状态</th><th>dsh-orchestrator 行为</th></tr></thead>
+              <tbody>
+                <tr><td><strong>已开启（推荐）</strong></td><td>自动切换到 <strong>Timeline 任务树</strong>（替代 <code>todo_write</code>），卡片内嵌树状进度 + Dock / Inspector 同步显示</td></tr>
+                <tr><td>未开启（默认）</td><td>保持原有 <code>todo_write</code> 清单模式，无任何破坏性变更</td></tr>
+              </tbody>
+            </table>
+            <p><strong>提示：</strong><code>dsh-timeline</code> 首次创建任务树时默认会弹出右侧栏。如不需要自动弹出，请在 <code>Plugins → Timeline → Settings → Task tracking</code> 关闭 <strong>Auto-open sidebar</strong>（仍可随时点卡片或 Dock 按钮打开）。</p>
+          </div>
+          <h3>开启</h3>
+          <p>模型选择器选 <strong>Orchestrator</strong>，或运行 <code>/orchestrator on</code>。</p>
+          <details class="raw-md">
+            <summary>查看将写入 README.zh-CN.md 的原始 Markdown</summary>
+            <pre>&gt; [!IMPORTANT]
+&gt; **想用 Timeline 任务树替代 Todo？需先在宿主手动开启一次。**
+&gt;
+&gt; \`@deepseek-ai/dsh-timeline\` 是 dsh 官方实验性插件，**默认关闭**。\`dsh-orchestrator\` 不会替你强开它，避免无提示改变你现有的 Todo 工作流。开启后自动生效，无需改 Orchestrator 配置：
+&gt;
+&gt; - **Web / Desktop**：\`Plugins\` → \`More\` → \`Timeline\` → 打开开关
+&gt; - **TUI（\`dsh-opentui\` / \`dsh-tui-pi\`）**：运行 \`/plugins\` → 启用 \`Timeline\`
+&gt;
+&gt; | 宿主 Timeline 状态 | dsh-orchestrator 行为 |
+&gt; |---|---|
+&gt; | **已开启（推荐）** | 自动切换到 **Timeline 任务树**（替代 \`todo_write\`），卡片内嵌树状进度 + Dock / Inspector 同步显示 |
+&gt; | 未开启（默认） | 保持原有 \`todo_write\` 清单模式 |
+&gt;
+&gt; **小提示**：\`dsh-timeline\` 默认会在首次出现任务树时自动弹出右侧栏；如不需要，前往 \`Plugins → Timeline → Settings → Task tracking\` 关闭 **Auto-open sidebar**。</pre>
+          </details>
+        `,
+      },
+      en: {
+        tagPreview: 'Timeline Enable Notice Preview',
+        stateOff: 'Host Timeline Off',
+        stateOn: 'Host Timeline On',
+        light: 'Light',
+        dark: 'Dark',
+        secATitle: 'A. Plugin Settings Page / Orchestrator Panel',
+        secBTitle: 'B. GitHub README Rendered Preview',
+        shellSub: 'Plugins → Orchestrator → Settings',
+        tabs: ['Models', 'Loop', 'Decision', 'Tools & prefs'],
+        lblEnabled: 'Enable Orchestrator',
+        hintEnabled: 'On: run the Planner / Executor loop using the configured routes.',
+        lblStyle: 'Optimize Timeline report style',
+        hintStyle: 'On: route timeline-report to Planner with concise unslop / plain-language single-line JSON rules.',
+        readmeFile: 'README.md',
+        bannerOff: {
+          title: '⚠ Want Timeline task trees instead of Todo? Enable Timeline in the host first',
+          pill: 'Current: Legacy Todo',
+          desc: 'The official experimental plugin @deepseek-ai/dsh-timeline is OFF by default. dsh-orchestrator does not force-enable it so existing Todo workflows are never altered silently. Once enabled, Timeline mode activates automatically across Web, dsh-opentui, and dsh-tui-pi.',
+          paths: [
+            { label: 'Web / Desktop', steps: ['Plugins', 'More', 'Timeline', 'Enable'] },
+            { label: 'TUI (opentui / tui-pi)', steps: ['/plugins', 'Enable Timeline'] },
+          ],
+          foot: 'No Orchestrator config change required; turning Timeline off falls back to Todo. To stop the right sidebar from auto-opening, turn off <code>Auto-open sidebar</code> under <code>Plugins → Timeline → Settings</code>.',
+        },
+        bannerOn: {
+          title: '✓ Host Timeline detected · Timeline task tree mode is active',
+          pill: 'Current: Timeline Active',
+          desc: 'Planner and Executor now share Timeline task trees instead of todo_write, embedded directly inside Web, dsh-opentui, and dsh-tui-pi phase cards. The Timeline report style option below is active.',
+          paths: [
+            { label: 'Stop auto-open sidebar', steps: ['Plugins', 'Timeline', 'Settings', 'Auto-open sidebar off'] },
+            { label: 'Fall back to Todo', steps: ['Plugins', 'Timeline', 'Disable'] },
+          ],
+          foot: '<code>dsh-timeline</code> hides <code>todo_write</code> by default (<code>allowTodo: false</code>), so you never maintain two checklists.',
+        },
+        readmeHtml: `
+          <h3>Highlights (new bullet)</h3>
+          <ul>
+            <li><strong>Timeline task trees replace Todo.</strong> Turn on the official <code>@deepseek-ai/dsh-timeline</code> plugin and Orchestrator switches automatically: Planner and Executor share a weighted, prioritized task tree embedded inside Web, <code>dsh-opentui</code>, and <code>dsh-tui-pi</code> phase cards, and <code>timeline-report</code> routes to Planner with plain-language constraints.</li>
+          </ul>
+          <h3>Install</h3>
+          <div class="gh-pre">dsh plugin --profile web add @aiwayds/dsh-orchestrator</div>
+          <div class="gh-alert">
+            <div class="gh-alert-title">◆ IMPORTANT · Enable Timeline task trees (recommended, one-time toggle)</div>
+            <p><strong>@deepseek-ai/dsh-timeline</strong> is an official experimental dsh plugin and is <strong>OFF by default</strong>. Orchestrator never force-enables it so existing Todo workflows are never changed silently. Enable it once and Timeline mode activates automatically:</p>
+            <ul>
+              <li><strong>Web / Desktop:</strong> <code>Plugins</code> → <code>More</code> → <code>Timeline</code> → turn on</li>
+              <li><strong>TUI (dsh-opentui / dsh-tui-pi):</strong> run <code>/plugins</code> → enable <code>Timeline</code></li>
+            </ul>
+            <table class="gh-table">
+              <thead><tr><th>Host Timeline state</th><th>dsh-orchestrator behavior</th></tr></thead>
+              <tbody>
+                <tr><td><strong>Enabled (recommended)</strong></td><td>Automatically switches to <strong>Timeline task trees</strong> (replacing <code>todo_write</code>), embedded in phase cards + Dock / Inspector</td></tr>
+                <tr><td>Disabled (default)</td><td>Keeps the existing <code>todo_write</code> checklist workflow</td></tr>
+              </tbody>
+            </table>
+            <p><strong>Tip:</strong> By default <code>dsh-timeline</code> opens the right sidebar when the first task tree appears. Turn off <strong>Auto-open sidebar</strong> under <code>Plugins → Timeline → Settings → Task tracking</code> if you only want to open it on demand.</p>
+          </div>
+          <h3>Turn it on</h3>
+          <p>Pick <strong>Orchestrator</strong> in the model picker, or run <code>/orchestrator on</code>.</p>
+          <details class="raw-md">
+            <summary>View raw Markdown to add to README.md</summary>
+            <pre>&gt; [!IMPORTANT]
+&gt; **Want Timeline task trees instead of Todo? Enable Timeline in the host once.**
+&gt;
+&gt; \`@deepseek-ai/dsh-timeline\` is an official experimental dsh plugin and is **OFF by default**. \`dsh-orchestrator\` never force-enables it so existing Todo workflows are not changed silently. Turn it on once and Timeline mode activates automatically:
+&gt;
+&gt; - **Web / Desktop**: \`Plugins\` → \`More\` → \`Timeline\` → turn on
+&gt; - **TUI (\`dsh-opentui\` / \`dsh-tui-pi\`)**: run \`/plugins\` → enable \`Timeline\`
+&gt;
+&gt; | Host Timeline state | dsh-orchestrator behavior |
+&gt; |---|---|
+&gt; | **Enabled (recommended)** | Automatically switches to **Timeline task trees** (replacing \`todo_write\`), embedded in phase cards + Dock / Inspector |
+&gt; | Disabled (default) | Keeps the existing \`todo_write\` checklist workflow |
+&gt;
+&gt; **Tip**: By default \`dsh-timeline\` auto-opens the right sidebar when the first task tree appears. Turn off **Auto-open sidebar** under \`Plugins → Timeline → Settings → Task tracking\` to open it only on demand.</pre>
+          </details>
+        `,
+      },
+    }
+
+    function render() {
+      const c = COPY[state.lang]
+      document.documentElement.setAttribute('data-theme', state.theme)
+      document.documentElement.setAttribute('lang', state.lang === 'zh' ? 'zh-CN' : 'en')
+
+      document.getElementById('tagPreview').textContent = c.tagPreview
+      document.getElementById('btnStateOff').textContent = c.stateOff
+      document.getElementById('btnStateOn').textContent = c.stateOn
+      document.getElementById('btnLight').textContent = c.light
+      document.getElementById('btnDark').textContent = c.dark
+      document.getElementById('secATitle').textContent = c.secATitle
+      document.getElementById('secBTitle').textContent = c.secBTitle
+      document.getElementById('shellSub').textContent = c.shellSub
+      document.getElementById('tabModels').textContent = c.tabs[0]
+      document.getElementById('tabLoop').textContent = c.tabs[1]
+      document.getElementById('tabDecision').textContent = c.tabs[2]
+      document.getElementById('tabTools').textContent = c.tabs[3]
+      document.getElementById('lblEnabled').textContent = c.lblEnabled
+      document.getElementById('hintEnabled').textContent = c.hintEnabled
+      document.getElementById('lblStyle').textContent = c.lblStyle
+      document.getElementById('hintStyle').textContent = c.hintStyle
+      document.getElementById('readmeFile').textContent = c.readmeFile
+      document.getElementById('ghBarFile').textContent = 'fan56/dsh-orchestrator / ' + c.readmeFile
+      document.getElementById('ghBody').innerHTML = c.readmeHtml
+
+      const b = state.timelineOn ? c.bannerOn : c.bannerOff
+      const bannerEl = document.getElementById('tlBanner')
+      bannerEl.classList.toggle('on', state.timelineOn)
+      document.getElementById('bannerTitle').textContent = b.title
+      document.getElementById('bannerPill').textContent = b.pill
+      document.getElementById('bannerDesc').textContent = b.desc
+      document.getElementById('bannerFoot').innerHTML = b.foot
+      document.getElementById('bannerPaths').innerHTML = b.paths
+        .map(p => `<div class="tl-path"><span class="tl-path-label">${p.label}:</span>${p.steps.map(s => `<span class="tl-kbd">${s}</span>`).join('<span style="color:var(--ink-3)">→</span>')}</div>`)
+        .join('')
+
+      document.getElementById('btnStateOff').classList.toggle('active', !state.timelineOn)
+      document.getElementById('btnStateOn').classList.toggle('active', state.timelineOn)
+      document.getElementById('btnZh').classList.toggle('active', state.lang === 'zh')
+      document.getElementById('btnEn').classList.toggle('active', state.lang === 'en')
+      document.getElementById('btnLight').classList.toggle('active', state.theme === 'light')
+      document.getElementById('btnDark').classList.toggle('active', state.theme === 'dark')
+    }
+
+    document.getElementById('btnStateOff').addEventListener('click', () => { state.timelineOn = false; render() })
+    document.getElementById('btnStateOn').addEventListener('click', () => { state.timelineOn = true; render() })
+    document.getElementById('btnZh').addEventListener('click', () => { state.lang = 'zh'; render() })
+    document.getElementById('btnEn').addEventListener('click', () => { state.lang = 'en'; render() })
+    document.getElementById('btnLight').addEventListener('click', () => { state.theme = 'light'; render() })
+    document.getElementById('btnDark').addEventListener('click', () => { state.theme = 'dark'; render() })
+
+    render()
+  </script>
+</body>
+</html>
