@@ -21,6 +21,7 @@ interface Mod {
     normalize: (value: unknown) => Draft
     showInSidebarOf: (value: unknown) => boolean
     sidebarVisibleFromForm: (form: unknown) => boolean
+    hostTimelineStateOf?: (toolCatalogReply: unknown, host?: unknown) => 'on' | 'off' | 'unknown'
     combosOf?: (value: unknown) => Record<string, { planner: Route, executor: Route }>
     comboOptionsOf?: (values: unknown, catalog: unknown) => { name: string, model: string }[]
     COMBO_NAME_RE?: RegExp
@@ -8212,5 +8213,132 @@ describe('per-round reply metadata (time & round)', () => {
     assert.equal(propsOf(inspEl, 'dsh-orc-replyRound').length, 2)
     assert.ok(inspTexts.some(s => s.includes('replyRound') && s.includes('"2"')))
     assert.ok(inspTexts.some(s => s.includes('replyRound') && s.includes('"6"')))
+  })
+
+  it('hostTimelineStateOf and FormBody render prominent Timeline enable notice', () => {
+    const fn = __test.hostTimelineStateOf
+    assert.equal(typeof fn, 'function')
+    assert.equal(fn!(null), 'unknown')
+    assert.equal(fn!({ tools: [{ name: 'bash' }] }), 'off')
+    assert.equal(fn!({ tools: [{ name: 'timeline_tree' }, { name: 'timeline_tasks' }] }), 'on')
+    assert.equal(fn!(null, { get: (k: string) => (k === 'sidebarRightTabs' ? { get: (id: string) => (id === 'timeline' ? {} : undefined) } : undefined) }), 'on')
+    assert.equal(fn!(null, { get: (k: string) => (k === 'sidebarRightTabs' ? { list: () => [{ id: 'timeline' }] } : undefined) }), 'on')
+
+    const noticeKeys = [
+      'timelineNoticeOffTitle', 'timelineNoticeOffPill', 'timelineNoticeOffDesc', 'timelineNoticeOffFoot',
+      'timelineNoticeOnTitle', 'timelineNoticeOnPill', 'timelineNoticeOnDesc', 'timelineNoticeOnFoot',
+      'timelineNoticePathWebLabel', 'timelineNoticePathWebSteps',
+      'timelineNoticePathTuiLabel', 'timelineNoticePathTuiSteps',
+      'timelineNoticePathSidebarLabel', 'timelineNoticePathSidebarSteps',
+      'timelineNoticePathFallbackLabel', 'timelineNoticePathFallbackSteps',
+    ]
+    for (const key of noticeKeys) {
+      assert.ok(__test.dictionaries.zh?.[key]?.trim(), `missing zh key ${key}`)
+      assert.ok(__test.dictionaries.en?.[key]?.trim(), `missing en key ${key}`)
+    }
+
+    resetFakeState()
+    const el = renderWithState(() => __test.FormBody?.({
+      t: (key: string) => __test.dictionaries.zh?.[key] ?? key,
+      state: { status: 'ready', writable: true, value: __test.normalize({}) },
+    }))
+    const banners = propsOf(el, 'dsh-orc-cfg__tl-banner')
+    assert.equal(banners.length, 1, 'FormBody renders one prominent Timeline notice banner')
+    assert.equal(banners[0]!['data-timeline-state'], 'unknown')
+    const txt = textsOf(el).join(' ')
+    assert.match(txt, /dsh-timeline/)
+    assert.match(txt, /Auto-open sidebar/)
+  })
+
+  it('OrchestratorPhaseCard renders embedded Timeline without throwing ReferenceError (pluginCtx safe)', () => {
+    const sampleTimeline = {
+      treeId: 'tree-reg',
+      title: '聚合原型 v3 改进',
+      progress: 0.5,
+      status: 'active',
+      counts: { done: 1, active: 1, pending: 0, blocked: 0, paused: 0, total: 2 },
+      tasks: [
+        { id: 'plan-v3', parent: null, title: '梳理视觉问题', kind: 'leaf', status: 'done', progress: 1, done: [1, 1], weight: 1, note: '' },
+        { id: 'impl-v3', parent: null, title: '实施打磨改动', kind: 'leaf', status: 'active', progress: 0, done: [0, 1], weight: 1, note: '正在修改样式' },
+      ],
+    }
+
+    // Open Planner card reading live projection with activeCard.timeline
+    resetFakeState()
+    const openPlannerEl = renderWithState(() => __test.OrchestratorPhaseCard({
+      t: (key: string) => __test.dictionaries.zh?.[key] ?? key,
+      useSession: (sel: (s: Record<string, unknown>) => unknown) => sel({ running: true }),
+      useProjection: (name: string) => (name === 'orchestrator' ? {
+        role: 'planner',
+        activeCard: {
+          openSeq: 100,
+          role: 'planner',
+          startedAt: Date.now(),
+          latestTool: null,
+          asks: [],
+          todos: [],
+          replies: [],
+          timeline: sampleTimeline,
+        },
+      } : undefined),
+      node: {
+        data: {
+          seq: 100,
+          time: Date.now(),
+          role: 'planner',
+          reason: 'user',
+          reviewRound: 0,
+          plan: '',
+          model: 'glm-5.4 · max',
+          closed: false,
+          closedReason: '',
+          closedCard: null,
+          phase: null,
+          phaseSteps: null,
+        },
+      },
+    }))
+    const plannerTxt = textsOf(openPlannerEl).join(' ')
+    assert.match(plannerTxt, /🌳 聚合原型 v3 改进/)
+    assert.match(plannerTxt, /\[impl-v3\]/)
+    assert.match(plannerTxt, /50%/)
+    assert.match(plannerTxt, /正在修改样式/)
+
+    // Closed Executor card carrying closedCard.timeline
+    resetFakeState()
+    const closedExecEl = renderWithState(() => __test.OrchestratorPhaseCard({
+      t: (key: string) => __test.dictionaries.zh?.[key] ?? key,
+      useSession: (sel: (s: Record<string, unknown>) => unknown) => sel({ running: false }),
+      useProjection: () => undefined,
+      node: {
+        data: {
+          seq: 120,
+          time: Date.now(),
+          role: 'executor',
+          reason: 'handoff',
+          reviewRound: 0,
+          plan: '# Plan',
+          model: 'glm-5.3 · high',
+          closed: true,
+          closedReason: 'review',
+          closedCard: {
+            openSeq: 120,
+            role: 'executor',
+            startedAt: Date.now() - 1000,
+            latestTool: null,
+            asks: [],
+            todos: [],
+            replies: [],
+            timeline: sampleTimeline,
+          },
+          phase: { toolCalls: 2, toolFailures: 0, reasoningBlocks: 1 },
+          phaseSteps: 1,
+        },
+      },
+    }))
+    const execTxt = textsOf(closedExecEl).join(' ')
+    assert.match(execTxt, /🌳 聚合原型 v3 改进/)
+    assert.match(execTxt, /\[plan-v3\]/)
+    assert.match(execTxt, /\[impl-v3\]/)
   })
 })

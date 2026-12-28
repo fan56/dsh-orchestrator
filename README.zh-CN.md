@@ -16,6 +16,7 @@
 
 ## 功能亮点
 
+- **支持 Timeline 任务树替代 Todo。** 宿主开启官方 `@deepseek-ai/dsh-timeline` 后自动切换：Planner 与 Executor 共享带权重和优先级的任务树，Web / `dsh-opentui` / `dsh-tui-pi` 阶段卡片直接内嵌进度树，`timeline-report` 路由到 Planner 并做去 AI 味语言优化。
 - **贵模型只动脑，执行交给便宜模型。** Planner 不跑命令、不写文件（可写长期记忆），只负责阅读、提问、写计划并评审；文件、命令、测试由 Executor 执行。
 - **每份计划都过评审。** 干完由 Planner 对照计划验收，不合格自动打回重做——默认最多 10 次，硬上限 20 次。
 - **动手前先把需求问清。** 访谈类技能（grilling、domain modeling、wayfinder）让 Planner 先问明白「到底要什么」，再写计划。
@@ -56,6 +57,21 @@ dsh plugin --profile desktop add @aiwayds/dsh-orchestrator
 ```
 
 装完重启应用即可。
+
+> [!IMPORTANT]
+> **想用 Timeline 任务树替代 Todo？需先在宿主手动开启一次。**
+>
+> `@deepseek-ai/dsh-timeline` 是 dsh 官方实验性插件，**默认关闭**。`dsh-orchestrator` 不会替你强开它，避免无提示改变你现有的 Todo 工作流。开启后自动生效，无需改 Orchestrator 配置：
+>
+> - **Web / Desktop**：`Plugins` → `More` → `Timeline` → 打开开关
+> - **TUI（`dsh-opentui` / `dsh-tui-pi`）**：运行 `/plugins` → 启用 `Timeline`
+>
+> | 宿主 Timeline 状态 | dsh-orchestrator 行为 |
+> |---|---|
+> | **已开启（推荐）** | 自动切换到 **Timeline 任务树**（替代 `todo_write`），卡片内嵌树状进度 + Dock / Inspector 同步显示 |
+> | 未开启（默认） | 保持原有 `todo_write` 清单模式 |
+>
+> **小提示**：`dsh-timeline` 默认会在首次出现任务树时自动弹出右侧栏；如不需要，前往 `Plugins → Timeline → Settings → Task tracking` 关闭 **Auto-open sidebar**。
 
 ## 开启
 

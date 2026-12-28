@@ -16,6 +16,7 @@
 
 ## Highlights
 
+- **Timeline task trees replace Todo.** Turn on the official `@deepseek-ai/dsh-timeline` plugin and Orchestrator switches automatically: Planner and Executor share a weighted, prioritized task tree embedded inside Web, `dsh-opentui`, and `dsh-tui-pi` phase cards, and `timeline-report` routes to Planner with plain-language constraints.
 - **Strong model plans, cheap model works.** The planner does not run commands or write files (it can write long-term memory): it reads, asks, writes the plan and reviews. Files, commands and tests are carried out by the executor.
 - **Every plan is reviewed.** The planner checks the result against the plan and sends it back when it is not good enough — up to 10 send-backs by default, 20 at most.
 - **Requirements first.** Interview-style skills (grilling, domain modeling, wayfinder) make the planner pin down what is actually wanted before any code moves.
@@ -56,6 +57,21 @@ dsh plugin --profile desktop add @aiwayds/dsh-orchestrator
 ```
 
 Restart the app after installing.
+
+> [!IMPORTANT]
+> **Want Timeline task trees instead of Todo? Enable Timeline in the host once.**
+>
+> `@deepseek-ai/dsh-timeline` is an official experimental dsh plugin and is **OFF by default**. `dsh-orchestrator` never force-enables it so existing Todo workflows are not changed silently. Turn it on once and Timeline mode activates automatically:
+>
+> - **Web / Desktop**: `Plugins` → `More` → `Timeline` → turn on
+> - **TUI (`dsh-opentui` / `dsh-tui-pi`)**: run `/plugins` → enable `Timeline`
+>
+> | Host Timeline state | dsh-orchestrator behavior |
+> |---|---|
+> | **Enabled (recommended)** | Automatically switches to **Timeline task trees** (replacing `todo_write`), embedded in phase cards + Dock / Inspector |
+> | Disabled (default) | Keeps the existing `todo_write` checklist workflow |
+>
+> **Tip**: By default `dsh-timeline` auto-opens the right sidebar when the first task tree appears. Turn off **Auto-open sidebar** under `Plugins → Timeline → Settings → Task tracking` to open it only on demand.
 
 ## Turn it on
 
