@@ -1,6 +1,6 @@
 {
   "name": "@aiwayds/dsh-orchestrator",
-  "version": "1.22.0",
+  "version": "1.22.1",
   "description": "A strong model plans and reviews; a cheap model does the work.",
   "type": "module",
   "main": "./lib/index.js",

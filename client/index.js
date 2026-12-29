@@ -3285,9 +3285,9 @@ window.__ModuleLoader__.load({
           })(),
         ),
       )
-      // Persistent scope bar, above the tab bar on both paths
-      // (03-ia-design-spec-v2 §2.3 #4): the workspaceScoped switch plus the
-      // workspace navigation buttons. Purely local navigation, no config value.
+      // Persistent scope bar, rendered below the tabpanels/footer and above the
+      // Timeline notice banner: the workspaceScoped switch plus the workspace
+      // navigation buttons. Purely local navigation, no config value.
       const scopeBar = h('section', { style: S.section, 'data-scope-bar': '' },
         h('div', { style: S.switchRow },
           h('input', {
@@ -4054,9 +4054,9 @@ window.__ModuleLoader__.load({
         className: layout === 'panel' ? 'dsh-orc-cfg__body' : 'dsh-orc-cfg dsh-orc-cfg--row dsh-orc-cfg__body',
         'data-orchestrator-config': '',
       },
-        // Persistent area of the page, top to bottom (03-ia-design-spec-v2
-        // §2.3): read-only hint (once, not per tab) → scope warning → Timeline
-        // enable notice → scope bar → tab bar → the four tabpanels → footer.
+        // Persistent area of the page, top to bottom:
+        // read-only hint → scope warning → tab bar → notice → upgrade-ask →
+        // tabpanels → footer → scope bar → Timeline notice banner.
         !writable ? h('p', { style: S.hint }, t('readOnly')) : null,
         scopedPath !== null
           ? h('p', { style: S.warn, 'data-role': 'scope-warning' },
@@ -4070,8 +4070,6 @@ window.__ModuleLoader__.load({
             }, t('scopeBack')),
           )
           : null,
-        tlBanner,
-        scopeBar,
         h('div', { className: 'dsh-orc-cfg__bar', style: S.tabRow, 'data-version-row': '', ref: barRef },
           h('div', { style: S.scopeGroup, 'data-tab-bar': '', role: 'tablist', 'aria-label': t('tabsLabel') },
             tabButton('models', 'tabModels'),
@@ -4160,6 +4158,8 @@ window.__ModuleLoader__.load({
           h('p', { style: S.status, role: 'status', 'aria-live': 'off' },
             `${t('currentTitle')}: ${accepted.enabled === true ? '' : `${t('currentOff')} · `}${routeText(effectiveRoutes.planner, t)} → ${routeText(effectiveRoutes.executor, t)} · ${t('comboCurrent')}: ${comboTab === 'orchestrator' ? 'orchestrator' : `orchestrator-${comboTab}`}${scopedPath === null ? '' : ` · ${scopedPath}`}`),
         ),
+        scopeBar,
+        tlBanner,
       )
     }
 
@@ -5571,6 +5571,7 @@ window.__ModuleLoader__.load({
 
       const todos = card ? card.todos : []
       const timeline = card && card.timeline ? card.timeline : null
+      const timelineActive = timeline !== null
       const tasks = role === 'executor' && card ? card.tasks : []
       const doneTodoCount = todos.filter(item => item.status === 'completed').length
       const doneTaskCount = tasks.filter(item => item.status === 'completed').length
@@ -5608,6 +5609,7 @@ window.__ModuleLoader__.load({
       const isPlanningWork = !isExecutor && (
         data.closedReason === 'handoff'
         || todos.length > 0
+        || timelineActive
         || latestTool !== null
         || asks.length > 0
         || thoughts.length > 0
@@ -5669,7 +5671,8 @@ window.__ModuleLoader__.load({
       //  - executor → the internal report, expanded by default (TUI parity),
       //    never styled or labelled as a user-facing reply;
       //  - planner with a plan → one-line preview rows plus the sealed card's
-      //    auto-expanded last reply (TUI expandLast).
+      //    auto-expanded last reply (TUI expandLast), omitted on the card when
+      //    `timelineActive` (still available in the Inspector drawer).
       let repliesNode = null
       if (isAnswer) {
         // One wrapper element: array children would be invisible to the fake
@@ -5723,7 +5726,7 @@ window.__ModuleLoader__.load({
                 ? h(CardMarkdown, { key: String(expandedReply.seq), text: expandedReply.text, variant: 'compact', t })
                 : null)
             : null)
-      } else if (!isExecutor && (previewReplies.length > 0 || expandedReply !== null)) {
+      } else if (!isExecutor && !timelineActive && (previewReplies.length > 0 || expandedReply !== null)) {
         repliesNode = h('div', { className: 'dsh-orc-replies' },
           ...previewReplies.map((reply) => {
             const key = String(reply.seq)
@@ -6014,7 +6017,7 @@ window.__ModuleLoader__.load({
             streamReplyText,
             h('span', { className: 'dsh-orc-streamCaret', 'aria-hidden': 'true' })))
         : null
-      const thoughtListNode = thoughts.length > 0
+      const thoughtListNode = !timelineActive && thoughts.length > 0
         ? h('div', { className: 'dsh-orc-thoughtList', 'data-open': showThoughts ? '1' : '0' },
           h('button', {
             type: 'button',
