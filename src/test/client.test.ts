@@ -8989,4 +8989,207 @@ describe('per-round reply metadata (time & round)', () => {
       else (globalThis as { document?: unknown }).document = prevDoc
     }
   })
+
+  it('OrchestratorPhaseCard hides planner round replies and per-round thoughts when Timeline is active, keeping executor report and Inspector', () => {
+    const t1 = new Date(2026, 11, 29, 14, 10, 0).getTime()
+    const t2 = new Date(2026, 11, 29, 14, 12, 0).getTime()
+    const sampleTimeline = {
+      treeId: 'tree-hide-rounds',
+      title: '隐藏轮次回复测试',
+      progress: 0.5,
+      status: 'active',
+      counts: { done: 1, active: 1, pending: 0, blocked: 0, paused: 0, total: 2 },
+      tasks: [
+        { id: 't1', parent: null, title: '第一步', kind: 'leaf', status: 'done', progress: 1, done: [1, 1], weight: 1, note: '' },
+        { id: 't2', parent: null, title: '第二步', kind: 'leaf', status: 'active', progress: 0, done: [0, 1], weight: 1, note: '' },
+      ],
+    }
+
+    // 1. Open Planner card with activeCard.timeline, plan: '', replies (with time/round), and thoughts (slot 7 = true)
+    const openPlannerProj = {
+      running: true,
+      role: 'planner',
+      activeCard: {
+        openSeq: 300,
+        role: 'planner',
+        startedAt: t1,
+        latestTool: null,
+        asks: [],
+        todos: [],
+        replies: [
+          { seq: 301, text: 'Planner round 1 reply', time: t1, round: 1 },
+          { seq: 302, text: 'Planner round 2 reply', time: t2, round: 2 },
+        ],
+        thoughts: [
+          { seq: 303, text: 'Planner round 1 thought', time: t1, round: 1 },
+        ],
+        timeline: sampleTimeline,
+      },
+      phase: { toolCalls: 1, toolFailures: 0, reasoningBlocks: 1, byTool: {} },
+    }
+    resetFakeState()
+    currentFakeState[7] = true
+    const openPlannerEl = renderWithState(() => __test.OrchestratorPhaseCard({
+      t: tWithParams,
+      useSession: (sel: (s: Record<string, unknown>) => unknown) => sel({ running: true }),
+      useProjection: (name: string) => (name === 'orchestrator' ? openPlannerProj : undefined),
+      node: {
+        data: {
+          seq: 300,
+          time: t1,
+          role: 'planner',
+          reason: 'user',
+          reviewRound: 0,
+          plan: '',
+          model: 'glm-5.4 · max',
+          closed: false,
+          closedReason: '',
+          closedCard: null,
+          phase: null,
+          phaseSteps: null,
+        },
+      },
+    }))
+    assert.equal(propsOf(openPlannerEl, 'dsh-orc-replies').length, 0)
+    assert.equal(propsOf(openPlannerEl, 'dsh-orc-reply').length, 0)
+    assert.equal(propsOf(openPlannerEl, 'dsh-orc-answers').length, 0)
+    assert.equal(propsOf(openPlannerEl, 'dsh-orc-thoughtList').length, 0)
+    assert.equal(propsOf(openPlannerEl, 'dsh-orc-thoughtItem').length, 0)
+    assert.equal(propsOf(openPlannerEl, 'dsh-orc-tlBox').length, 1)
+
+    // Inspector still counts and shows all replies and thoughts
+    assert.equal(__test.inspectorReplyCountOf(openPlannerProj), 3)
+    resetFakeState()
+    const inspEl = renderWithState(() => __test.OrchestratorInspector({
+      t: tWithParams,
+      tab: 'replies',
+      onTab: () => {},
+      onClose: () => {},
+      raw: openPlannerProj,
+    }))
+    const inspText = textsOf(inspEl).join(' ')
+    assert.match(inspText, /Planner round 1 reply/)
+    assert.match(inspText, /Planner round 2 reply/)
+    assert.match(inspText, /Planner round 1 thought/)
+
+    // 2. Closed Planner card with closedCard.timeline, replies, thoughts, and handoffPlan
+    resetFakeState()
+    currentFakeState[7] = true
+    const closedPlannerEl = renderWithState(() => __test.OrchestratorPhaseCard({
+      t: tWithParams,
+      useSession: (sel: (s: Record<string, unknown>) => unknown) => sel({ running: false }),
+      useProjection: () => undefined,
+      node: {
+        data: {
+          seq: 310,
+          time: t1,
+          closeTime: t2,
+          role: 'planner',
+          reason: 'user',
+          reviewRound: 0,
+          plan: '# Plan',
+          handoffPlan: '# Plan\n\n## Steps\n1. Do work',
+          model: 'glm-5.4 · max',
+          closed: true,
+          closedReason: 'handoff',
+          closedCard: {
+            openSeq: 310,
+            role: 'planner',
+            startedAt: t1,
+            latestTool: null,
+            asks: [],
+            todos: [],
+            replies: [{ seq: 311, text: 'Planner handoff reply', time: t2, round: 3 }],
+            thoughts: [{ seq: 312, text: 'Planner handoff thought', time: t1, round: 2 }],
+            timeline: sampleTimeline,
+          },
+          phase: { toolCalls: 2, toolFailures: 0, reasoningBlocks: 1 },
+          phaseSteps: 0,
+        },
+      },
+    }))
+    assert.equal(propsOf(closedPlannerEl, 'dsh-orc-replies').length, 0)
+    assert.equal(propsOf(closedPlannerEl, 'dsh-orc-thoughtList').length, 0)
+    assert.equal(propsOf(closedPlannerEl, 'dsh-orc-tlBox').length, 1)
+    assert.equal(propsOf(closedPlannerEl, 'dsh-orc-handoff').length, 1)
+
+    // 3. Closed Executor card with closedCard.timeline, replies, and thoughts (slot 7 = true)
+    resetFakeState()
+    currentFakeState[7] = true
+    const closedExecEl = renderWithState(() => __test.OrchestratorPhaseCard({
+      t: tWithParams,
+      useSession: (sel: (s: Record<string, unknown>) => unknown) => sel({ running: false }),
+      useProjection: () => undefined,
+      node: {
+        data: {
+          seq: 320,
+          time: t1,
+          closeTime: t2,
+          role: 'executor',
+          reason: 'handoff',
+          reviewRound: 0,
+          plan: '# Plan',
+          model: 'glm-5.3 · high',
+          closed: true,
+          closedReason: 'review',
+          closedCard: {
+            openSeq: 320,
+            role: 'executor',
+            startedAt: t1,
+            latestTool: null,
+            asks: [],
+            todos: [],
+            replies: [{ seq: 321, text: 'Executor internal summary', time: t2, round: 4 }],
+            thoughts: [{ seq: 322, text: 'Executor thought', time: t1, round: 3 }],
+            timeline: sampleTimeline,
+          },
+          phase: { toolCalls: 3, toolFailures: 0, reasoningBlocks: 1 },
+          phaseSteps: 2,
+        },
+      },
+    }))
+    assert.equal(propsOf(closedExecEl, 'dsh-orc-thoughtList').length, 0)
+    assert.equal(propsOf(closedExecEl, 'dsh-orc-thoughtItem').length, 0)
+    assert.equal(propsOf(closedExecEl, 'dsh-orc-internalReport').length, 1)
+    assert.equal(propsOf(closedExecEl, 'dsh-orc-tlBox').length, 1)
+  })
+
+  it('FormBody renders scopeBar and Timeline notice banner at the bottom with tlBanner last', () => {
+    resetFakeState()
+    const el = renderWithState(() => __test.FormBody?.({
+      t: (key: string) => __test.dictionaries.zh?.[key] ?? key,
+      state: { status: 'ready', writable: true, value: __test.normalize({}) },
+    })) as FakeElement
+
+    const order: string[] = []
+    const walk = (node: unknown): void => {
+      if (node === null || node === undefined || typeof node !== 'object') return
+      if (Array.isArray(node)) { node.forEach(walk); return }
+      const item = node as FakeElement
+      const props = item.props ?? {}
+      if (props['data-version-row'] !== undefined) order.push('bar')
+      if (props['role'] === 'tabpanel') order.push('panel')
+      if (props['data-footer'] !== undefined) order.push('footer')
+      if (props['data-scope-bar'] !== undefined) order.push('scopeBar')
+      if (props['data-role'] === 'timeline-notice') order.push('tlBanner')
+      if (Array.isArray(item.children)) item.children.forEach(walk)
+    }
+    walk(el)
+
+    const barAt = order.indexOf('bar')
+    const panelAt = order.indexOf('panel')
+    const lastPanelAt = order.lastIndexOf('panel')
+    const footerAt = order.indexOf('footer')
+    const scopeBarAt = order.indexOf('scopeBar')
+    const tlBannerAt = order.indexOf('tlBanner')
+
+    assert.ok(barAt !== -1 && panelAt > barAt, `tab bar must precede tabpanels (${order.join(' -> ')})`)
+    assert.ok(footerAt > lastPanelAt, `footer must follow tabpanels (${order.join(' -> ')})`)
+    assert.ok(scopeBarAt > footerAt, `scopeBar must follow footer (${order.join(' -> ')})`)
+    assert.ok(tlBannerAt > scopeBarAt, `tlBanner must follow scopeBar (${order.join(' -> ')})`)
+    assert.equal(tlBannerAt, order.length - 1, `tlBanner must be the last landmark (${order.join(' -> ')})`)
+
+    const topChildren = (Array.isArray(el.children) ? el.children : []).filter(child => child !== null && child !== undefined && child !== false) as FakeElement[]
+    assert.equal(topChildren[topChildren.length - 1]?.props?.['data-role'], 'timeline-notice', 'tlBanner must be the last top-level child of FormBody')
+  })
 })

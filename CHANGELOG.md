@@ -6,6 +6,16 @@
 
 - Switch license from Apache-2.0 to Apache 2.0-NC (source-available, No Claude exclusion; see LICENSE).
 
+## 1.22.1 (2026-12-29)
+
+### Changed
+
+- Move the persistent scope/toggle section (`data-scope-bar`) and the Timeline enable/status banner (`data-role="timeline-notice"`) to the bottom of the Orchestrator settings page (`FormBody`), with the Timeline banner at the very bottom so the tab bar and active settings panel render immediately at the top.
+
+### Fixed
+
+- Hide Planner per-round LLM replies (`.dsh-orc-replies`) and Planner/Executor per-round thoughts (`每轮思考`, `.dsh-orc-thoughtList`) on `OrchestratorPhaseCard` when Timeline is active (`card.timeline !== null`), while keeping Executor internal execution reports (`.dsh-orc-internalReport`) and the Inspector drawer intact. Include `timeline !== null` in `isPlanningWork` so Timeline cards are never misclassified as direct answers.
+
 ## 1.22.0 (2026-12-29)
 
 ### Added
