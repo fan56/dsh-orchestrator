@@ -22,6 +22,7 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
     const { useEffect, useMemo, useRef, useState } = React
+    const useSyncExternalStore = typeof React.useSyncExternalStore === 'function' ? React.useSyncExternalStore : null
     let MarkdownText = null
     let Switch = null
     let createPortal = null
@@ -2302,6 +2303,18 @@ window.__ModuleLoader__.load({
         savedTimersRef.current = {}
         setFieldFeedback({})
       }
+      // Clear stale cross-field validation warnings once a write succeeds (or
+      // resolves as a clean no-op), while preserving 'saved'/'saving' on rows.
+      const clearWarnFeedback = () => {
+        setFieldFeedback(prev => {
+          let changed = false
+          const next = { ...prev }
+          for (const [k, v] of Object.entries(next)) {
+            if (v === 'warn') { delete next[k]; changed = true }
+          }
+          return changed ? next : prev
+        })
+      }
       // The inline feedback slot of a field row (`data-feedback`). Deliberately
       // no aria-live/role: failures go through the notice bar's role=alert.
       const fbSpan = (key, slotKey = key) => {
@@ -2634,6 +2647,11 @@ window.__ModuleLoader__.load({
       const activeRoutes = comboTab === 'orchestrator'
         ? values
         : (values.combos[comboTab] || { planner: routeOf(null, 'planner'), executor: routeOf(null, 'executor') })
+      // Footer "currently effective" line reflects Host-confirmed `accepted`,
+      // never unsaved or invalid draft edits.
+      const effectiveRoutes = comboTab === 'orchestrator'
+        ? accepted
+        : (accepted.combos[comboTab] || { planner: routeOf(null, 'planner'), executor: routeOf(null, 'executor') })
       const usable = snapshot !== undefined && snapshot.status === 'ready'
       const writable = usable && snapshot.writable === true
       // Only a write in flight counts as saving; the refused/thrown payload
@@ -2698,6 +2716,7 @@ window.__ModuleLoader__.load({
           // Nothing to write: only the draft that produced these ops may be
           // dropped; a newer draft typed meanwhile stays on screen.
           clearDraftIfSaved(next)
+          clearWarnFeedback()
           setNotice(null)
           pendingRef.current = null
           if (after) after()
@@ -2722,6 +2741,7 @@ window.__ModuleLoader__.load({
             pendingRef.current = null
             // Success lands on the edited field's row; the notice stays gone.
             if (savingTimer !== null) { clearTimeout(savingTimer); savingTimer = null }
+            clearWarnFeedback()
             if (field !== null) showSavedFeedback(field)
           } else {
             // Host refused (e.g. a concurrent edit): keep the latest values so
@@ -4138,7 +4158,7 @@ window.__ModuleLoader__.load({
           // Read-only "currently effective" line (§2.3 #8). role=status with
           // live=off: failures announce through the notice bar, not here.
           h('p', { style: S.status, role: 'status', 'aria-live': 'off' },
-            `${t('currentTitle')}: ${snapshot.value && snapshot.value.enabled === true ? '' : `${t('currentOff')} · `}${routeText(activeRoutes.planner, t)} → ${routeText(activeRoutes.executor, t)} · ${t('comboCurrent')}: ${comboTab === 'orchestrator' ? 'orchestrator' : `orchestrator-${comboTab}`}${scopedPath === null ? '' : ` · ${scopedPath}`}`),
+            `${t('currentTitle')}: ${accepted.enabled === true ? '' : `${t('currentOff')} · `}${routeText(effectiveRoutes.planner, t)} → ${routeText(effectiveRoutes.executor, t)} · ${t('comboCurrent')}: ${comboTab === 'orchestrator' ? 'orchestrator' : `orchestrator-${comboTab}`}${scopedPath === null ? '' : ` · ${scopedPath}`}`),
         ),
       )
     }
@@ -5266,6 +5286,182 @@ window.__ModuleLoader__.load({
       return data.role !== 'executor' && data.plan === '' && data.closedReason !== 'handoff'
     }
 
+    const TIMELINE_TAB_KEY = '@deepseek-ai/dsh-timeline'
+    const ABSENT_OBSERVABLE = Object.freeze({ getSnapshot: () => undefined, subscribe: () => () => {} })
+    const IDENTITY_SELECTOR = (value) => value
+
+    function useObservableSource(source, selector, isEqual) {
+      const safeSource = source || ABSENT_OBSERVABLE
+      const sel = typeof selector === 'function' ? selector : IDENTITY_SELECTOR
+      const cacheRef = useRef({ has: false, snap: undefined, selected: undefined })
+      const read = () => {
+        const snap = safeSource.getSnapshot()
+        const cache = cacheRef.current
+        if (cache.has && Object.is(cache.snap, snap)) return cache.selected
+        const next = sel(snap)
+        if (cache.has && typeof isEqual === 'function' && isEqual(cache.selected, next)) {
+          cache.snap = snap
+          return cache.selected
+        }
+        cache.has = true
+        cache.snap = snap
+        cache.selected = next
+        return next
+      }
+      const subscribe = useMemo(
+        () => (listener) => (typeof safeSource.subscribe === 'function' ? safeSource.subscribe(listener) : () => {}),
+        [safeSource],
+      )
+      if (useSyncExternalStore !== null) {
+        return useSyncExternalStore(subscribe, read, read)
+      }
+      const [val, setVal] = useState(() => read())
+      useEffect(() => {
+        if (typeof safeSource.subscribe !== 'function') return undefined
+        setVal(read())
+        return safeSource.subscribe(() => { setVal(read()) })
+      }, [safeSource])
+      return val
+    }
+
+    function makeObservableHook(source) {
+      return (selector, isEqual) => useObservableSource(source, selector, isEqual)
+    }
+
+    /** Resolve `@deepseek-ai/dsh-timeline`'s registered `sidebar.right.pane.tab` entry, if mounted. */
+    function resolveTimelinePanelEntry(host) {
+      try {
+        const slots = host && (host.slots || (typeof host.get === 'function' ? host.get('slots') : undefined))
+        if (!slots || typeof slots.entriesOfSlot !== 'function') return null
+        const entries = slots.entriesOfSlot('sidebar.right.pane.tab')
+        if (!Array.isArray(entries)) return null
+        const found = entries.find(entry => (
+          entry
+          && entry.options
+          && entry.options.key === TIMELINE_TAB_KEY
+          && typeof entry.component === 'function'
+        ))
+        return found || null
+      } catch {
+        return null
+      }
+    }
+
+    const TimelinePanelErrorBoundary = typeof React.Component === 'function'
+      ? class TimelinePanelErrorBoundary extends React.Component {
+        constructor(props) {
+          super(props)
+          this.state = { failed: false }
+        }
+        static getDerivedStateFromError() {
+          return { failed: true }
+        }
+        render() {
+          return this.state.failed ? this.props.fallback : this.props.children
+        }
+      }
+      : function TimelinePanelErrorBoundary(props) { return props.children }
+
+    /**
+     * Mount the official `@deepseek-ai/dsh-timeline` right-sidebar `Panel`
+     * directly inside an open Orchestrator phase card with its own isolated
+     * view store and a noop `selection` hook so it never steals the sidebar's
+     * `/timeline` selection signal. Falls back to `fallback` whenever the
+     * native entry is absent or throws.
+     */
+    function EmbeddedTimelinePanel({ sessionId, role, useProjection, useSession, onOpenSidebar, fallback, t }) {
+      const [, setTick] = useState(0)
+      useEffect(() => {
+        const unsubs = []
+        try {
+          const slots = pluginCtx && (pluginCtx.slots || (typeof pluginCtx.get === 'function' ? pluginCtx.get('slots') : undefined))
+          if (slots && typeof slots.subscribe === 'function') {
+            const u = slots.subscribe('sidebar.right.pane.tab', () => { setTick(n => n + 1) })
+            if (typeof u === 'function') unsubs.push(u)
+          }
+          const loc = pluginCtx && (pluginCtx.locale || (typeof pluginCtx.get === 'function' ? pluginCtx.get('locale') : undefined))
+          if (loc && typeof loc.subscribe === 'function') {
+            const u = loc.subscribe(() => { setTick(n => n + 1) })
+            if (typeof u === 'function') unsubs.push(u)
+          }
+        } catch { /* optional subscriptions */ }
+        return () => {
+          for (const u of unsubs) {
+            try { u() } catch { /* ignore */ }
+          }
+        }
+      }, [])
+
+      const entry = resolveTimelinePanelEntry(pluginCtx)
+      const storeInstance = useMemo(() => {
+        if (!entry || !entry.store || typeof entry.store.create !== 'function' || !sessionId) return null
+        try {
+          return entry.store.create(sessionId)
+        } catch {
+          return null
+        }
+      }, [entry, sessionId])
+      const injected = useMemo(() => {
+        if (!entry || typeof entry.inject !== 'function' || !sessionId) return null
+        try {
+          return entry.inject(sessionId)
+        } catch {
+          return null
+        }
+      }, [entry, sessionId])
+      const useStore = useMemo(() => makeObservableHook(storeInstance), [storeInstance])
+      const boundHooks = useMemo(() => {
+        const out = {}
+        const hooks = injected && injected.hooks && typeof injected.hooks === 'object' ? injected.hooks : null
+        if (!hooks) return out
+        for (const [name, source] of Object.entries(hooks)) {
+          if (name === 'selection' || !name) continue
+          const hookName = `use${name[0].toUpperCase()}${name.slice(1)}`
+          out[hookName] = makeObservableHook(source)
+        }
+        return out
+      }, [injected])
+      const useTabInfo = useMemo(() => () => ({ sidebar: { expanded: true }, tab: { visible: true } }), [])
+      const useSelection = useMemo(() => () => null, [])
+      const consumeSelection = useMemo(() => () => {}, [])
+
+      if (!entry || !sessionId || !storeInstance || typeof useProjection !== 'function' || typeof useSession !== 'function') {
+        return fallback
+      }
+
+      const tlLocale = (() => {
+        try {
+          const loc = pluginCtx && (pluginCtx.locale || (typeof pluginCtx.get === 'function' ? pluginCtx.get('locale') : undefined))
+          if (loc && typeof loc.bind === 'function') return loc.bind(entry.locale || 'timeline')
+        } catch { /* fallback below */ }
+        return (key) => key
+      })()
+
+      const injectedObj = injected && typeof injected === 'object' ? injected : {}
+      const { hooks: _hooks, consumeSelection: _consumeSelection, ...injectedActions } = injectedObj
+      const panelProps = {
+        sessionId,
+        useProjection,
+        useSession,
+        useStore,
+        actions: storeInstance.actions,
+        useTabInfo,
+        useSelection,
+        consumeSelection,
+        ...boundHooks,
+        ...injectedActions,
+        t: tlLocale,
+      }
+
+      return h('div', { className: 'dsh-orc-tlEmbed', 'data-role': role, 'data-timeline-embed': 'native' },
+        typeof onOpenSidebar === 'function'
+          ? h('div', { className: 'dsh-orc-tlEmbedBar' },
+            h('button', { type: 'button', className: 'dsh-orc-tlJump', onClick: onOpenSidebar }, t('timelineOpenSidebar')))
+          : null,
+        h(TimelinePanelErrorBoundary, { fallback },
+          h(entry.component, panelProps)))
+    }
+
     /**
      * Transcript card for one Planner or Executor phase (tool latest, ask/todo,
      * replies). Reply display follows the TUI rules: every reply is shown —
@@ -5279,6 +5475,10 @@ window.__ModuleLoader__.load({
       const liveView = typeof props.useProjection === 'function' ? props.useProjection('orchestrator') : undefined
       const hasSessionHook = typeof props.useSession === 'function'
       const sessionRunning = hasSessionHook ? props.useSession(s => Boolean(s && s.running)) : undefined
+      const hookedSessionId = hasSessionHook
+        ? props.useSession(s => (s && typeof s.sessionId === 'string' ? s.sessionId : undefined))
+        : undefined
+      const cardSessionId = typeof props.sessionId === 'string' && props.sessionId !== '' ? props.sessionId : hookedSessionId
       const [openReplies, setOpenReplies] = useState({})
       const [showReport, setShowReport] = useState(() => cardFoldStore.get('executorReport') ?? true)
       // Last rendered live counter values, so a changed number can flash once.
@@ -5616,7 +5816,7 @@ window.__ModuleLoader__.load({
           if (!items || items.length === 0) return null
           return h('ul', { className: parent === null ? 'dsh-orc-tlList' : 'dsh-orc-tlSub' },
             ...items.map(item => h('li', { key: `tl-${item.id}`, className: 'dsh-orc-tlLi' },
-              h('div', { className: 'dsh-orc-tlRow', 'data-state': item.status, 'data-kind': item.kind },
+              h('div', { className: 'dsh-orc-tlItemRow', 'data-state': item.status, 'data-kind': item.kind },
                 h('span', { className: 'dsh-orc-tlMark' }, glyphOf(item.status)),
                 item.kind === 'leaf' ? h('span', { className: 'dsh-orc-tlId' }, `[${item.id}]`) : null,
                 h('span', { className: 'dsh-orc-tlTitle', title: item.title }, item.title),
@@ -5636,8 +5836,7 @@ window.__ModuleLoader__.load({
           : null
         const openSidebar = () => {
           try {
-            const sid = props && props.sessionId ? props.sessionId : undefined
-            if (sr && typeof sr.openTabIn === 'function' && sid) sr.openTabIn(sid, 'timeline')
+            if (sr && typeof sr.openTabIn === 'function' && cardSessionId) sr.openTabIn(cardSessionId, 'timeline')
           } catch { /* optional sidebar */ }
         }
         return h('div', { className: 'dsh-orc-tlBox', 'data-role': role },
@@ -5713,7 +5912,36 @@ window.__ModuleLoader__.load({
                     : null)
             })))
         : timeline !== null
-          ? renderTimelineBox(timeline)
+          ? (() => {
+            const fallbackBox = renderTimelineBox(timeline)
+            const sr = pluginCtx
+              ? (typeof pluginCtx.get === 'function' ? pluginCtx.get('sidebarRight') : pluginCtx.sidebarRight)
+              : null
+            const canOpenSidebar = Boolean(sr && typeof sr.openTabIn === 'function' && cardSessionId)
+            const openSidebar = canOpenSidebar
+              ? () => {
+                try { sr.openTabIn(cardSessionId, 'timeline') } catch { /* optional sidebar */ }
+              }
+              : null
+            if (
+              !closed
+              && cardSessionId
+              && typeof props.useProjection === 'function'
+              && typeof props.useSession === 'function'
+              && resolveTimelinePanelEntry(pluginCtx) !== null
+            ) {
+              return h(EmbeddedTimelinePanel, {
+                sessionId: cardSessionId,
+                role,
+                useProjection: props.useProjection,
+                useSession: props.useSession,
+                onOpenSidebar: openSidebar,
+                fallback: fallbackBox,
+                t,
+              })
+            }
+            return fallbackBox
+          })()
           : todos.length > 0
           ? (() => {
             const isReviewPhase = !isExecutor && (data.reason === 'review' || data.reason === 'progress' || data.reason === 'tool-failures')
@@ -6073,7 +6301,7 @@ body[data-ds-dark-theme]{--orc-surface:var(--dsw-alias-bg-layer-1);--orc-surface
 .dsh-orc-tlHeadTitle{font-weight:650;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dsh-orc-tlHeadPct{font-weight:700;font-variant-numeric:tabular-nums}
 .dsh-orc-tlJump{margin-left:auto;border:1px solid var(--orc-accent-line);background:var(--orc-accent-soft);color:var(--orc-accent);border-radius:6px;padding:1px 7px;font-size:11px;font-weight:600;cursor:pointer}
-.dsh-orc-tlBar{display:flex;height:6px;border-radius:999px;overflow:hidden;background:var(--orc-chip);width:100%}
+.dsh-orc-tlBar{display:flex;height:6px;border-radius:999px;overflow:hidden;background:var(--orc-chip-bg);width:100%}
 .dsh-orc-tlSeg{display:block;height:100%}
 .dsh-orc-tlSeg[data-seg="done"]{background:var(--orc-ok)}
 .dsh-orc-tlSeg[data-seg="active"]{background:var(--orc-accent)}
@@ -6082,25 +6310,34 @@ body[data-ds-dark-theme]{--orc-surface:var(--dsw-alias-bg-layer-1);--orc-surface
 .dsh-orc-tlSeg[data-seg="pending"]{background:transparent}
 .dsh-orc-tlList,.dsh-orc-tlSub{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px}
 .dsh-orc-tlSub{margin-left:9px;padding-left:10px;border-left:1px solid var(--orc-border)}
-.dsh-orc-tlRow{display:flex;align-items:center;gap:5px;padding:2px 5px;border-radius:5px;font-size:12px;min-width:0}
-.dsh-orc-tlRow[data-kind="group"]{font-weight:650}
-.dsh-orc-tlRow[data-state="active"]{background:var(--orc-accent-soft)}
+.dsh-orc-tlItemRow{display:flex;align-items:center;gap:5px;padding:2px 5px;border-radius:5px;font-size:12px;min-width:0}
+.dsh-orc-tlItemRow[data-kind="group"]{font-weight:650}
+.dsh-orc-tlItemRow[data-state="active"]{background:var(--orc-accent-soft)}
 .dsh-orc-tlMark{flex:none;width:13px;text-align:center;font-weight:700}
-.dsh-orc-tlRow[data-state="done"] .dsh-orc-tlMark{color:var(--orc-ok)}
-.dsh-orc-tlRow[data-state="active"] .dsh-orc-tlMark{color:var(--orc-accent)}
-.dsh-orc-tlRow[data-state="paused"] .dsh-orc-tlMark,.dsh-orc-tlRow[data-state="blocked"] .dsh-orc-tlMark{color:var(--orc-warn)}
-.dsh-orc-tlId{flex:none;font-family:ui-monospace,Menlo,monospace;font-size:10.5px;color:var(--orc-muted);background:var(--orc-chip);padding:0 4px;border-radius:4px}
+.dsh-orc-tlItemRow[data-state="done"] .dsh-orc-tlMark{color:var(--orc-ok)}
+.dsh-orc-tlItemRow[data-state="active"] .dsh-orc-tlMark{color:var(--orc-accent)}
+.dsh-orc-tlItemRow[data-state="paused"] .dsh-orc-tlMark,.dsh-orc-tlItemRow[data-state="blocked"] .dsh-orc-tlMark{color:var(--orc-warn)}
+.dsh-orc-tlId{flex:none;font-family:ui-monospace,Menlo,monospace;font-size:10.5px;color:var(--dsw-alias-label-secondary);background:var(--orc-chip-bg);padding:0 4px;border-radius:4px}
 .dsh-orc-tlTitle{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dsh-orc-tlRow[data-state="done"] .dsh-orc-tlTitle{color:var(--orc-muted);text-decoration:line-through}
-.dsh-orc-tlPrio{flex:none;font-size:10px;font-weight:700;padding:0 4px;border-radius:4px;background:var(--orc-chip)}
-.dsh-orc-tlPrio[data-priority="P0"]{color:var(--orc-err);background:var(--orc-err-soft)}
+.dsh-orc-tlItemRow[data-state="done"] .dsh-orc-tlTitle{color:var(--dsw-alias-label-secondary);text-decoration:line-through}
+.dsh-orc-tlPrio{flex:none;font-size:10px;font-weight:700;padding:0 4px;border-radius:4px;background:var(--orc-chip-bg)}
+.dsh-orc-tlPrio[data-priority="P0"]{color:var(--orc-err);background:color-mix(in srgb,var(--orc-err) 14%,transparent)}
 .dsh-orc-tlPrio[data-priority="P1"]{color:var(--orc-warn);background:var(--orc-warn-soft)}
-.dsh-orc-tlPct{flex:none;font-size:10.5px;color:var(--orc-muted);font-variant-numeric:tabular-nums}
-.dsh-orc-tlTag{flex:none;font-size:10px;padding:0 5px;border-radius:999px;background:var(--orc-chip);color:var(--orc-muted)}
+.dsh-orc-tlPct{flex:none;font-size:10.5px;color:var(--dsw-alias-label-secondary);font-variant-numeric:tabular-nums}
+.dsh-orc-tlTag{flex:none;font-size:10px;padding:0 5px;border-radius:999px;background:var(--orc-chip-bg);color:var(--dsw-alias-label-secondary)}
 .dsh-orc-tlTag[data-state="done"]{color:var(--orc-ok);background:var(--orc-ok-soft)}
 .dsh-orc-tlTag[data-state="active"]{color:var(--orc-accent);background:var(--orc-accent-soft)}
 .dsh-orc-tlTag[data-state="paused"],.dsh-orc-tlTag[data-state="blocked"]{color:var(--orc-warn);background:var(--orc-warn-soft)}
-.dsh-orc-tlNote{margin-left:18px;font-size:10.5px;color:var(--orc-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dsh-orc-tlNote{margin-left:18px;font-size:10.5px;color:var(--dsw-alias-label-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dsh-orc-tlEmbed{position:relative;border:1px solid var(--orc-border);border-radius:9px;background:var(--orc-surface);overflow:hidden;min-width:0}
+.dsh-orc-tlEmbed[data-role="planner"]{border-color:var(--orc-accent-line)}
+.dsh-orc-tlEmbed[data-role="executor"]{border-color:var(--orc-ok-line)}
+.dsh-orc-tlEmbedBar{display:flex;justify-content:flex-end;padding:6px 10px 0}
+.dsh-orc-tlEmbed .dsh-timeline{height:auto;max-height:460px;overflow:auto;padding:10px 12px}
+.dsh-orc-tlEmbed .timeline-panel-header{display:none}
+.dsh-orc-tlEmbed .timeline-tabs{margin-bottom:12px}
+.dsh-orc-tlEmbed .timeline-tabs>button{padding:6px 0 8px}
+.dsh-orc-tlEmbed .timeline-tree-navigation{margin-bottom:10px;min-height:36px}
 .dsh-orc-todoCollapse{border:1px solid var(--orc-border-soft);border-radius:8px;background:var(--orc-surface);min-width:0;overflow:hidden}
 body[data-ds-dark-theme] .dsh-orc-todoCollapse{background:var(--orc-surface-sub)}
 .dsh-orc-todoCollapseBtn{width:100%;display:flex;align-items:center;gap:7px;padding:5px 9px;border:0;background:transparent;cursor:pointer;text-align:left;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;line-height:18px;min-width:0}
@@ -6236,7 +6473,7 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
 .dsh-orc-finalMetrics{margin-top:10px;padding-top:8px;border-top:1px solid var(--orc-border-soft)}
 .dsh-orc-nodeMetric[data-warn="1"]{color:var(--orc-err)}
 [data-orchestrator-muted][data-chat-group-part="response"],[data-orchestrator-muted][data-chat-group-part="reasoning"],[data-orchestrator-muted][data-chat-flow-kind="tool-call"],[data-orchestrator-muted][data-step-process]{display:none!important}
-.dsh-orc-dock{box-sizing:border-box;width:calc(100% - var(--dsh-composer-side-clearance) - var(--dsh-composer-side-clearance) - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset));margin:0 auto;display:flex;flex-direction:column;font-size:12px}
+.dsh-orc-dock{container-type:inline-size;container-name:orc-dock;box-sizing:border-box;width:calc(100% - var(--dsh-composer-side-clearance) - var(--dsh-composer-side-clearance) - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset) - var(--dsh-composer-dock-inset));margin:0 auto;display:flex;flex-direction:column;font-size:12px}
 .dsh-orc-bar{isolation:isolate;box-sizing:border-box;width:100%;max-width:calc(var(--dsh-composer-card-max-width) - 4 * var(--dsh-composer-dock-inset));--dsw-elevation-stroke-color:var(--orc-border);border-radius:var(--dsw-radius-md);height:32px;box-shadow:var(--dsw-elevation-panel),0 0 0 1px var(--orc-border-soft);border:0;align-items:center;gap:6px;margin:0 auto;padding:3px 9px;display:flex;position:relative;background:0 0;color:var(--dsw-alias-label-primary);font:inherit;text-align:left;min-width:0;overflow:visible}
 .dsh-orc-bar:before{z-index:-1;border-radius:inherit;background:var(--dsw-specific-menu);backdrop-filter:var(--dsw-menu-backdrop-filter);content:"";pointer-events:none;position:absolute;inset:0}
 .dsh-orc-bar[data-running="1"]:after{content:"";position:absolute;left:6px;right:6px;bottom:0;height:2px;border-radius:2px;pointer-events:none;background:linear-gradient(90deg,transparent,var(--orc-accent),var(--orc-ok),transparent);background-size:200% 100%;animation:dsh-orc-barSweep 1.8s linear infinite}
@@ -6263,7 +6500,7 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
 .dsh-orc-metric{flex:none;display:inline-flex;align-items:center;gap:3px;color:var(--dsw-alias-label-secondary);font-size:11.5px;font-variant-numeric:tabular-nums;line-height:20px;white-space:nowrap}
 .dsh-orc-metric .dsh-orc-ico{color:var(--dsw-alias-label-tertiary)}
 .dsh-orc-metric[data-warn="1"],.dsh-orc-metric[data-warn="1"] .dsh-orc-ico{color:var(--orc-err);font-weight:500}
-.dsh-orc-right{flex:1 1 0%;min-width:0;display:flex;align-items:center;justify-content:flex-end;gap:6px}
+.dsh-orc-right{flex:0 1 auto;margin-left:auto;min-width:0;display:flex;align-items:center;justify-content:flex-end;gap:6px}
 .dsh-orc-modelWrap{position:relative;flex:0 1 auto;min-width:0;max-width:100%;display:inline-flex;align-items:center;gap:4px;color:var(--dsw-alias-label-secondary);cursor:default;outline:none}
 .dsh-orc-modelWrap:focus-visible{outline:2px solid var(--dsw-alias-state-focus-border);outline-offset:2px;border-radius:4px}
 .dsh-orc-modelWrap .dsh-orc-ico{color:var(--dsw-alias-label-tertiary)}
@@ -6311,13 +6548,20 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
 .dsh-orc-phaseEmpty{flex:none;font-size:12px;color:var(--dsw-alias-label-tertiary);padding:4px 2px}
 .dsh-orc-tlRow{flex:none;display:flex;align-items:center;gap:8px;padding:6px 10px;border-radius:8px;border:1px solid var(--orc-border-soft);background:var(--orc-surface-sub);font-size:12px;flex-wrap:wrap}
 .dsh-orc-tlTime{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:var(--dsw-alias-label-tertiary);flex:none}
+@container orc-dock (max-width:640px){.dsh-orc-metric{display:none}}
+@container orc-dock (max-width:500px){.dsh-orc-think{display:none}.dsh-orc-model{max-width:110px}}
+@container orc-dock (max-width:390px){.dsh-orc-modelWrap{display:none}}
 @media (prefers-reduced-motion:reduce){.dsh-orc-replyChev,.dsh-orc-pulse,.dsh-orc-spinner,.dsh-orc-runDot,.dsh-orc-bar::after,.dsh-orc-modelTip,.dsh-orc-actSpark,.dsh-orc-actNum.dsh-orc-actBump,.dsh-orc-streamCaret{transition:none;animation:none}}
 `
 
-    /** Inject the dock stylesheet once. */
+    /** Inject or refresh the dock stylesheet. */
     function ensureDockCss() {
       if (typeof document === 'undefined') return
-      if (document.querySelector('style[data-dsh-orchestrator-dock]') !== null) return
+      const existing = document.querySelector('style[data-dsh-orchestrator-dock]')
+      if (existing !== null) {
+        if (existing.textContent !== DOCK_CSS) existing.textContent = DOCK_CSS
+        return
+      }
       const tag = document.createElement('style')
       tag.setAttribute('data-dsh-orchestrator-dock', '')
       tag.textContent = DOCK_CSS
@@ -6341,10 +6585,14 @@ body[data-ds-dark-theme] .dsh-orc-reply{background:var(--orc-surface-sub)}
 @media (prefers-reduced-motion:reduce){.dsh-orc-toggleSwitch,.dsh-orc-toggleSwitch::after{transition:none}}
 `
 
-    /** Inject the toggle stylesheet once. */
+    /** Inject or refresh the toggle stylesheet. */
     function ensureToggleCss() {
       if (typeof document === 'undefined') return
-      if (document.querySelector('style[data-dsh-orchestrator-toggle]') !== null) return
+      const existing = document.querySelector('style[data-dsh-orchestrator-toggle]')
+      if (existing !== null) {
+        if (existing.textContent !== TOGGLE_CSS) existing.textContent = TOGGLE_CSS
+        return
+      }
       const tag = document.createElement('style')
       tag.setAttribute('data-dsh-orchestrator-toggle', '')
       tag.textContent = TOGGLE_CSS
@@ -6531,10 +6779,14 @@ body[data-ds-dark-theme] .dsh-orc-cfg{
 }
 `
 
-    /** Inject the panel stylesheet once. */
+    /** Inject or refresh the panel stylesheet. */
     function ensurePanelCss() {
       if (typeof document === 'undefined') return
-      if (document.querySelector('style[data-dsh-orchestrator-panel]') !== null) return
+      const existing = document.querySelector('style[data-dsh-orchestrator-panel]')
+      if (existing !== null) {
+        if (existing.textContent !== PANEL_CSS) existing.textContent = PANEL_CSS
+        return
+      }
       const tag = document.createElement('style')
       tag.setAttribute('data-dsh-orchestrator-panel', '')
       tag.textContent = PANEL_CSS
@@ -7215,6 +7467,10 @@ body[data-ds-dark-theme] .dsh-orc-cfg{
       const raw = typeof props.useProjection === 'function' ? props.useProjection('orchestrator') : undefined
       const hasSessionHook = typeof props.useSession === 'function'
       const sessionRunning = hasSessionHook ? props.useSession(s => Boolean(s && s.running)) : undefined
+      const hookedSessionId = hasSessionHook
+        ? props.useSession(s => (s && typeof s.sessionId === 'string' ? s.sessionId : undefined))
+        : undefined
+      const cardSessionId = typeof props.sessionId === 'string' && props.sessionId !== '' ? props.sessionId : hookedSessionId
       // The global quota switch, fail-closed: until the live config form is
       // ready and says `quotaEnabled: true`, no chip renders and the store
       // (gated by the same snapshot) sends nothing. The subscription below
@@ -8192,7 +8448,7 @@ body[data-ds-dark-theme] .dsh-orc-cfg{
       inject: ['slots', 'locale', 'remote', 'remote:models', 'remote:session', 'uiConversation'],
       apply,
       __test: {
-        NS, ROW_KEY, BUNDLE_KEY, VIRTUAL, ROLE_RECORD, PHASE_RECORD, LIMITS, DOCK_CSS, TOGGLE_CSS, PANEL_CSS, dictionaries, normalize, showInSidebarOf, sidebarVisibleFromForm, timelineAutoOpenSidebarOf, installTimelineSidebarAutoOpenGuard, hostTimelineStateOf, combosOf, routeText, sameRoute, routeReady, routeTouched, validate, errorsToFields, diffOps, planSteps, stepChips, stripMarkdownLine, cardOf, mutePhaseReplies, isTranscriptMutation, modelLabel, REASON_KEYS, clockOf, plannerTimelineDefinition, executorTimelineDefinition, finalTimelineDefinition, offTimelineDefinition, OffBoundaryCard, statusKeyOf, OrchestratorPhaseCard, FinalReplyCard, CardMarkdown, cardCopyText, copyToClipboard, CardActions,
+        NS, ROW_KEY, BUNDLE_KEY, VIRTUAL, ROLE_RECORD, PHASE_RECORD, LIMITS, DOCK_CSS, TOGGLE_CSS, PANEL_CSS, ensureDockCss, resolveTimelinePanelEntry, EmbeddedTimelinePanel, dictionaries, normalize, showInSidebarOf, sidebarVisibleFromForm, timelineAutoOpenSidebarOf, installTimelineSidebarAutoOpenGuard, hostTimelineStateOf, combosOf, routeText, sameRoute, routeReady, routeTouched, validate, errorsToFields, diffOps, planSteps, stepChips, stripMarkdownLine, cardOf, mutePhaseReplies, isTranscriptMutation, modelLabel, REASON_KEYS, clockOf, plannerTimelineDefinition, executorTimelineDefinition, finalTimelineDefinition, offTimelineDefinition, OffBoundaryCard, statusKeyOf, OrchestratorPhaseCard, FinalReplyCard, CardMarkdown, cardCopyText, copyToClipboard, CardActions,
         flowKindOf, reasoningTextOf, liveThinkTextOf, responseTextOf, liveResponseTextOf, sameReplyPreview, THINK_SPAN_BOUNDARY_KINDS,
         inspectorStore, OrchestratorInspector, phaseLogOf, inspectorReplyCountOf,
         CARD_FOLD_KEY, CARD_FOLD_KEYS, cardFoldStore,

@@ -18,6 +18,9 @@ interface Mod {
     VIRTUAL: string
     DOCK_CSS: string
     PANEL_CSS: string
+    ensureDockCss: () => void
+    resolveTimelinePanelEntry: (host: unknown) => { options?: { key?: string }, component?: unknown, store?: unknown, inject?: unknown, locale?: string } | null
+    EmbeddedTimelinePanel: (props: Record<string, unknown>) => unknown
     normalize: (value: unknown) => Draft
     showInSidebarOf: (value: unknown) => boolean
     sidebarVisibleFromForm: (form: unknown) => boolean
@@ -4219,7 +4222,7 @@ describe('the dock displays whole-session state and phase cards live in the tran
     //   assert.match(__test.DOCK_CSS, /\.dsh-orc-replyPreview\{[^}]*white-space:nowrap[^}]*overflow:hidden[^}]*text-overflow:ellipsis/)
     assert.match(__test.DOCK_CSS, /\.dsh-orc-replyPreview\{[^}]*display:-webkit-box[^}]*-webkit-line-clamp:2[^}]*-webkit-box-orient:vertical[^}]*white-space:normal[^}]*overflow:hidden/)
     assert.match(__test.DOCK_CSS, /\.dsh-orc-toolContent\{[^}]*white-space:nowrap[^}]*overflow:hidden[^}]*text-overflow:ellipsis/)
-    assert.match(__test.DOCK_CSS, /\.dsh-orc-right\{[^}]*flex:1 1 0%[^}]*min-width:0/)
+    assert.match(__test.DOCK_CSS, /\.dsh-orc-right\{[^}]*flex:0 1 auto;margin-left:auto;min-width:0/)
     assert.match(__test.DOCK_CSS, /\.dsh-orc-model\{[^}]*text-overflow:ellipsis;white-space:nowrap;overflow:hidden/)
     assert.match(__test.DOCK_CSS, /\.dsh-orc-modelWrap:hover \.dsh-orc-modelTip[^}]*opacity:1/)
     // Three-window opencode text needs ~130px; the old 110px cap clipped it.
@@ -5632,6 +5635,114 @@ describe('settings autosave', () => {
     assert.equal(warn!.children[0], 'autosaveInvalid', 'the shared warning copy shows on the blocked row')
     assert.equal(warn!.props['aria-invalid'], undefined, 'the blocked field is not flagged invalid')
     assert.ok(byProp(after, 'data-error').some(p => p['data-error'] === 'executorStepCap'), 'the invalid field keeps its own red error')
+  })
+
+  it('issue #68: clears stale warn feedback after a subsequent valid save or clean no-op, and footer reflects accepted config only', async () => {
+    const footerTextOf = (page: unknown): string => {
+      const walk = (node: unknown): FakeElement[] => {
+        if (node === null || node === undefined || typeof node !== 'object') return []
+        if (Array.isArray(node)) return node.flatMap(walk)
+        const el = node as FakeElement
+        return [
+          ...(el.props && el.props['data-footer'] !== undefined ? [el] : []),
+          ...(Array.isArray(el.children) ? el.children.flatMap(walk) : []),
+        ]
+      }
+      const el = walk(page)[0]
+      assert.ok(el, 'footer renders')
+      return textsOf(el).join(' ')
+    }
+
+    // 1. Combo repro: create agent-plan, set Planner only (blocked -> warn),
+    // verify footer still shows unconfigured accepted state; then fill Executor
+    // -> save succeeds, Planner's stale warn clears, Executor shows saved, footer updates.
+    const { render, byProp, calls } = mount({ combos: {} })
+    const initial = render()
+    const comboInput = byProp(initial, 'data-field').find(p => p['data-field'] === 'comboNew')
+    ;(comboInput!['onChange'] as (e: { target: { value: string } }) => void)({ target: { value: 'agent-plan' } })
+    const createBtn = byProp(render(), 'data-action').find(p => p['data-action'] === 'comboNew')
+    ;(createBtn!['onClick'] as () => void)()
+    await new Promise(resolve => setImmediate(resolve))
+    const callsAfterCreate = calls.length
+
+    const findRoleSections = (node: unknown): FakeElement[] => {
+      if (node === null || node === undefined || typeof node !== 'object') return []
+      if (Array.isArray(node)) return node.flatMap(findRoleSections)
+      const el = node as FakeElement
+      return [
+        ...(el.type === __test.RoleSection ? [el] : []),
+        ...(Array.isArray(el.children) ? el.children.flatMap(findRoleSections) : []),
+      ]
+    }
+    const roleSectionOf = (role: string): FakeElement => {
+      const found = findRoleSections(render()).find(el => el.props['role'] === role)
+      assert.ok(found, `${role} RoleSection renders`)
+      return found
+    }
+    const onRouteOf = (role: string, fieldName: string, value: string) => {
+      ;(roleSectionOf(role).props['onRoute'] as (r: string, f: string, v: string) => void)(role, fieldName, value)
+    }
+
+    onRouteOf('planner', 'provider', 'p')
+    await new Promise(resolve => setImmediate(resolve))
+    onRouteOf('planner', 'model', 'strong')
+    await new Promise(resolve => setImmediate(resolve))
+
+    assert.equal(calls.length, callsAfterCreate, 'incomplete combo must not save')
+    const blockedPage = render()
+    const blockedPlannerFb = (findRoleSections(blockedPage).find(el => el.props['role'] === 'planner')?.props['feedback'] as FakeElement | null)
+    assert.equal(blockedPlannerFb?.props['data-feedback-state'], 'warn')
+    assert.match(footerTextOf(blockedPage), /notConfigured → notConfigured/, 'footer must show accepted empty routes, not unsaved planner draft')
+
+    onRouteOf('executor', 'provider', 'p')
+    await new Promise(resolve => setImmediate(resolve))
+    onRouteOf('executor', 'model', 'cheap')
+    await new Promise(resolve => setImmediate(resolve))
+
+    assert.equal(calls.length, callsAfterCreate + 1, 'complete combo saves once')
+    const savedPage = render()
+    const savedPlannerFb = (findRoleSections(savedPage).find(el => el.props['role'] === 'planner')?.props['feedback'] as FakeElement | null)
+    const savedExecutorFb = (findRoleSections(savedPage).find(el => el.props['role'] === 'executor')?.props['feedback'] as FakeElement | null)
+    assert.equal(savedPlannerFb, null, 'stale warn on planner clears once combo saves')
+    assert.equal(savedExecutorFb?.props['data-feedback-state'], 'saved')
+    assert.match(footerTextOf(savedPage), /p\/strong → p\/cheap/, 'footer updates to confirmed accepted combo routes')
+
+    // 2. Clean no-op (reverting invalid edit) clears warn feedback too; refused enabled toggle does not leak into footer.
+    const rig2 = mount({ enabled: false })
+    const cap2 = rig2.byProp(rig2.render(), 'data-field').find(p => p['data-field'] === 'executorStepCap')
+    ;(cap2!['onChange'] as (e: { target: { value: string } }) => void)({ target: { value: '9999' } })
+    await tick(500)
+    const enabled2 = rig2.byProp(rig2.render(), 'data-field').find(p => p['data-field'] === 'enabled')
+    ;(enabled2!['onChange'] as (e: { target: { checked: boolean } }) => void)({ target: { checked: true } })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(fbOf(rig2.render(), 'enabled')?.props['data-feedback-state'], 'warn')
+    assert.match(footerTextOf(rig2.render()), /currentOff/, 'unsaved enabled=true must not remove currentOff from footer')
+    const capRevert = rig2.byProp(rig2.render(), 'data-field').find(p => p['data-field'] === 'executorStepCap')
+    ;(capRevert!['onChange'] as (e: { target: { value: string } }) => void)({ target: { value: '0' } })
+    ;(capRevert!['onBlur'] as () => void)()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(fbOf(rig2.render(), 'enabled'), undefined, 'resolving invalid edit clears stale warn feedback')
+
+    // 2b. Clean no-op (ops.length === 0) clears warn feedback too.
+    const rig2b = mount({ enabled: false, executorStepCap: 0 })
+    const cap2b = rig2b.byProp(rig2b.render(), 'data-field').find(p => p['data-field'] === 'executorStepCap')
+    ;(cap2b!['onChange'] as (e: { target: { value: string } }) => void)({ target: { value: '9999' } })
+    const en2b = rig2b.byProp(rig2b.render(), 'data-field').find(p => p['data-field'] === 'enabled')
+    ;(en2b!['onChange'] as (e: { target: { checked: boolean } }) => void)({ target: { checked: false } })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(fbOf(rig2b.render(), 'enabled')?.props['data-feedback-state'], 'warn')
+    const cap2bRevert = rig2b.byProp(rig2b.render(), 'data-field').find(p => p['data-field'] === 'executorStepCap')
+    ;(cap2bRevert!['onChange'] as (e: { target: { value: string } }) => void)({ target: { value: '0' } })
+    ;(cap2bRevert!['onBlur'] as () => void)()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(rig2b.calls.length, 0, 'clean revert sends zero ops')
+    assert.equal(fbOf(rig2b.render(), 'enabled'), undefined, 'clean no-op clears stale warn feedback')
+
+    const rig3 = mount({ enabled: false }, async () => false)
+    const en3 = rig3.byProp(rig3.render(), 'data-field').find(p => p['data-field'] === 'enabled')
+    ;(en3!['onChange'] as (e: { target: { checked: boolean } }) => void)({ target: { checked: true } })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.match(footerTextOf(rig3.render()), /currentOff/, 'refused enabled write must not flip footer')
   })
 
   it('queued and settled writes keep each field feedback on its own row (no cross-talk)', async () => {
@@ -8657,5 +8768,225 @@ describe('per-round reply metadata (time & round)', () => {
     assert.match(execTxt, /🌳 聚合原型 v3 改进/)
     assert.match(execTxt, /\[plan-v3\]/)
     assert.match(execTxt, /\[impl-v3\]/)
+  })
+
+  it('OrchestratorPhaseCard embeds native dsh-timeline Panel on live cards and falls back cleanly on closed/absent cards', () => {
+    const sampleTimeline = {
+      treeId: 'tree-embed',
+      title: '内嵌原生面板测试',
+      progress: 0.5,
+      status: 'active',
+      counts: { done: 1, active: 1, pending: 0, blocked: 0, paused: 0, total: 2 },
+      tasks: [
+        { id: 't1', parent: null, title: '第一步', kind: 'leaf', status: 'done', progress: 1, done: [1, 1], weight: 1, note: '' },
+        { id: 't2', parent: null, title: '第二步', kind: 'leaf', status: 'active', progress: 0, done: [0, 1], weight: 1, note: '' },
+      ],
+    }
+
+    const receivedProps: Array<Record<string, unknown>> = []
+    let storeCreatedFor: string | undefined
+    let selectionConsumed = 0
+    const FakeTimelinePanel = (p: Record<string, unknown>) => {
+      receivedProps.push(p)
+      return { type: 'div', props: { 'data-fake-native-timeline': '1' }, children: ['NATIVE_TIMELINE_PANEL'] }
+    }
+    const clockSrc = { getSnapshot: () => 123456, subscribe: () => () => {} }
+    const settingsSrc = { getSnapshot: () => ({ status: 'ready', value: { progressDecimals: 2 } }), subscribe: () => () => {} }
+    const localeSrc = { getSnapshot: () => ({ active: 'zh' }), subscribe: () => () => {} }
+    const selectionSrc = { getSnapshot: () => 's-embed', subscribe: () => () => {} }
+    const tlEntry = {
+      options: { key: '@deepseek-ai/dsh-timeline' },
+      locale: 'timeline',
+      store: {
+        create: (sid: string) => {
+          storeCreatedFor = sid
+          return {
+            getSnapshot: () => ({ tab: 'tasks', tree: null, details: { tasks: [], timeline: [] } }),
+            subscribe: () => () => {},
+            actions: { update: () => {} },
+          }
+        },
+      },
+      inject: () => ({
+        hooks: { clock: clockSrc, settings: settingsSrc, selection: selectionSrc, locale: localeSrc },
+        consumeSelection: () => { selectionConsumed += 1 },
+        requestTask: async () => {},
+      }),
+      component: FakeTimelinePanel,
+    }
+
+    const { ctx } = fakeContext()
+    const ctxWithSlots = {
+      ...ctx,
+      slots: {
+        ...ctx.slots,
+        entriesOfSlot: (key: string) => (key === 'sidebar.right.pane.tab' ? [tlEntry] : []),
+        subscribe: () => () => {},
+      },
+      sidebarRight: { openTabIn: () => 'tab-1' },
+      get: (name: string) => (name === 'sidebarRight' ? { openTabIn: () => 'tab-1' } : (ctx.get as (n: string) => unknown)(name)),
+    }
+    mod.apply(ctxWithSlots)
+    try {
+      assert.equal(__test.resolveTimelinePanelEntry(ctxWithSlots), tlEntry)
+
+      // 1. Live open card mounts native EmbeddedTimelinePanel with isolated store and noop selection
+      resetFakeState()
+      const liveEl = renderWithState(() => __test.OrchestratorPhaseCard({
+        t: (key: string) => __test.dictionaries.zh?.[key] ?? key,
+        useSession: (sel: (s: Record<string, unknown>) => unknown) => sel({ running: true, sessionId: 's-embed' }),
+        useProjection: (name: string) => (name === 'orchestrator' ? {
+          role: 'planner',
+          activeCard: {
+            openSeq: 200,
+            role: 'planner',
+            startedAt: Date.now(),
+            latestTool: null,
+            asks: [],
+            todos: [],
+            replies: [],
+            timeline: sampleTimeline,
+          },
+        } : { trees: [] }),
+        node: {
+          data: {
+            seq: 200,
+            time: Date.now(),
+            role: 'planner',
+            reason: 'user',
+            reviewRound: 0,
+            plan: '',
+            model: 'glm-5.4 · max',
+            closed: false,
+            closedReason: '',
+            closedCard: null,
+            phase: null,
+            phaseSteps: null,
+          },
+        },
+      }))
+      const embeds = propsOf(liveEl, 'dsh-orc-tlEmbed')
+      assert.equal(embeds.length, 1, 'live open card wraps native Timeline panel')
+      assert.equal(embeds[0]!['data-timeline-embed'], 'native')
+
+      // Expand EmbeddedTimelinePanel inside test tree
+      const walkEmbed = (node: unknown): unknown => {
+        if (node === null || node === undefined || typeof node !== 'object') return null
+        if (Array.isArray(node)) {
+          for (const child of node) {
+            const hit = walkEmbed(child)
+            if (hit) return hit
+          }
+          return null
+        }
+        const el = node as FakeElement
+        if (el.type === __test.EmbeddedTimelinePanel) return el
+        if (Array.isArray(el.children)) return walkEmbed(el.children)
+        return null
+      }
+      const embedEl = walkEmbed(liveEl) as FakeElement | null
+      assert.ok(embedEl, 'EmbeddedTimelinePanel element is emitted')
+      resetFakeState()
+      const embedRendered = renderWithState(() => __test.EmbeddedTimelinePanel(embedEl!.props))
+      // Walk into the unexpanded FakeElement tree and invoke FakeTimelinePanel directly
+      const walkType = (node: unknown, target: unknown): FakeElement | null => {
+        if (node === null || node === undefined || typeof node !== 'object') return null
+        if (Array.isArray(node)) {
+          for (const child of node) {
+            const hit = walkType(child, target)
+            if (hit) return hit
+          }
+          return null
+        }
+        const el = node as FakeElement
+        if (el.type === target) return el
+        if (Array.isArray(el.children)) return walkType(el.children, target)
+        return null
+      }
+      const panelEl = walkType(embedRendered, FakeTimelinePanel)
+      assert.ok(panelEl, 'EmbeddedTimelinePanel emits native Timeline Panel element')
+      FakeTimelinePanel(panelEl!.props)
+      assert.equal(storeCreatedFor, 's-embed', 'isolated store created for sessionId')
+      assert.equal(receivedProps.length, 1, 'native Timeline Panel component rendered')
+      const panelProps = receivedProps[0]!
+      assert.equal(panelProps['sessionId'], 's-embed')
+      assert.equal(typeof panelProps['useClock'], 'function')
+      assert.equal(typeof panelProps['useSettings'], 'function')
+      assert.equal(typeof panelProps['useLocale'], 'function')
+      assert.equal(typeof panelProps['useStore'], 'function')
+      assert.equal((panelProps['useSelection'] as () => unknown)(), null, 'embedded panel must ignore sidebar selection signal')
+      ;(panelProps['consumeSelection'] as () => void)()
+      assert.equal(selectionConsumed, 0, 'embedded panel must never consume sidebar selection')
+      assert.deepEqual((panelProps['useTabInfo'] as () => unknown)(), { sidebar: { expanded: true }, tab: { visible: true } })
+      assert.equal(propsOf(embedRendered, 'dsh-orc-tlEmbed').length, 1)
+
+      // 2. Closed historical card keeps frozen dsh-orc-tlBox snapshot (does not mount live Panel)
+      resetFakeState()
+      const closedEl = renderWithState(() => __test.OrchestratorPhaseCard({
+        t: (key: string) => __test.dictionaries.zh?.[key] ?? key,
+        useSession: (sel: (s: Record<string, unknown>) => unknown) => sel({ running: false, sessionId: 's-embed' }),
+        useProjection: () => undefined,
+        node: {
+          data: {
+            seq: 200,
+            time: Date.now(),
+            role: 'planner',
+            reason: 'user',
+            reviewRound: 0,
+            plan: '# Plan',
+            model: 'glm-5.4 · max',
+            closed: true,
+            closedReason: 'handoff',
+            closedCard: {
+              openSeq: 200,
+              role: 'planner',
+              startedAt: Date.now() - 1000,
+              latestTool: null,
+              asks: [],
+              todos: [],
+              replies: [],
+              timeline: sampleTimeline,
+            },
+            phase: { toolCalls: 1, toolFailures: 0, reasoningBlocks: 0 },
+            phaseSteps: 1,
+          },
+        },
+      }))
+      assert.equal(propsOf(closedEl, 'dsh-orc-tlEmbed').length, 0, 'closed card must not mount live Timeline Panel')
+      assert.equal(propsOf(closedEl, 'dsh-orc-tlBox').length, 1, 'closed card keeps frozen dsh-orc-tlBox snapshot')
+    } finally {
+      mod.apply(fakeContext().ctx)
+    }
+  })
+
+  it('DOCK_CSS fixes tlItemRow collision, undefined tokens, dock overlap, and ensureDockCss refreshes stale style tags', () => {
+    assert.match(__test.DOCK_CSS, /\.dsh-orc-tlItemRow\{/)
+    assert.doesNotMatch(__test.DOCK_CSS, /\.dsh-orc-tlRow\[data-kind=/)
+    assert.doesNotMatch(__test.DOCK_CSS, /var\(--orc-chip\)/)
+    assert.doesNotMatch(__test.DOCK_CSS, /var\(--orc-muted\)/)
+    assert.doesNotMatch(__test.DOCK_CSS, /var\(--orc-err-soft\)/)
+    assert.match(__test.DOCK_CSS, /container-name:orc-dock/)
+    assert.match(__test.DOCK_CSS, /@container orc-dock \(max-width:640px\)/)
+    assert.match(__test.DOCK_CSS, /\.dsh-orc-tlEmbed\b/)
+
+    const prevDoc = (globalThis as { document?: unknown }).document
+    const existingTag = {
+      textContent: '/* stale */',
+      setAttribute: () => {},
+    }
+    let appended = 0
+    ;(globalThis as { document?: unknown }).document = {
+      querySelector: (sel: string) => (sel === 'style[data-dsh-orchestrator-dock]' ? existingTag : null),
+      createElement: () => ({ textContent: '', setAttribute: () => {} }),
+      head: { appendChild: () => { appended += 1 } },
+    }
+    try {
+      __test.ensureDockCss()
+      assert.equal(appended, 0, 'reuses existing style tag')
+      assert.equal(existingTag.textContent, __test.DOCK_CSS, 'refreshes stale style tag on hot reload')
+    } finally {
+      if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document
+      else (globalThis as { document?: unknown }).document = prevDoc
+    }
   })
 })
