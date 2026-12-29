@@ -28,6 +28,7 @@ function makeFakeConfig(timelineReportStyle = true) {
     quotaEnabled: makeVolatile(false),
     showInSidebar: makeVolatile(true),
     timelineReportStyle: makeVolatile(timelineReportStyle),
+    timelineAutoOpenSidebar: makeVolatile(false),
     decisionEnabled: makeVolatile(false),
     decisionClassify: makeVolatile(false),
     decisionReview: makeVolatile(false),

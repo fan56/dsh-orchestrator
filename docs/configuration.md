@@ -43,6 +43,7 @@ A persistent scope bar above the tabs switches between the global scope and a wo
 | `plannerSkills` | Skill names preloaded for the planner when absent from the visible session surface (including user-only skills with `disable-model-invocation: true`); config/YAML only, no settings-page control | `[]` |
 | `plannerExtraTools` | Extra tool names allowed for the planner beyond the built-in allowlist (case-sensitive exact names; a workspace override replaces the global list, and an explicit `[]` clears it) | `[]` |
 | `quotaEnabled` | Show the dock quota chip and allow usage queries (global only) | `false` |
+| `timelineAutoOpenSidebar` | Auto-open Timeline's right side panel when the first task tree appears while using Orchestrator on wide viewports (global only; non-orchestrator sessions are unaffected) | `false` |
 | `decisionEnabled` | Master switch for the optional decision layer; off = zero decision calls | `false` |
 | `decisionClassify` | Let the decision model classify the incoming user turn | `false` |
 | `decisionReview` | Pre-screen the executor's report before the planner reviews it | `false` |
@@ -59,7 +60,7 @@ A persistent scope bar above the tabs switches between the global scope and a wo
 | `taskTimeoutMs` | Per-task timeout in milliseconds: `0` = no timeout, or `30000–3600000` (sends a graceful-stop message on timeout, then force-stops after a 5 min grace window) | `1200000` |
 | `parallelFailurePolicy` | How parallel execution reacts when a sibling task fails: `continue` or `fail-fast` | `continue` |
 
-All ten `decision*` keys (including `decisionLogRetentionDays`) are global — there is no per-workspace override for them. `quotaEnabled` and `plannerSkills` are global as well and are not part of the workspace override schema.
+All ten `decision*` keys (including `decisionLogRetentionDays`) are global — there is no per-workspace override for them. `quotaEnabled`, `timelineAutoOpenSidebar`, and `plannerSkills` are global as well and are not part of the workspace override schema.
 
 The same thing as YAML (profile `cordis.patch.yml`):
 

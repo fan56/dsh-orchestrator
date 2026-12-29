@@ -21,6 +21,28 @@ interface Mod {
     normalize: (value: unknown) => Draft
     showInSidebarOf: (value: unknown) => boolean
     sidebarVisibleFromForm: (form: unknown) => boolean
+    timelineAutoOpenSidebarOf: (value: unknown) => boolean
+    installTimelineSidebarAutoOpenGuard: (deps: {
+      sidebar: {
+        mounted: { getSnapshot: () => string | undefined, subscribe: (fn: () => void) => () => void }
+        openTabIn: (sessionId: string, kind: string, options?: unknown) => unknown
+        isExpanded?: () => boolean
+        active?: () => { kind?: string } | undefined
+      }
+      sessions: {
+        binding: (sessionId: string) => {
+          session: {
+            projections: {
+              faceOf: (key: string) => { getSnapshot: () => unknown, subscribe: (fn: () => void) => () => void } | undefined
+            }
+          }
+        } | undefined
+      }
+      getOrchestratorForm?: () => { getSnapshot: () => { status: string, value?: Record<string, unknown> } } | undefined
+      getTimelineForm?: () => { getSnapshot: () => { status: string, value?: Record<string, unknown> }, subscribe: (fn: () => void) => () => void } | undefined
+      getCatalogDefault?: () => { provider?: string, model?: string } | null
+      matchMediaFn?: (query: string) => { matches: boolean }
+    }) => { dispose: () => void, resync: () => void }
     hostTimelineStateOf?: (toolCatalogReply: unknown, host?: unknown) => 'on' | 'off' | 'unknown'
     combosOf?: (value: unknown) => Record<string, { planner: Route, executor: Route }>
     comboOptionsOf?: (values: unknown, catalog: unknown) => { name: string, model: string }[]
@@ -186,6 +208,7 @@ interface Draft {
   enabled: boolean
   workspaceScoped?: boolean
   showInSidebar?: boolean
+  timelineAutoOpenSidebar?: boolean
   planner: Route
   executor: Route
   combos?: Record<string, { planner: Route, executor: Route }>
@@ -440,6 +463,7 @@ const draft = (over: Partial<Draft> = {}): Draft => ({
   enabled: true,
   workspaceScoped: true,
   showInSidebar: true,
+  timelineAutoOpenSidebar: false,
   planner: route('p', 'strong'),
   executor: route('p', 'cheap', 'low'),
   combos: {},
@@ -538,6 +562,7 @@ describe('draft normalization', () => {
       workspaceScoped: true,
       showInSidebar: true,
       timelineReportStyle: true,
+      timelineAutoOpenSidebar: false,
       planner: route('', ''),
       executor: route('', ''),
       combos: {},
@@ -642,6 +667,19 @@ describe('draft normalization', () => {
     assert.deepEqual(__test.diffOps(draft({ showInSidebar: true }), draft({ showInSidebar: false })), [
       { op: 'set', path: ['showInSidebar'], value: false },
     ])
+  })
+
+  it('defaults timelineAutoOpenSidebar to false, diffs, stays global-only, and ignores non-boolean values', () => {
+    assert.equal(__test.timelineAutoOpenSidebarOf(undefined), false)
+    assert.equal(__test.normalize({}).timelineAutoOpenSidebar, false)
+    assert.equal(__test.normalize({ timelineAutoOpenSidebar: true }).timelineAutoOpenSidebar, true)
+    assert.equal(__test.normalize({ timelineAutoOpenSidebar: false }).timelineAutoOpenSidebar, false)
+    assert.equal(__test.normalize({ timelineAutoOpenSidebar: 'true' }).timelineAutoOpenSidebar, false)
+    assert.deepEqual(__test.diffOps(draft({ timelineAutoOpenSidebar: false }), draft({ timelineAutoOpenSidebar: true })), [
+      { op: 'set', path: ['timelineAutoOpenSidebar'], value: true },
+    ])
+    assert.equal(__test.applied(draft({ timelineAutoOpenSidebar: false }), { timelineAutoOpenSidebar: true }).timelineAutoOpenSidebar, false)
+    assert.equal(__test.applied(draft({ timelineAutoOpenSidebar: true }), { timelineAutoOpenSidebar: false }).timelineAutoOpenSidebar, true)
   })
 
   it('reads a stored route and ignores wrong types', () => {
@@ -8247,7 +8285,286 @@ describe('per-round reply metadata (time & round)', () => {
     assert.equal(banners[0]!['data-timeline-state'], 'unknown')
     const txt = textsOf(el).join(' ')
     assert.match(txt, /dsh-timeline/)
-    assert.match(txt, /Auto-open sidebar/)
+    assert.match(txt, /自动弹出 Timeline 右侧栏/)
+  })
+
+  it('FormBody renders timelineAutoOpenSidebar toggle defaulting to false and writes updates', () => {
+    const noticeKeys = [
+      'timelineAutoOpenSidebarTitle',
+      'timelineAutoOpenSidebarHintOn',
+      'timelineAutoOpenSidebarHintOff',
+      'timelineAutoOpenSidebarScopeOnly',
+    ]
+    for (const key of noticeKeys) {
+      assert.ok(__test.dictionaries.zh?.[key]?.trim(), `missing zh key ${key}`)
+      assert.ok(__test.dictionaries.en?.[key]?.trim(), `missing en key ${key}`)
+    }
+    const calls: { ops: unknown[], revision: unknown }[] = []
+    resetFakeState()
+    const el = renderWithState(() => __test.FormBody?.({
+      t: (key: string) => __test.dictionaries.zh?.[key] ?? key,
+      state: { status: 'ready', writable: true, value: __test.normalize({}), revision: 3 },
+      mutate: async (ops, revision) => { calls.push({ ops, revision }); return true },
+    }))
+    const toggle = propsOf(el, 'dsh-orc-cfg__switch').find(p => p['data-field'] === 'timelineAutoOpenSidebar')
+    assert.ok(toggle, 'timelineAutoOpenSidebar switch renders in FormBody')
+    assert.equal(toggle!['checked'], false)
+    ;(toggle!['onChange'] as (e: { target: { checked: boolean } }) => void)({ target: { checked: true } })
+    assert.deepEqual(calls, [{ ops: [{ op: 'set', path: ['timelineAutoOpenSidebar'], value: true }], revision: undefined }])
+  })
+
+  it('installTimelineSidebarAutoOpenGuard suppresses/allows auto-open only for Orchestrator sessions', async () => {
+    const flushMicrotasks = async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    }
+
+    const createSource = <T,>(initial: T) => {
+      let value = initial
+      const listeners = new Set<() => void>()
+      return {
+        getSnapshot: () => value,
+        subscribe: (fn: () => void) => {
+          listeners.add(fn)
+          return () => { listeners.delete(fn) }
+        },
+        set: (next: T) => {
+          value = next
+          for (const fn of [...listeners]) fn()
+        },
+      }
+    }
+
+    const createRig = (opts: {
+      sessionId?: string
+      initialTrees?: unknown[]
+      orcRole?: string | null
+      modelProvider?: string
+      orcAutoOpen?: boolean
+      orcStatus?: string
+      tlAutoOpen?: boolean
+      tlStatus?: string
+      wide?: boolean
+      timelineSubscribesFirst?: boolean
+      prototypeOpenTabIn?: boolean
+    } = {}) => {
+      const sid = opts.sessionId ?? 's-1'
+      const mounted = createSource<string | undefined>(sid)
+      const timeline = createSource({ trees: opts.initialTrees ?? [] })
+      const orc = createSource(opts.orcRole === undefined ? { role: 'planner' } : (opts.orcRole === null ? { role: null } : { role: opts.orcRole }))
+      const modelSelection = createSource({ next: opts.modelProvider ? { provider: opts.modelProvider, model: 'm' } : { provider: 'openai', model: 'gpt' } })
+      const orcForm = createSource<{ status: string, value?: Record<string, unknown> }>({
+        status: opts.orcStatus ?? 'ready',
+        value: opts.orcAutoOpen === undefined ? {} : { timelineAutoOpenSidebar: opts.orcAutoOpen },
+      })
+      const tlForm = createSource<{ status: string, value?: Record<string, unknown> }>({
+        status: opts.tlStatus ?? 'ready',
+        value: { autoOpenSidebar: opts.tlAutoOpen !== false },
+      })
+      const opened: Array<{ sessionId: string, kind: string, options: unknown }> = []
+      let expanded = false
+      let activeKind: string | undefined = undefined
+
+      const baseOpenTabIn = (sessionId: string, kind: string, options?: unknown) => {
+        opened.push({ sessionId, kind, options })
+        if (kind === 'timeline') {
+          expanded = true
+          activeKind = 'timeline'
+        }
+        return 'tab-1'
+      }
+
+      const proto = opts.prototypeOpenTabIn ? { openTabIn: baseOpenTabIn } : Object.prototype
+      const sidebar = Object.create(proto) as {
+        mounted: typeof mounted
+        openTabIn: typeof baseOpenTabIn
+        isExpanded: () => boolean
+        active: () => { kind?: string } | undefined
+      }
+      sidebar.mounted = mounted
+      sidebar.isExpanded = () => expanded
+      sidebar.active = () => (activeKind ? { kind: activeKind } : undefined)
+      if (!opts.prototypeOpenTabIn) sidebar.openTabIn = baseOpenTabIn
+
+      const sessions = {
+        binding: (id: string) => (id === sid ? {
+          session: {
+            projections: {
+              faceOf: (key: string) => {
+                if (key === 'timeline') return timeline
+                if (key === 'orchestrator') return orc
+                if (key === 'modelSelection') return modelSelection
+                return undefined
+              },
+            },
+          },
+        } : undefined),
+      }
+
+      // Simulated upstream dsh-timeline observer
+      let stopTlMock: (() => void) | undefined
+      const mountFakeTimelinePlugin = () => {
+        let hasTree: boolean | undefined = undefined
+        let firstTreePending = false
+        const observe = () => {
+          const view = timeline.getSnapshot()
+          if (hasTree !== true) {
+            firstTreePending = hasTree === false && view.trees.length > 0
+            hasTree = view.trees.length > 0
+          }
+          if (!firstTreePending) return
+          const snap = tlForm.getSnapshot()
+          if (snap.status === 'loading') return
+          firstTreePending = false
+          if (
+            snap.value?.autoOpenSidebar === true
+            && view.trees.length > 0
+            && !(mounted.getSnapshot() === sid && expanded && activeKind === 'timeline')
+            && opts.wide !== false
+          ) {
+            sidebar.openTabIn(sid, 'timeline')
+          }
+        }
+        const u1 = timeline.subscribe(observe)
+        const u2 = tlForm.subscribe(observe)
+        observe()
+        stopTlMock = () => { u1(); u2() }
+      }
+
+      if (opts.timelineSubscribesFirst) mountFakeTimelinePlugin()
+      const guard = __test.installTimelineSidebarAutoOpenGuard({
+        sidebar,
+        sessions,
+        getOrchestratorForm: () => orcForm,
+        getTimelineForm: () => tlForm,
+        matchMediaFn: () => ({ matches: opts.wide !== false }),
+      })
+      if (!opts.timelineSubscribesFirst) mountFakeTimelinePlugin()
+
+      return {
+        sid,
+        sidebar,
+        mounted,
+        timeline,
+        orc,
+        modelSelection,
+        orcForm,
+        tlForm,
+        opened,
+        baseOpenTabIn,
+        disposeAll: () => {
+          stopTlMock?.()
+          guard.dispose()
+        },
+        disposeGuard: () => guard.dispose(),
+      }
+    }
+
+    // 1. Default (false) + dsh-timeline subscribed BEFORE guard -> suppressed
+    {
+      const r = createRig({ timelineSubscribesFirst: true })
+      r.timeline.set({ trees: [{ id: 't1' }] })
+      await flushMicrotasks()
+      assert.equal(r.opened.length, 0)
+      r.disposeAll()
+    }
+
+    // 2. Default (false) + guard subscribed BEFORE dsh-timeline -> suppressed
+    {
+      const r = createRig({ timelineSubscribesFirst: false })
+      r.timeline.set({ trees: [{ id: 't1' }] })
+      await flushMicrotasks()
+      assert.equal(r.opened.length, 0)
+      r.disposeAll()
+    }
+
+    // 3. Deferred timeline-experimental settings (loading -> ready) -> suppressed in both orders
+    for (const first of [true, false]) {
+      const r = createRig({ timelineSubscribesFirst: first, tlStatus: 'loading', tlAutoOpen: true })
+      r.timeline.set({ trees: [{ id: 't1' }] })
+      assert.equal(r.opened.length, 0)
+      r.tlForm.set({ status: 'ready', value: { autoOpenSidebar: true } })
+      await flushMicrotasks()
+      assert.equal(r.opened.length, 0, `deferred settings must stay suppressed (timelineFirst=${first})`)
+      r.disposeAll()
+    }
+
+    // 4. Manual opens pass through while timelineAutoOpenSidebar is false
+    {
+      const r = createRig({ timelineSubscribesFirst: true })
+      // Before any tree (/timeline)
+      r.sidebar.openTabIn(r.sid, 'timeline')
+      assert.equal(r.opened.length, 1)
+      // Explicit options object
+      r.sidebar.openTabIn(r.sid, 'timeline', { openMode: 'foreground' })
+      assert.equal(r.opened.length, 2)
+      // After first tree burst is over (button click / TaskDock / TaskCard)
+      r.timeline.set({ trees: [{ id: 't1' }] })
+      assert.equal(r.opened.length, 2, 'auto-open still suppressed')
+      await flushMicrotasks()
+      r.sidebar.openTabIn(r.sid, 'timeline')
+      assert.equal(r.opened.length, 3, 'manual open after first tree passes through')
+      r.disposeAll()
+    }
+
+    // 5. Non-orchestrator session is untouched
+    {
+      const r = createRig({ timelineSubscribesFirst: true, orcRole: null, modelProvider: 'openai' })
+      r.timeline.set({ trees: [{ id: 't1' }] })
+      await flushMicrotasks()
+      assert.equal(r.opened.length, 1)
+      r.disposeAll()
+    }
+
+    // 6a. timelineAutoOpenSidebar: true + dsh-timeline opens synchronously -> no double open
+    {
+      const r = createRig({ timelineSubscribesFirst: true, orcAutoOpen: true, tlAutoOpen: true, wide: true })
+      r.timeline.set({ trees: [{ id: 't1' }] })
+      await flushMicrotasks()
+      assert.equal(r.opened.length, 1)
+      r.disposeAll()
+    }
+
+    // 6b. timelineAutoOpenSidebar: true + dsh-timeline autoOpenSidebar: false -> fallback opens once on wide viewport
+    {
+      const r = createRig({ timelineSubscribesFirst: true, orcAutoOpen: true, tlAutoOpen: false, wide: true })
+      r.timeline.set({ trees: [{ id: 't1' }] })
+      await flushMicrotasks()
+      assert.equal(r.opened.length, 1)
+      r.disposeAll()
+    }
+
+    // 6c. Narrow viewport skips fallback open even when timelineAutoOpenSidebar: true
+    {
+      const r = createRig({ timelineSubscribesFirst: true, orcAutoOpen: true, tlAutoOpen: false, wide: false })
+      r.timeline.set({ trees: [{ id: 't1' }] })
+      await flushMicrotasks()
+      assert.equal(r.opened.length, 0)
+      r.disposeAll()
+    }
+
+    // 7. dispose() cleanly restores both own-property and prototype-inherited openTabIn
+    {
+      const own = createRig({ prototypeOpenTabIn: false })
+      assert.notEqual(own.sidebar.openTabIn, own.baseOpenTabIn)
+      own.disposeGuard()
+      assert.equal(own.sidebar.openTabIn, own.baseOpenTabIn)
+      assert.equal(Object.prototype.hasOwnProperty.call(own.sidebar, 'openTabIn'), true)
+
+      const inherited = createRig({ prototypeOpenTabIn: true })
+      assert.equal(Object.prototype.hasOwnProperty.call(inherited.sidebar, 'openTabIn'), true)
+      inherited.disposeGuard()
+      assert.equal(Object.prototype.hasOwnProperty.call(inherited.sidebar, 'openTabIn'), false)
+      assert.equal(inherited.sidebar.openTabIn, inherited.baseOpenTabIn)
+    }
+
+    // 8. Mounting a session that already has trees does NOT auto-open even when timelineAutoOpenSidebar: true
+    {
+      const r = createRig({ initialTrees: [{ id: 'existing' }], orcAutoOpen: true, tlAutoOpen: false, wide: true })
+      await flushMicrotasks()
+      assert.equal(r.opened.length, 0)
+      r.disposeAll()
+    }
   })
 
   it('OrchestratorPhaseCard renders embedded Timeline without throwing ReferenceError (pluginCtx safe)', () => {
