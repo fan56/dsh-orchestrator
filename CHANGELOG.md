@@ -6,6 +6,18 @@
 
 - Switch license from Apache-2.0 to Apache 2.0-NC (source-available, No Claude exclusion; see LICENSE).
 
+## 1.22.0 (2026-12-29)
+
+### Added
+
+- Embed `@deepseek-ai/dsh-timeline`'s native right-sidebar `Panel` inside live open (`!closed`) Planner/Executor `OrchestratorPhaseCard` cards (`EmbeddedTimelinePanel`, `resolveTimelinePanelEntry`, `TimelinePanelErrorBoundary`, `useObservableSource`) using an isolated per-card store (`entry.store.create(sessionId)`), noop `useSelection`/`consumeSelection` (never hijacks sidebar `/timeline` selection), and stable `useTabInfo`; closed historical cards and hosts without Timeline render the frozen `dsh-orc-tlBox` snapshot.
+
+### Fixed
+
+- Fixed `#68`: Settings footer (`data-footer="save"`) now reflects Host-confirmed `accepted` state (`accepted.enabled === true` and `effectiveRoutes`) instead of unsaved draft state, and `clearWarnFeedback()` clears stale `'warn'` row feedback on successful or clean no-op `commit()` while preserving `'saved'`/`'saving'` entries on other rows.
+- Fixed narrow-width overlap in `.dsh-orc-dock` by adding CSS container queries (`container-type:inline-size;container-name:orc-dock` with `640px`, `500px`, `390px` breakpoints) and changing `.dsh-orc-right` to `flex:0 1 auto;margin-left:auto;min-width:0`.
+- Fixed CSS hot-reload and token/class collisions in `client/index.js`: `ensureDockCss`/`ensureToggleCss`/`ensurePanelCss` now update existing `<style>` tags when content changes; renamed fallback `.dsh-orc-tlRow` → `.dsh-orc-tlItemRow` to avoid colliding with Inspector's `.dsh-orc-tlRow`; replaced undefined `--orc-chip`/`--orc-muted`/`--orc-err-soft` tokens.
+
 ## 1.21.0 (2026-12-29)
 
 ### Added
