@@ -43,6 +43,7 @@ tab 栏上方常驻一条作用域栏，用于在全局与工作区之间切换�
 | `plannerSkills` | 为 planner 预加载的技能名，仅在会话可见面里没有该技能时注入（包含 `disable-model-invocation: true` 的用户专用技能）；仅支持配置/YAML，设置页没有对应控件 | `[]` |
 | `plannerExtraTools` | 在内置白名单之外额外放行给 planner 的工具名（大小写敏感、精确匹配；工作区覆盖为替换全局列表，显式 `[]` 表示清空） | `[]` |
 | `quotaEnabled` | 是否在 dock 显示额度芯片并允许用量查询（仅全局） | `false` |
+| `timelineAutoOpenSidebar` | 使用 Orchestrator 时，首次创建 Timeline 任务树是否自动弹出右侧栏（仅宽屏、仅全局；不影响未使用 Orchestrator 的会话） | `false` |
 | `decisionEnabled` | 可选决策层的总开关；关闭 = 零决策调用 | `false` |
 | `decisionClassify` | 用决策模型分类用户这一轮的输入 | `false` |
 | `decisionReview` | 在 planner 复核前预筛 executor 的报告 | `false` |
@@ -59,7 +60,7 @@ tab 栏上方常驻一条作用域栏，用于在全局与工作区之间切换�
 | `taskTimeoutMs` | 单个任务超时（毫秒）：`0` = 不限时，或 `30000–3600000`（超时先发消息通知平滑停止，5 分钟未结束再强制停止） | `1200000` |
 | `parallelFailurePolicy` | 并行任务中某个兄弟任务失败时的处理：`continue` 或 `fail-fast` | `continue` |
 
-十个 `decision*` 键（含 `decisionLogRetentionDays`）都是全局配置，没有按工作区覆盖。`quotaEnabled` 与 `plannerSkills` 同样是全局配置，不在工作区覆盖的结构里。
+十个 `decision*` 键（含 `decisionLogRetentionDays`）都是全局配置，没有按工作区覆盖。`quotaEnabled`、`timelineAutoOpenSidebar` 与 `plannerSkills` 同样是全局配置，不在工作区覆盖的结构里。
 
 同一份配置的 YAML 写法（profile 的 `cordis.patch.yml`）：
 

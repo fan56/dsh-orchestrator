@@ -43,6 +43,10 @@ window.__ModuleLoader__.load({
     const NS = 'dshOrchestrator'
     /** Loader entry id this bundle mounts; the Plugins pages and the sidebar panel both address it. */
     const ENTRY_ID = 'dsh-orchestrator'
+    /** Upstream Timeline config form id (matches `@deepseek-ai/dsh-timeline`). */
+    const TIMELINE_CONFIG_ID = 'timeline-experimental'
+    /** Viewport query matching dsh-timeline's wide-screen auto-open guard. */
+    const SIDEBAR_AUTO_OPEN_QUERY = '(width > 768px)'
     /** Main-panel key and sidebar entry id: one id, so the row opens the panel the sidebar names. */
     const PANEL_ID = 'orchestrator'
     /** Key the Plugins page dispatches for this bundle's row (see cordis.patch.yml). */
@@ -217,10 +221,14 @@ window.__ModuleLoader__.load({
         timelineReportStyleTitle: 'Timeline 报告去 AI 味语言优化',
         timelineReportStyleHintOn: '开：timeline-report 路由到 Planner，并附加精炼的 unslop / 说人话单行 JSON 约束。',
         timelineReportStyleHintOff: '关：仅使用 dsh-timeline 自带的报告提示词。',
+        timelineAutoOpenSidebarTitle: '自动弹出 Timeline 右侧栏',
+        timelineAutoOpenSidebarHintOn: '开：使用 Orchestrator 且首次创建 Timeline 任务树时，自动弹出右侧 Timeline 面板（仅宽屏）。不影响未使用 Orchestrator 的会话。',
+        timelineAutoOpenSidebarHintOff: '关（默认）：使用 Orchestrator 时不自动弹出右侧 Timeline 面板（阶段卡片与 Dock 已内嵌进度树；仍可随时手动点击「打开 Timeline ↗」或运行 /timeline）。不影响未使用 Orchestrator 的会话。',
+        timelineAutoOpenSidebarScopeOnly: '（仅全局作用域可改）',
         timelineNoticeOffTitle: '⚠ 想用 Timeline 任务树替代旧版 Todo？需先在宿主手动开启',
         timelineNoticeOffPill: '当前：旧版 Todo 模式',
         timelineNoticeOffDesc: '官方实验性插件 @deepseek-ai/dsh-timeline 默认关闭。dsh-orchestrator 不会替你强开，避免无提示改变已有 Todo 工作流。开启后自动切换为 Timeline 任务树（Web / dsh-opentui / dsh-tui-pi 卡片内嵌进度树、Dock 与 Inspector 同步支持）。',
-        timelineNoticeOffFoot: '无需修改 Orchestrator 配置，自动生效；关闭 Timeline 后自动回退为 Todo。若不想让右侧栏自动弹出，可在 Plugins → Timeline → Settings 关闭 Auto-open sidebar。',
+        timelineNoticeOffFoot: '无需修改 Orchestrator 配置，自动生效；关闭 Timeline 后自动回退为 Todo。使用 Orchestrator 时右侧栏默认不自动弹出，可在上方「自动弹出 Timeline 右侧栏」切换。',
         timelineNoticeOnTitle: '✓ 已检测到宿主开启 Timeline · 正在使用 Timeline 任务树模式',
         timelineNoticeOnPill: '当前：Timeline 已激活',
         timelineNoticeOnDesc: 'Planner 与 Executor 已共享 Timeline 任务树（替代旧版 todo_write），Web、dsh-opentui、dsh-tui-pi 均会在阶段卡片内嵌渲染树状进度。',
@@ -229,8 +237,8 @@ window.__ModuleLoader__.load({
         timelineNoticePathWebSteps: 'Plugins → More → Timeline → 开启',
         timelineNoticePathTuiLabel: 'TUI（opentui / tui-pi）：',
         timelineNoticePathTuiSteps: '/plugins → 启用 Timeline',
-        timelineNoticePathSidebarLabel: '不想自动弹右侧栏：',
-        timelineNoticePathSidebarSteps: 'Plugins → Timeline → Settings → 关闭 Auto-open sidebar',
+        timelineNoticePathSidebarLabel: '右侧栏自动弹出（Orchestrator）：',
+        timelineNoticePathSidebarSteps: '默认关闭 · 可在上方「自动弹出 Timeline 右侧栏」开启',
         timelineNoticePathFallbackLabel: '想回退到 Todo：',
         timelineNoticePathFallbackSteps: 'Plugins → Timeline → 关闭',
         noWorkspaces: '还没有已注册的工作区：先在左侧添加工作区，或先在全局作用域配置。',
@@ -591,10 +599,14 @@ window.__ModuleLoader__.load({
         timelineReportStyleTitle: 'Optimize Timeline report style',
         timelineReportStyleHintOn: 'On: route timeline-report to Planner with concise unslop / plain-language single-line JSON rules.',
         timelineReportStyleHintOff: 'Off: use only dsh-timeline\'s built-in report prompt.',
+        timelineAutoOpenSidebarTitle: 'Auto-open Timeline side panel',
+        timelineAutoOpenSidebarHintOn: 'On: automatically open the right Timeline side panel when the first task tree appears while using Orchestrator (wide viewports only). Non-orchestrator sessions are unaffected.',
+        timelineAutoOpenSidebarHintOff: 'Off (default): suppress Timeline’s auto-opening right side panel while using Orchestrator (task trees are already embedded in phase cards and the dock; manual open via "Open Timeline ↗" or /timeline still works). Non-orchestrator sessions are unaffected.',
+        timelineAutoOpenSidebarScopeOnly: '(global scope only)',
         timelineNoticeOffTitle: '⚠ Want Timeline task trees instead of Todo? Enable Timeline in the host first',
         timelineNoticeOffPill: 'Current: Legacy Todo',
         timelineNoticeOffDesc: 'The official experimental plugin @deepseek-ai/dsh-timeline is OFF by default. dsh-orchestrator does not force-enable it so existing Todo workflows are never altered silently. Once enabled, Timeline mode activates automatically across Web, dsh-opentui, and dsh-tui-pi.',
-        timelineNoticeOffFoot: 'No Orchestrator config change required; turning Timeline off falls back to Todo. To stop the right sidebar from auto-opening, turn off Auto-open sidebar under Plugins → Timeline → Settings.',
+        timelineNoticeOffFoot: 'No Orchestrator config change required; turning Timeline off falls back to Todo. While using Orchestrator, auto-opening the Timeline side panel defaults to off and can be toggled above ("Auto-open Timeline side panel").',
         timelineNoticeOnTitle: '✓ Host Timeline detected · Timeline task tree mode is active',
         timelineNoticeOnPill: 'Current: Timeline Active',
         timelineNoticeOnDesc: 'Planner and Executor now share Timeline task trees instead of todo_write, embedded directly inside Web, dsh-opentui, and dsh-tui-pi phase cards.',
@@ -603,8 +615,8 @@ window.__ModuleLoader__.load({
         timelineNoticePathWebSteps: 'Plugins → More → Timeline → Enable',
         timelineNoticePathTuiLabel: 'TUI (opentui / tui-pi):',
         timelineNoticePathTuiSteps: '/plugins → Enable Timeline',
-        timelineNoticePathSidebarLabel: 'Stop auto-open sidebar:',
-        timelineNoticePathSidebarSteps: 'Plugins → Timeline → Settings → Auto-open sidebar off',
+        timelineNoticePathSidebarLabel: 'Auto-open side panel (Orchestrator):',
+        timelineNoticePathSidebarSteps: 'Off by default · toggle "Auto-open Timeline side panel" above',
         timelineNoticePathFallbackLabel: 'Fall back to Todo:',
         timelineNoticePathFallbackSteps: 'Plugins → Timeline → Disable',
         noWorkspaces: 'No workspace is registered yet: add one in the sidebar first, or configure the global scope.',
@@ -914,6 +926,11 @@ window.__ModuleLoader__.load({
       return !(values !== null && typeof values === 'object' && values.timelineReportStyle === false)
     }
 
+    /** Whether Timeline's right sidebar auto-opens on first tree while using Orchestrator (schema default: off). */
+    function timelineAutoOpenSidebarOf(values) {
+      return values !== null && typeof values === 'object' && values.timelineAutoOpenSidebar === true
+    }
+
     /**
      * Detect whether the host currently has `@deepseek-ai/dsh-timeline` enabled
      * from the fetched tool catalog (authoritative) or the right-sidebar tabs
@@ -990,6 +1007,7 @@ window.__ModuleLoader__.load({
         workspaceScoped: scopedOf(values),
         showInSidebar: showInSidebarOf(values),
         timelineReportStyle: timelineReportStyleOf(values),
+        timelineAutoOpenSidebar: timelineAutoOpenSidebarOf(values),
         planner: routeOf(values, 'planner'),
         executor: routeOf(values, 'executor'),
         combos: combosOf(values),
@@ -1124,6 +1142,7 @@ window.__ModuleLoader__.load({
       put(['workspaceScoped'], next.workspaceScoped, accepted.workspaceScoped)
       put(['showInSidebar'], next.showInSidebar, accepted.showInSidebar)
       put(['timelineReportStyle'], next.timelineReportStyle, accepted.timelineReportStyle)
+      put(['timelineAutoOpenSidebar'], next.timelineAutoOpenSidebar, accepted.timelineAutoOpenSidebar)
       put(['quotaEnabled'], next.quotaEnabled, accepted.quotaEnabled)
       put(['parallelEnabled'], next.parallelEnabled, accepted.parallelEnabled)
       put(['parallelFailurePolicy'], next.parallelFailurePolicy, accepted.parallelFailurePolicy)
@@ -1419,6 +1438,7 @@ window.__ModuleLoader__.load({
         workspaceScoped: base.workspaceScoped,
         showInSidebar: base.showInSidebar,
         timelineReportStyle: base.timelineReportStyle,
+        timelineAutoOpenSidebar: base.timelineAutoOpenSidebar,
         planner: route('planner'),
         executor: route('executor'),
         combos: base.combos,
@@ -3300,6 +3320,25 @@ window.__ModuleLoader__.load({
             h('label', { htmlFor: 'dsh-orchestrator-timeline-report-style', style: S.label }, t('timelineReportStyleTitle')),
             h('p', { style: S.hint }, t(values.timelineReportStyle !== false ? 'timelineReportStyleHintOn' : 'timelineReportStyleHintOff')),
             fbSpan('timelineReportStyle'),
+          ),
+        ),
+        h('div', { style: S.switchRow },
+          h('input', {
+            id: 'dsh-orchestrator-timeline-auto-open-sidebar',
+            type: 'checkbox',
+            className: 'dsh-orc-cfg__switch',
+            style: S.switch,
+            checked: values.timelineAutoOpenSidebar === true,
+            disabled: disabled || scopedPath !== null,
+            'data-field': 'timelineAutoOpenSidebar',
+            onChange: event => { change(current => ({ ...current, timelineAutoOpenSidebar: event.target.checked }), { field: 'timelineAutoOpenSidebar' }) },
+          }),
+          h('div', {},
+            h('label', { htmlFor: 'dsh-orchestrator-timeline-auto-open-sidebar', style: S.label }, t('timelineAutoOpenSidebarTitle')),
+            h('p', { style: S.hint },
+              t(values.timelineAutoOpenSidebar === true ? 'timelineAutoOpenSidebarHintOn' : 'timelineAutoOpenSidebarHintOff'),
+              scopedPath !== null ? ` ${t('timelineAutoOpenSidebarScopeOnly')}` : ''),
+            fbSpan('timelineAutoOpenSidebar'),
           ),
         ),
         scoped
@@ -7378,6 +7417,281 @@ body[data-ds-dark-theme] .dsh-orc-cfg{
     }
 
     /**
+     * Suppress or allow `@deepseek-ai/dsh-timeline`'s first-tree right-sidebar
+     * auto-open strictly for Orchestrator sessions.
+     *
+     * dsh-timeline observes `session.projections.faceOf('timeline')` and calls
+     * `sidebar.openTabIn(sessionId, 'timeline')` (2 args, `options === undefined`)
+     * when `trees.length` transitions `0 -> >0` (or after `timeline-experimental`
+     * leaves `status === 'loading'` while `firstTreePending` is set) on wide
+     * viewports. Mirroring that state machine plus wrapping `sidebar.openTabIn`
+     * handles both subscriber orders without affecting manual opens or
+     * non-orchestrator sessions.
+     */
+    function installTimelineSidebarAutoOpenGuard(deps) {
+      const {
+        sidebar,
+        sessions,
+        getOrchestratorForm,
+        getTimelineForm,
+        getCatalogDefault,
+        matchMediaFn,
+      } = deps || {}
+      if (!sidebar || typeof sidebar.openTabIn !== 'function' || !sessions || typeof sessions.binding !== 'function') {
+        return { dispose: () => {}, resync: () => {} }
+      }
+
+      const hasTreesNow = (source) => {
+        try {
+          const view = source && typeof source.getSnapshot === 'function' ? source.getSnapshot() : undefined
+          return Boolean(view && typeof view === 'object' && Array.isArray(view.trees) && view.trees.length > 0)
+        } catch {
+          return false
+        }
+      }
+
+      const isOrchestratorSession = (sessionId) => {
+        try {
+          const binding = sessions.binding(sessionId)
+          const projections = binding && binding.session ? binding.session.projections : undefined
+          if (!projections || typeof projections.faceOf !== 'function') return false
+          const orc = projections.faceOf('orchestrator')?.getSnapshot?.()
+          if (orc && typeof orc === 'object' && orc.role !== null && orc.role !== undefined) return true
+          const sel = projections.faceOf('modelSelection')?.getSnapshot?.()
+          const fallbackDefault = typeof getCatalogDefault === 'function' ? getCatalogDefault() : null
+          const effective = (sel && typeof sel === 'object' && sel.next) ? sel.next : fallbackDefault
+          return Boolean(effective && effective.provider === VIRTUAL)
+        } catch {
+          return false
+        }
+      }
+
+      const timelineAutoOpenEnabled = () => {
+        try {
+          const form = typeof getOrchestratorForm === 'function' ? getOrchestratorForm() : undefined
+          const snap = form && typeof form.getSnapshot === 'function' ? form.getSnapshot() : undefined
+          return Boolean(snap && snap.status === 'ready' && timelineAutoOpenSidebarOf(snap.value))
+        } catch {
+          return false
+        }
+      }
+
+      const isTimelineSettingsLoading = () => {
+        try {
+          const form = typeof getTimelineForm === 'function' ? getTimelineForm() : undefined
+          const snap = form && typeof form.getSnapshot === 'function' ? form.getSnapshot() : undefined
+          return Boolean(snap && snap.status === 'loading')
+        } catch {
+          return false
+        }
+      }
+
+      const isTimelineSidebarOpen = (sessionId) => {
+        try {
+          return (
+            sidebar.mounted?.getSnapshot?.() === sessionId
+            && typeof sidebar.isExpanded === 'function'
+            && sidebar.isExpanded()
+            && sidebar.active?.()?.kind === 'timeline'
+          )
+        } catch {
+          return false
+        }
+      }
+
+      const isWideViewport = () => {
+        try {
+          const mm = typeof matchMediaFn === 'function'
+            ? matchMediaFn
+            : (typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+              ? window.matchMedia.bind(window)
+              : null)
+          if (typeof mm !== 'function') return false
+          const res = mm(SIDEBAR_AUTO_OPEN_QUERY)
+          return Boolean(res && res.matches)
+        } catch {
+          return false
+        }
+      }
+
+      let disposed = false
+      let currentSessionId = undefined
+      let currentTimelineSource = undefined
+      let seenHasTree = undefined
+      let firstTreePending = false
+      let suppressBurstSessionId = null
+      let suppressBurstToken = 0
+      let bypassDepth = 0
+      let stopTree = null
+      let subscribedTlForm = null
+      let stopTlSettings = null
+      let stopSession = null
+
+      const hadOwnOpenTabIn = Object.prototype.hasOwnProperty.call(sidebar, 'openTabIn')
+      const originalOpenTabIn = sidebar.openTabIn
+
+      const isAutoOpenTransitionNow = (sessionId) => {
+        if (suppressBurstSessionId === sessionId) return true
+        const nowHasTree = hasTreesNow(currentTimelineSource)
+        if (seenHasTree === false && nowHasTree) return true
+        if (firstTreePending && !isTimelineSettingsLoading() && nowHasTree) return true
+        return false
+      }
+
+      const wrappedOpenTabIn = function (sessionId, kind, options) {
+        if (
+          bypassDepth === 0
+          && kind === 'timeline'
+          && options === undefined
+          && sessionId === currentSessionId
+          && !timelineAutoOpenEnabled()
+          && isOrchestratorSession(sessionId)
+          && isAutoOpenTransitionNow(sessionId)
+        ) {
+          suppressBurstSessionId = null
+          if (seenHasTree === false && hasTreesNow(currentTimelineSource)) seenHasTree = true
+          firstTreePending = false
+          return undefined
+        }
+        return originalOpenTabIn.call(this, sessionId, kind, options)
+      }
+
+      sidebar.openTabIn = wrappedOpenTabIn
+
+      const unsubscribeProjection = () => {
+        if (typeof stopTree === 'function') {
+          try { stopTree() } catch { /* ignore */ }
+        }
+        stopTree = null
+        if (typeof stopTlSettings === 'function') {
+          try { stopTlSettings() } catch { /* ignore */ }
+        }
+        stopTlSettings = null
+        subscribedTlForm = null
+      }
+
+      const observeTree = () => {
+        if (disposed || currentSessionId === undefined || currentTimelineSource === undefined) return
+        const sessionId = currentSessionId
+        let view
+        try {
+          view = currentTimelineSource.getSnapshot?.()
+        } catch {
+          return
+        }
+        if (typeof view !== 'object' || view === null || !('trees' in view) || !Array.isArray(view.trees)) return
+        if (seenHasTree !== true) {
+          firstTreePending = seenHasTree === false && view.trees.length > 0
+          seenHasTree = view.trees.length > 0
+        }
+        if (!firstTreePending) return
+        if (isTimelineSettingsLoading()) return
+        firstTreePending = false
+        if (view.trees.length === 0 || !isOrchestratorSession(sessionId)) return
+
+        if (!timelineAutoOpenEnabled()) {
+          suppressBurstSessionId = sessionId
+          const token = ++suppressBurstToken
+          queueMicrotask(() => {
+            if (suppressBurstToken === token) suppressBurstSessionId = null
+          })
+          return
+        }
+
+        queueMicrotask(() => {
+          if (
+            disposed
+            || currentSessionId !== sessionId
+            || !timelineAutoOpenEnabled()
+            || !isOrchestratorSession(sessionId)
+            || !hasTreesNow(currentTimelineSource)
+            || isTimelineSidebarOpen(sessionId)
+            || !isWideViewport()
+          ) {
+            return
+          }
+          bypassDepth += 1
+          try {
+            originalOpenTabIn.call(sidebar, sessionId, 'timeline')
+          } finally {
+            bypassDepth -= 1
+          }
+        })
+      }
+
+      const ensureTimelineFormSubscription = () => {
+        if (disposed || currentSessionId === undefined || currentTimelineSource === undefined) return
+        let tlForm
+        try {
+          tlForm = typeof getTimelineForm === 'function' ? getTimelineForm() : undefined
+        } catch {
+          tlForm = undefined
+        }
+        if (!tlForm || typeof tlForm.subscribe !== 'function' || tlForm === subscribedTlForm) return
+        if (typeof stopTlSettings === 'function') {
+          try { stopTlSettings() } catch { /* ignore */ }
+        }
+        subscribedTlForm = tlForm
+        stopTlSettings = tlForm.subscribe(observeTree)
+      }
+
+      const observeSession = () => {
+        unsubscribeProjection()
+        seenHasTree = undefined
+        firstTreePending = false
+        suppressBurstSessionId = null
+        currentSessionId = undefined
+        currentTimelineSource = undefined
+        if (disposed) return
+
+        const sessionId = sidebar.mounted?.getSnapshot?.()
+        let source
+        try {
+          source = sessionId === undefined ? undefined : sessions.binding(sessionId)?.session?.projections?.faceOf?.('timeline')
+        } catch {
+          source = undefined
+        }
+        if (sessionId === undefined || source === undefined) return
+
+        currentSessionId = sessionId
+        currentTimelineSource = source
+        if (typeof source.subscribe === 'function') {
+          stopTree = source.subscribe(observeTree)
+        }
+        ensureTimelineFormSubscription()
+        observeTree()
+      }
+
+      if (sidebar.mounted && typeof sidebar.mounted.subscribe === 'function') {
+        stopSession = sidebar.mounted.subscribe(observeSession)
+      }
+      observeSession()
+
+      const resync = () => {
+        if (disposed) return
+        ensureTimelineFormSubscription()
+        observeTree()
+      }
+
+      const dispose = () => {
+        if (disposed) return
+        disposed = true
+        if (typeof stopSession === 'function') {
+          try { stopSession() } catch { /* ignore */ }
+        }
+        stopSession = null
+        unsubscribeProjection()
+        suppressBurstSessionId = null
+        if (sidebar.openTabIn === wrappedOpenTabIn) {
+          if (hadOwnOpenTabIn) sidebar.openTabIn = originalOpenTabIn
+          else delete sidebar.openTabIn
+        }
+      }
+
+      return { dispose, resync }
+    }
+
+    /**
      * The route an uncheck hands back: the selection the loop replaced when it
      * took over, or the configured planner route when there is none (older
      * logs, or the loop never replaced a real route). Same shape either way;
@@ -7748,12 +8062,54 @@ body[data-ds-dark-theme] .dsh-orc-cfg{
           }
         }
       }, 'dsh-orchestrator: sidebar entry')
+      let timelineSidebarGuard = null
+      const mountTimelineGuard = (sidebar, sessions) => installTimelineSidebarAutoOpenGuard({
+        sidebar,
+        sessions,
+        getOrchestratorForm: () => (pluginCtx === null ? undefined : panelFormOf(pluginCtx)),
+        getTimelineForm: () => {
+          try {
+            const forms = pluginCtx && typeof pluginCtx.get === 'function' ? pluginCtx.get('configForms') : undefined
+            return forms && typeof forms.get === 'function' ? forms.get(TIMELINE_CONFIG_ID) : undefined
+          } catch {
+            return undefined
+          }
+        },
+        getCatalogDefault: () => (catalogStore !== null ? catalogStore.snapshot().default : null),
+      })
       if (typeof ctx.inject === 'function') {
         ctx.inject(['configForms'], (scope) => {
           const forms = scope && scope.configForms ? scope.configForms : (typeof ctx.get === 'function' ? ctx.get('configForms') : undefined)
           const form = forms && typeof forms.get === 'function' ? forms.get(ENTRY_ID) : undefined
           if (form) bindSidebarForm(form)
+          timelineSidebarGuard?.resync()
         })
+        ctx.inject(['sidebarRight', 'sessions'], (scope) => {
+          const sr = scope && scope.sidebarRight ? scope.sidebarRight : (typeof ctx.get === 'function' ? ctx.get('sidebarRight') : undefined)
+          const sess = scope && scope.sessions ? scope.sessions : (typeof ctx.get === 'function' ? ctx.get('sessions') : undefined)
+          const register = scope && typeof scope.effect === 'function' ? scope.effect.bind(scope) : ctx.effect.bind(ctx)
+          register(() => {
+            const guard = mountTimelineGuard(sr, sess)
+            timelineSidebarGuard = guard
+            return () => {
+              if (timelineSidebarGuard === guard) timelineSidebarGuard = null
+              guard.dispose()
+            }
+          }, 'dsh-orchestrator: timeline sidebar auto-open guard')
+        })
+      } else {
+        const sr = typeof ctx.get === 'function' ? ctx.get('sidebarRight') : undefined
+        const sess = typeof ctx.get === 'function' ? ctx.get('sessions') : undefined
+        if (sr && sess) {
+          ctx.effect(() => {
+            const guard = mountTimelineGuard(sr, sess)
+            timelineSidebarGuard = guard
+            return () => {
+              if (timelineSidebarGuard === guard) timelineSidebarGuard = null
+              guard.dispose()
+            }
+          }, 'dsh-orchestrator: timeline sidebar auto-open guard')
+        }
       }
 
       // Role transitions as transcript rows. The engine matches the plugin
@@ -7836,7 +8192,7 @@ body[data-ds-dark-theme] .dsh-orc-cfg{
       inject: ['slots', 'locale', 'remote', 'remote:models', 'remote:session', 'uiConversation'],
       apply,
       __test: {
-        NS, ROW_KEY, BUNDLE_KEY, VIRTUAL, ROLE_RECORD, PHASE_RECORD, LIMITS, DOCK_CSS, TOGGLE_CSS, PANEL_CSS, dictionaries, normalize, showInSidebarOf, sidebarVisibleFromForm, hostTimelineStateOf, combosOf, routeText, sameRoute, routeReady, routeTouched, validate, errorsToFields, diffOps, planSteps, stepChips, stripMarkdownLine, cardOf, mutePhaseReplies, isTranscriptMutation, modelLabel, REASON_KEYS, clockOf, plannerTimelineDefinition, executorTimelineDefinition, finalTimelineDefinition, offTimelineDefinition, OffBoundaryCard, statusKeyOf, OrchestratorPhaseCard, FinalReplyCard, CardMarkdown, cardCopyText, copyToClipboard, CardActions,
+        NS, ROW_KEY, BUNDLE_KEY, VIRTUAL, ROLE_RECORD, PHASE_RECORD, LIMITS, DOCK_CSS, TOGGLE_CSS, PANEL_CSS, dictionaries, normalize, showInSidebarOf, sidebarVisibleFromForm, timelineAutoOpenSidebarOf, installTimelineSidebarAutoOpenGuard, hostTimelineStateOf, combosOf, routeText, sameRoute, routeReady, routeTouched, validate, errorsToFields, diffOps, planSteps, stepChips, stripMarkdownLine, cardOf, mutePhaseReplies, isTranscriptMutation, modelLabel, REASON_KEYS, clockOf, plannerTimelineDefinition, executorTimelineDefinition, finalTimelineDefinition, offTimelineDefinition, OffBoundaryCard, statusKeyOf, OrchestratorPhaseCard, FinalReplyCard, CardMarkdown, cardCopyText, copyToClipboard, CardActions,
         flowKindOf, reasoningTextOf, liveThinkTextOf, responseTextOf, liveResponseTextOf, sameReplyPreview, THINK_SPAN_BOUNDARY_KINDS,
         inspectorStore, OrchestratorInspector, phaseLogOf, inspectorReplyCountOf,
         CARD_FOLD_KEY, CARD_FOLD_KEYS, cardFoldStore,

@@ -71,7 +71,7 @@ Restart the app after installing.
 > | **Enabled (recommended)** | Automatically switches to **Timeline task trees** (replacing `todo_write`), embedded in phase cards + Dock / Inspector |
 > | Disabled (default) | Keeps the existing `todo_write` checklist workflow |
 >
-> **Tip**: By default `dsh-timeline` auto-opens the right sidebar when the first task tree appears. Turn off **Auto-open sidebar** under `Plugins → Timeline → Settings → Task tracking` to open it only on demand.
+> **Tip**: While using Orchestrator, auto-opening the Timeline right sidebar defaults to **off** (phase cards and the dock already embed the task tree; manual open via **Open Timeline ↗** or `/timeline` still works). Toggle **Auto-open Timeline side panel** (`timelineAutoOpenSidebar`) in Orchestrator settings to turn it on for Orchestrator sessions. Non-orchestrator sessions still follow `dsh-timeline`'s own **Auto-open sidebar** setting.
 
 ## Turn it on
 

@@ -6,6 +6,16 @@
 
 - Switch license from Apache-2.0 to Apache 2.0-NC (source-available, No Claude exclusion; see LICENSE).
 
+## 1.21.0 (2026-12-29)
+
+### Added
+
+- **Orchestrator-scoped `timelineAutoOpenSidebar` setting (global, volatile, default `false`)**:
+  - Added `timelineAutoOpenSidebar` to `src/config.ts` so users can choose whether `@deepseek-ai/dsh-timeline`'s right side panel auto-opens when the first task tree appears while using Orchestrator.
+  - Added `installTimelineSidebarAutoOpenGuard` in `client/index.js` via optional `ctx.inject(['sidebarRight', 'sessions'], ...)`: suppresses first-tree auto-open by default in Orchestrator sessions (handling both subscriber orders and deferred `timeline-experimental` settings loading) while preserving all manual opens (`打开 Timeline ↗`, `/timeline`, `TaskDock`, `TaskCard`, explicit `options`) and leaving non-orchestrator sessions untouched; when enabled, allows wide-viewport (`> 768px`) auto-open once even if `dsh-timeline`'s own `autoOpenSidebar` is `false`.
+  - Added the **Auto-open Timeline side panel** toggle (`data-field="timelineAutoOpenSidebar"`) in the persistent scope bar of the shared settings UI with matching `zh`/`en` copy, and updated the Timeline notice banner and docs (`README.md`, `README.zh-CN.md`, `docs/configuration.md`, `docs/configuration.zh-CN.md`).
+  - Added unit tests for schema validation, draft normalization/diff/global-only behavior, `FormBody` rendering/toggling, and `installTimelineSidebarAutoOpenGuard`.
+
 ## 1.20.1 (2026-12-28)
 
 ### Fixed

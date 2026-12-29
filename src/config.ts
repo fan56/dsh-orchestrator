@@ -112,6 +112,8 @@ export interface Config {
   showInSidebar: Volatile<boolean>
   /** Append concise unslop + talk-like-human writing rules to `timeline-report` requests routed through the orchestrator (default true). */
   timelineReportStyle: Volatile<boolean>
+  /** Auto-open Timeline's right sidebar when the first task tree appears while using Orchestrator (default false). */
+  timelineAutoOpenSidebar: Volatile<boolean>
   /**
    * Decision-model layer (Jev / Gemini Decisions). The master switch is off by
    * default: while off the plugin makes ZERO decision calls, exactly like
@@ -227,6 +229,7 @@ export const Config = z.object({
   quotaEnabled: z.boolean().default(false).volatile(),
   showInSidebar: z.boolean().default(true).volatile(),
   timelineReportStyle: z.boolean().default(true).volatile(),
+  timelineAutoOpenSidebar: z.boolean().default(false).volatile(),
   decisionEnabled: z.boolean().default(false).volatile(),
   decisionClassify: z.boolean().default(false).volatile(),
   decisionReview: z.boolean().default(false).volatile(),

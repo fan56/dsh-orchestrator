@@ -44,6 +44,17 @@ test('showInSidebar defaults to true, validates boolean, and is volatile', () =>
   assert.throws(() => Config({ showInSidebar: 'yes' as unknown as boolean }))
 })
 
+test('timelineAutoOpenSidebar defaults to false, validates boolean, and is volatile', () => {
+  const defaults = Config({})
+  assert.equal(defaults.timelineAutoOpenSidebar.get(), false)
+  const on = Config({ timelineAutoOpenSidebar: true })
+  assert.equal(on.timelineAutoOpenSidebar.get(), true)
+  const off = Config({ timelineAutoOpenSidebar: false })
+  assert.equal(off.timelineAutoOpenSidebar.get(), false)
+  assert.equal(typeof defaults.timelineAutoOpenSidebar.get, 'function')
+  assert.throws(() => Config({ timelineAutoOpenSidebar: 'yes' as unknown as boolean }))
+})
+
 test('Config(...) accepts plannerSkills and keeps skill allowed for planner', async () => {
   const config = Config({ plannerSkills: ['wayfinder', 'grill-me'] })
   assert.deepEqual(config.plannerSkills.get(), ['wayfinder', 'grill-me'])

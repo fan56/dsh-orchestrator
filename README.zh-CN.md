@@ -71,7 +71,7 @@ dsh plugin --profile desktop add @aiwayds/dsh-orchestrator
 > | **已开启（推荐）** | 自动切换到 **Timeline 任务树**（替代 `todo_write`），卡片内嵌树状进度 + Dock / Inspector 同步显示 |
 > | 未开启（默认） | 保持原有 `todo_write` 清单模式 |
 >
-> **小提示**：`dsh-timeline` 默认会在首次出现任务树时自动弹出右侧栏；如不需要，前往 `Plugins → Timeline → Settings → Task tracking` 关闭 **Auto-open sidebar**。
+> **小提示**：使用 Orchestrator 时，Timeline 右侧栏自动弹出默认**关闭**（阶段卡片与 Dock 已内嵌任务树，仍可随时点击「打开 Timeline ↗」或运行 `/timeline` 手动打开）。可在 Orchestrator 设置中切换 **自动弹出 Timeline 右侧栏**（`timelineAutoOpenSidebar`）。未使用 Orchestrator 的会话仍遵循 `dsh-timeline` 自身的 **Auto-open sidebar** 设置。
 
 ## 开启
 
